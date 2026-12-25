@@ -1,0 +1,48 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 32) in;
+#include "common.glsl"
+// NemoChonk / MiniCPM5 routing: rank sigmoid(logit) + bias (ties to the lower index), combine with the unbiased
+// sigmoid score, optionally normalize the selected weights and multiply by the model scale. One subgroup per token;
+// ids, wts and inv (pair index t * k + lane, for moe_combine_seq) are written for the following device MoE passes.
+layout(constant_id = 1) const uint R = 16;
+layout(push_constant) uniform P { F32 p; F32 bias; I32 ids; F32 wts; I32 inv; uint n; uint k; uint norm; float scale; } p;
+uint order_key(float x) {
+    uint u = floatBitsToUint(x == 0.0 ? 0.0 : x);
+    return (u & 0x80000000u) != 0u ? ~u : (u ^ 0x80000000u);
+}
+void main() {
+    uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, b = t * p.n;
+    bool has_bias = uint64_t(p.bias) != 0;
+    float prob[R], score[R];
+    for (uint r = 0; r < R; r++) {
+        uint i = lane + 32 * r;
+        prob[r] = i < p.n ? sigmoid(p.p.v[b + i]) : 0.0;
+        score[r] = i < p.n ? prob[r] + (has_bias ? p.bias.v[i] : 0.0) : -1.0 / 0.0;
+    }
+    uint taken = 0, kt = t * p.k;
+    float sum = 0.0, mine = 0.0;
+    int id = 0;
+    for (uint j = 0; j < p.k; j++) {
+        uint bk = 0, bi = 0xffffffffu;
+        for (uint r = 0; r < R; r++) {
+            uint i = lane + 32 * r, key = order_key(score[r]);
+            if (i < p.n && ((taken >> r) & 1u) == 0u && key > bk) { bk = key; bi = i; }
+        }
+        uint mk = warp_max_uint(bk);
+        uint win = warp_min_uint(bk == mk ? bi : 0xffffffffu);
+        if (win == 0xffffffffu) break;
+        if ((win & 31u) == lane) taken |= 1u << (win >> 5);
+        float selected = sigmoid(p.p.v[b + win]);
+        sum += selected;
+        if (lane == j) { id = int(win); mine = selected; }
+    }
+    float sc = p.norm != 0u ? fdiv(1.0, max(sum, 6.103515625e-5)) : 1.0;
+    sc *= p.scale;
+    if (lane < p.k) {
+        uint o = kt + lane;
+        p.ids.v[o] = id;
+        p.wts.v[o] = mine * sc;
+        p.inv.v[o] = int(o);
+    }
+}

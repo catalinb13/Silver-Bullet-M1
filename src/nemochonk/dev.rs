@@ -16,7 +16,7 @@ pub(super) struct DevHc(pub(super) Buf);
 
 pub(super) struct DevKv { pub kc: Buf, pub vc: Buf, pub ic: Buf, pub nw: Buf, pub nb: Buf }
 
-pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf, Buf)> }
+pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf, Buf)>, pub rnorm: Option<Buf>, pub bias: Option<Buf> }
 
 pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Option<DevFfn>, pub kv: Option<DevKv> }
 
@@ -58,9 +58,9 @@ pub(super) fn hc_buf(d: &Dev, read: &[f32], write: &[f32], mix: &[f32]) -> Optio
 }
 
 impl DevHc {
-    fn read(&self) -> u64 { self.0.addr() }
-    fn write(&self) -> u64 { self.0.addr() + 12 }
-    fn mix(&self) -> u64 { self.0.addr() + 24 }
+    pub(super) fn read(&self) -> u64 { self.0.addr() }
+    pub(super) fn write(&self) -> u64 { self.0.addr() + 12 }
+    pub(super) fn mix(&self) -> u64 { self.0.addr() + 24 }
 }
 
 /// Matrices of one op, all in VRAM on the first GPU.
@@ -109,10 +109,32 @@ impl NemoDev {
         let AttnDims { nh, hd, id, .. } = dims;
         self.mixer_io(d, il, eps, &|| {
             let (cur, b) = (Self::a(&self.cur), &*p.be);
-            b.gemv(&ts[0], cur, Self::a(&self.q)).ok()?;
-            b.gemv(&ts[1], cur, Self::a(&self.k)).ok()?;
-            b.gemv(&ts[2], cur, Self::a(&self.v)).ok()?;
-            b.gemv(&ts[3], cur, Self::a(&self.ik)).ok()?;
+            if [*q, *k, *v, *idx_k].iter().all(|m| m.cols == self.n) {
+                if let Some(xq) = b.xq_buf() {
+                    let qk_need_q = [*q, *k, *v, *idx_k].iter().any(|m| !m.ty.float_x());
+                    if qk_need_q { b.quantize_xq(cur, 0, self.n, 1, xq).ok()?; }
+                    b.batch(&mut || {
+                        b.gemv_xq(&ts[0], cur, xq, Self::a(&self.q))?;
+                        b.gemv_xq(&ts[1], cur, xq, Self::a(&self.k))?;
+                        b.gemv_xq(&ts[2], cur, xq, Self::a(&self.v))?;
+                        b.gemv_xq(&ts[3], cur, xq, Self::a(&self.ik))?;
+                        Ok(())
+                    }).ok()?;
+                } else {
+                    b.batch(&mut || {
+                        b.gemv(&ts[0], cur, Self::a(&self.q))?;
+                        b.gemv(&ts[1], cur, Self::a(&self.k))?;
+                        b.gemv(&ts[2], cur, Self::a(&self.v))?;
+                        b.gemv(&ts[3], cur, Self::a(&self.ik))?;
+                        Ok(())
+                    }).ok()?;
+                }
+            } else {
+                b.gemv(&ts[0], cur, Self::a(&self.q)).ok()?;
+                b.gemv(&ts[1], cur, Self::a(&self.k)).ok()?;
+                b.gemv(&ts[2], cur, Self::a(&self.v)).ok()?;
+                b.gemv(&ts[3], cur, Self::a(&self.ik)).ok()?;
+            }
             b.nemo_kv(Self::a(&self.k), Self::a(&self.v), Self::a(&self.ik), Self::a(&kv.nw), Self::a(&kv.nb), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&kv.ic), pos, hd, id, norm_eps).ok()?;
             b.nemo_attn(Self::a(&self.q), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&self.att), pos + 1, hd, nh, 1.0 / (hd as f32).sqrt()).ok()?;
             b.gemv(&ts[4], Self::a(&self.att), Self::a(&self.upd)).ok()
@@ -121,6 +143,29 @@ impl NemoDev {
         Some(())
     }
 
+    /// Queue the post-mixer block input read for layer `il` and return the device addresses of the router input
+    /// (`fin[n..2n]`, queued by `route_read` before the mixer) and the block input (`fin[0..n]`), plus the routed
+    /// norm weights. Used by the fused device FFN path: no host readback here.
+    pub fn ffn_moe_inputs(&self, d: &Dev, il: usize, eps: f32) -> Option<(u64, u64, u64)> {
+        let f = self.layers[il].ffn.as_ref()?;
+        be(d).nemo_read(Self::a(&self.xs), f.hc.read(), Self::a(&f.norm), Self::a(&self.fin), self.n, eps).ok()?;
+        let xc = Self::a(&self.fin);
+        let xr = xc + 4 * self.n as u64;
+        let rnorm = Self::a(f.rnorm.as_ref()?);
+        Some((xr, xc, rnorm))
+    }
+    /// Read both FFN inputs back (fallback for the non-fused FFN path when the fused path declines).
+    pub fn fin_read(&self, d: &Dev) -> Option<(Vec<f32>, Vec<f32>)> {
+        let n = self.n;
+        let mut v = be(d).get::<f32>(&self.fin, 0, 2 * n).ok()?;
+        let routed = v.split_off(n);
+        Some((v, routed))
+    }
+    /// Queue the stream write of layer `il`'s FFN output already on the device at `upd`.
+    pub fn ffn_out_addr(&self, d: &Dev, il: usize, upd: u64) -> Option<()> {
+        let f = self.layers[il].ffn.as_ref()?;
+        be(d).nemo_write(Self::a(&self.xs), f.hc.mix(), f.hc.write(), upd, self.n).ok()
+    }
     /// The FFN's block input and router input of layer `il`, read back in one trip.
     pub fn ffn_in(&self, d: &Dev, il: usize, eps: f32) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
         let f = self.layers[il].ffn.as_ref()?;

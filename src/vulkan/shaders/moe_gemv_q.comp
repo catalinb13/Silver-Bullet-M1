@@ -66,16 +66,18 @@ void main() {
     int e = p.ids.v[k];
     if (e < 0) return;  // the whole workgroup
     uint nm = 1;
-    if (MAX_NM > 1u && nslots > 8 && nslots <= 256) {
+    if (MAX_NM > 1u && nslots > 8) {
         uint tid = gl_LocalInvocationID.x;
         if (tid == 0) { s_nm = 0; s_dup = false; }
         barrier();
-        if (tid < nslots && p.ids.v[tid] == e) {
-            if (tid < k) {
-                s_dup = true;
-            } else {
-                uint idx = atomicAdd(s_nm, 1u);
-                if (idx < MAX_NM) s_slots[idx] = tid;
+        for (uint j = tid; j < nslots; j += 256) {
+            if (p.ids.v[j] == e) {
+                if (j < k) {
+                    s_dup = true;
+                } else {
+                    uint idx = atomicAdd(s_nm, 1u);
+                    if (idx < MAX_NM) s_slots[idx] = j;
+                }
             }
         }
         barrier();

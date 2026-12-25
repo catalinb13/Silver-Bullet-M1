@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X, TILES8, TILES16, TILES32};
 use crate::quant::GgmlType;
 use anyhow::{Context, anyhow, ensure};
 use ash::vk;
@@ -41,6 +41,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("dequant", include_bytes!("spv/dequant.spv")),
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
+    ("gemm_f_a8", include_bytes!("spv/gemm_f_a8.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
     ("gemm_fs", include_bytes!("spv/gemm_fs.spv")),
     ("gemmi", include_bytes!("spv/gemmi.spv")),
@@ -48,6 +49,34 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_dp", include_bytes!("spv/gemmi_dp.spv")),
     ("gemmi_mm", include_bytes!("spv/gemmi_mm.spv")),
     ("gemm_f_mm", include_bytes!("spv/gemm_f_mm.spv")),
+    ("gemm_f_mm32", include_bytes!("spv/gemm_f_mm32.spv")),
+    ("gemm_f_a8_q6k", include_bytes!("spv/gemm_f_a8_q6k.spv")),
+    ("gemm_f_a8_q8", include_bytes!("spv/gemm_f_a8_q8.spv")),
+    ("gemm_f_a8_q5k", include_bytes!("spv/gemm_f_a8_q5k.spv")),
+    ("gemm_f_a8_q4k", include_bytes!("spv/gemm_f_a8_q4k.spv")),
+    ("gemm_f_a8_f32", include_bytes!("spv/gemm_f_a8_f32.spv")),
+    ("gemm_f_a8s", include_bytes!("spv/gemm_f_a8s.spv")),
+    ("gemm_f_a8s_mxfp4", include_bytes!("spv/gemm_f_a8s_mxfp4.spv")),
+    ("gemm_f_a8s_iq3s", include_bytes!("spv/gemm_f_a8s_iq3s.spv")),
+    ("gemm_f_a8s_iq3xxs", include_bytes!("spv/gemm_f_a8s_iq3xxs.spv")),
+    ("gemm_f_a8s_q6k", include_bytes!("spv/gemm_f_a8s_q6k.spv")),
+    ("gemm_f_a8s_q8", include_bytes!("spv/gemm_f_a8s_q8.spv")),
+    ("gemm_f_a8s8", include_bytes!("spv/gemm_f_a8s8.spv")),
+    ("gemm_f_a8s8_mxfp4", include_bytes!("spv/gemm_f_a8s8_mxfp4.spv")),
+    ("gemm_f_a8s8_iq3s", include_bytes!("spv/gemm_f_a8s8_iq3s.spv")),
+    ("gemm_f_a8s8_iq3xxs", include_bytes!("spv/gemm_f_a8s8_iq3xxs.spv")),
+    ("gemm_f_a8s8_q6k", include_bytes!("spv/gemm_f_a8s8_q6k.spv")),
+    ("gemm_f_a8s8_q8", include_bytes!("spv/gemm_f_a8s8_q8.spv")),
+    ("gemm_f_mm_q6k", include_bytes!("spv/gemm_f_mm_q6k.spv")),
+    ("gemm_f_mm_q8", include_bytes!("spv/gemm_f_mm_q8.spv")),
+    ("gemm_f_mm_q5k", include_bytes!("spv/gemm_f_mm_q5k.spv")),
+    ("gemm_f_mm_q4k", include_bytes!("spv/gemm_f_mm_q4k.spv")),
+    ("gemm_f_mm_f32", include_bytes!("spv/gemm_f_mm_f32.spv")),
+    ("gemm_f_mm_mxfp4", include_bytes!("spv/gemm_f_mm_mxfp4.spv")),
+    ("gemm_f_mm_iq3s", include_bytes!("spv/gemm_f_mm_iq3s.spv")),
+    ("gemm_f_mm_iq3xxs", include_bytes!("spv/gemm_f_mm_iq3xxs.spv")),
+    ("gemm_f_mm32_q6k", include_bytes!("spv/gemm_f_mm32_q6k.spv")),
+    ("gemm_f_mm32_q8", include_bytes!("spv/gemm_f_mm32_q8.spv")),
     ("gemmi_s", include_bytes!("spv/gemmi_s.spv")),
     ("gemm_red", include_bytes!("spv/gemm_red.spv")),
     ("gemmi_s_16", include_bytes!("spv/gemmi_s_16.spv")),
@@ -108,7 +137,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
     ("nemo_gdp_norm", include_bytes!("spv/nemo_gdp_norm.spv")),
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
+    ("nemo_read_batch", include_bytes!("spv/nemo_read_batch.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
+    ("nemo_write_batch", include_bytes!("spv/nemo_write_batch.spv")),
+    ("nemo_route", include_bytes!("spv/nemo_route.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
@@ -221,7 +253,10 @@ const SPIN: std::time::Duration = std::time::Duration::from_micros(300);
 const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Bytes of the quantized-x scratch buffer.
-const XQ: usize = 4 << 20;
+    /// Scratch for x quantized by clashes and MoE GEMV: 32 MiB covers 512 token slots of a 768-wide latent.
+    const XQ: usize = 32 << 20;
+
+struct HostMap { base: usize, end: usize, addr: u64, buf: vk::Buffer, mem: vk::DeviceMemory }
 
 struct Inner {
     timeline: Arc<()>,
@@ -274,6 +309,8 @@ struct Inner {
     gqa1: bool,
     /// VK_KHR_cooperative_matrix with the 16 x 16 x 16 f16 / f32 shape is enabled (`gemm_f`, `attn_prefill`).
     coop: bool,
+    /// VK_KHR_cooperative_matrix with the 8 x 8 x 8 f16 / f32 shape only (Apple AGX2; `gemm_f_a8`).
+    coop8: bool,
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
     /// when the device allows it. STRATA_VK_DP_OLD=1 keeps the older per-query `attn_prefill_dp`.
     dp_tile: bool,
@@ -304,6 +341,10 @@ struct Inner {
     stats: bool,
     /// The one pipeline layout: a 128-byte push constant range (the Vulkan minimum), no descriptor sets.
     layout: vk::PipelineLayout,
+    /// VK_EXT_external_memory_host on an integrated GPU: host pages imported into the device address space.
+    ext_host: bool,
+    host_align: usize,
+    host_maps: Mutex<Vec<HostMap>>,
     st: Mutex<State>,
 }
 
@@ -416,6 +457,10 @@ impl Drop for Inner {
         }
         unsafe {
             let _ = self.dev.device_wait_idle();
+            for m in self.host_maps.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                self.dev.destroy_buffer(m.buf, None);
+                self.dev.free_memory(m.mem, None);
+            }
             self.dev.destroy_buffer(st.staging.0, None);
             self.dev.free_memory(st.staging.1, None);
             self.dev.destroy_buffer(st.err.0, None);
@@ -545,21 +590,27 @@ impl Vk {
         crate::detail!("vulkan: queue family {qf} ({:?})", qfp[qf as usize].queue_flags);
         let dexts = unsafe { instance.enumerate_device_extension_properties(pd) }?;
         let has = |n: &std::ffi::CStr| dexts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+        let ext_host = has(ash::ext::external_memory_host::NAME) && std::env::var_os("STRATA_VK_NO_HOST_IMPORT").is_none();
         let budget = has(ash::ext::memory_budget::NAME);
         let mut exts = if budget { vec![ash::ext::memory_budget::NAME.as_ptr()] } else { vec![] };
+        if ext_host { exts.push(ash::ext::external_memory_host::NAME.as_ptr()); }
         // 16 x 16 x 16 f16 products summed in f32 and 16 x 16 x 32 int8 ones summed in int32, per subgroup: the
         // mma.sync shapes of the CUDA kernels.
         // AMD RDNA has the f16 shape but int8 only as 16 x 16 x 16, so its gemmi runs without them.
         let cm = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
         let props = if has(ash::khr::cooperative_matrix::NAME) { unsafe { cm.get_physical_device_cooperative_matrix_properties(pd) }
             .unwrap_or_default() } else { vec![] };
-        let shape = |k, ab, cr| props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (16, 16, k) && c.scope == vk::ScopeKHR::SUBGROUP
+        let shape = |n, k, ab, cr| props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (n, n, k) && c.scope == vk::ScopeKHR::SUBGROUP
             && c.a_type == ab && c.b_type == ab && c.c_type == cr && c.result_type == cr);
-        let coop = !wave64 && shape(16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32)
+        let coop = !wave64 && shape(16, 16, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32)
             && std::env::var_os("STRATA_VK_NO_COOP").is_none();  // STRATA_VK_NO_COOP: run the kernels for devices without them
+        // Opt-in: the staged 8x8 cooperative path measured slower than gemm_f_mm on M1 (17.1 vs 20.5 tok/s
+        // prefill at pp32), so it stays testable with STRATA_VK_COOP_A8=1 but off by default.
+        let coop8 = !coop && !wave64 && shape(8, 8, vk::ComponentTypeKHR::FLOAT16, vk::ComponentTypeKHR::FLOAT32)
+            && std::env::var_os("STRATA_VK_COOP_A8").is_some();
         let coop_i8 = if !coop || std::env::var_os("STRATA_VK_NO_COOP_I8").is_some() { 0 }
-            else if shape(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 32 }
-            else if shape(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
+            else if shape(16, 32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 32 }
+            else if shape(16, 16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
             else { 0 };
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
         // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
@@ -578,6 +629,12 @@ impl Vk {
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
         let limits = dev_props.limits;
         let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let host_align = if ext_host {
+            let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+            unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut hp)) };
+            (hp.min_imported_host_pointer_alignment as usize).max(4096)
+        } else { 0 };
+        crate::detail!("vulkan: VK_EXT_external_memory_host={} minImportedHostPointerAlignment={}", ext_host, host_align);
         // shaderFloat64: the kernels that use double have FP64-free variants (`SPV_NOFP64`), taken when the device has none
         // (Intel Arc) or with STRATA_VK_NO_FP64 set, to try them on a device that does.
         let fp64 = std::env::var_os("STRATA_VK_NO_FP64").is_none() && {
@@ -689,7 +746,10 @@ impl Vk {
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
         let gemv_wgs = if intel { 128 } else { 0 };
-        let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
+        // Apple/Borealis has no cooperative matrices here and the small per-invocation tile (gemm_f_mm / gemmi_mm) is
+        // faster than the subgroup fallback: measured 20 -> 27 tok/s prefill on NemoChonk Q3, M1 Max.
+        let mm = tune_flag("STRATA_VK_MM", intel || dev_props.vendor_id == 0x106b)
+            && limits.max_compute_work_group_invocations >= 512;
         let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
         let mm_sg = if intel && sg.min_subgroup_size <= 8 { 8 } else { 32 };  // Intel: the smallest size, as llama.cpp
         let delta_sg = if intel && has_sg(16) { 16 } else { 32 };  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
@@ -698,7 +758,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -791,6 +851,98 @@ fn check_readback(graph: bool, batch: bool, beside: bool, pending: bool) -> anyh
 
 impl Inner {
     fn st(&self) -> MutexGuard<'_, State> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// Import host pages into the device address space (`VK_EXT_external_memory_host`) and return the device address
+    /// of `data`'s first byte. None when the extension is off or `data` partly overlaps an existing import.
+    fn heap_stats(&self) -> (u64, u64, u64) {
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pd, &mut p) };
+        (p.memory_properties.memory_heaps[0].size, b.heap_budget[0], b.heap_usage[0])
+    }
+
+    fn host_import(&self, data: &[u8]) -> anyhow::Result<Option<u64>> {
+        if !self.ext_host || data.is_empty() { return Ok(None); }
+        let (a, e) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        {
+            let maps = self.host_maps.lock().unwrap_or_else(|x| x.into_inner());
+            for m in maps.iter() {
+                if m.base <= a && e <= m.end { return Ok(Some(m.addr + (a - m.base) as u64)); }
+                if a < m.end && m.base < e { return Ok(None); } // a partial overlap: the caller should merge ranges first
+            }
+        }
+        let align = self.host_align.max(1);
+        let base = a & !(align - 1);
+        let end = (e + align - 1) & !(align - 1);
+        let size = end - base;
+        let ext = ash::ext::external_memory_host::Device::new(&self.instance, &self.dev);
+        let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
+        let r = unsafe {
+            (ext.fp().get_memory_host_pointer_properties_ext)(
+                ext.device(), vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                base as *const std::ffi::c_void, &mut hp)
+        };
+        if r != vk::Result::SUCCESS || hp.memory_type_bits == 0 {
+            crate::say!("vulkan: host import of {} MiB failed: memory host pointer properties {:?}, memoryTypeBits {:#x}", size >> 20, r, hp.memory_type_bits);
+            return Ok(None);
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
+        let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut bi = vk::BufferCreateInfo::default().size(size as u64).usage(usage).push_next(&mut ext_buf);
+        if self.tq.is_some() { bi = bi.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.qfs); }
+        let buf = unsafe { self.dev.create_buffer(&bi, None) }?;
+        let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
+        let mut chosen = Vec::new();
+        for i in 0..self.mem.memory_type_count {
+            if (req.memory_type_bits & hp.memory_type_bits & (1 << i)) == 0 { continue; }
+            let prefer = self.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+            chosen.push((if prefer { 0 } else { 1 }, i));
+        }
+        chosen.sort();
+        if chosen.is_empty() {
+            unsafe { self.dev.destroy_buffer(buf, None) };
+            crate::say!("vulkan: host import of {} MiB failed: no memory type (buffer bits {:#x}, host bits {:#x})", size >> 20, req.memory_type_bits, hp.memory_type_bits);
+            return Ok(None);
+        }
+        let mut last = None;
+        let mut mem_ok = None;
+        let mut idx_ok = 0;
+        for &(_, idx) in &chosen {
+            for with_flags in [true, false] {
+                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(if with_flags { vk::MemoryAllocateFlags::DEVICE_ADDRESS } else { vk::MemoryAllocateFlags::empty() });
+                let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+                    .host_pointer(base as *mut std::ffi::c_void);
+                let mut ai = vk::MemoryAllocateInfo::default().allocation_size(size as u64).memory_type_index(idx);
+                ai = ai.push_next(&mut imp);
+                if with_flags { ai = ai.push_next(&mut flags); }
+                match unsafe { self.dev.allocate_memory(&ai, None) } {
+                    Ok(m) => { mem_ok = Some(m); idx_ok = idx; break; }
+                    Err(e) => last = Some(e),
+                }
+            }
+            if mem_ok.is_some() { break; }
+        }
+        let Some(mem) = mem_ok else {
+            unsafe { self.dev.destroy_buffer(buf, None) };
+            let (hs, hb, hu) = self.heap_stats();
+            crate::say!("vulkan: host import of {} MiB failed: allocate_memory {:?} (base {:#x}, align {}, size {}, req {}; heap size {} MiB budget {} MiB usage {} MiB)",
+                size >> 20, last.unwrap(), base, align, size, req.size, hs >> 20, hb >> 20, hu >> 20);
+            return Ok(None);
+        };
+        let idx = idx_ok;
+        if let Err(err) = unsafe { self.dev.bind_buffer_memory(buf, mem, 0) } {
+            unsafe { self.dev.free_memory(mem, None); self.dev.destroy_buffer(buf, None) };
+            return Err(err.into());
+        }
+        let addr = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        self.host_maps.lock().unwrap_or_else(|x| x.into_inner()).push(HostMap { base, end, addr, buf, mem });
+        crate::detail!("vulkan: imported {} MiB of host memory (device address {:#x})", size >> 20, addr);
+        Ok(Some(addr + (a - base) as u64))
+    }
 
     /// A buffer usable by kernels (device address) and copies, of at least `bytes`, in the first memory of `wants`
     /// (`DEVICE`, `HOST` or `BAR`) there is.
@@ -1295,10 +1447,13 @@ impl Vk {
     /// `gemm` over a tile list, or (tiles = 0) the dense matrix `wd` over positions 0 .. nd; as `gemm_raw` in
     /// src/cuda/mod.rs, with the same choice of f16 or int8 products (`Gpu::mmq`).
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
+        let raw_act = act;
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         ensure!(cols % 64 == 0, "{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name());
         if n_tiles == 0 { return Ok(()); }
-        let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
+        let small_bm = if raw_act & TILES8 != 0 { Some(8) } else if raw_act & TILES16 != 0 { Some(16) } else if raw_act & TILES32 != 0 { Some(32) } else { None };
+        let nk = (if small_bm.is_some() && tiles != 0 { cols / 32 } else { cols / 64 }) as u32;
+        let (spec, grid) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1]);
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);  // as on CUDA
@@ -1307,16 +1462,36 @@ impl Vk {
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
         let int8 = crate::cuda::Gpu::mmq(ty) && cols.is_multiple_of(128);
         let f = !int8 || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
+        // Dense GEMM at pp <= 32 runs the 32-position tile (no 128-row X tile waste) on the small-tile path.
+        let small = f && !self.0.coop && !self.0.coop8 && self.0.mm && tiles == 0 && nd <= 32;
+        // Apple 8x8 cooperative matrix GEMM: dense 128x64, or tile lists with an explicit small position tile.
+        let a8 = f && self.0.coop8 && (tiles == 0 || small_bm.is_some());
         // A dense GEMM of few workgroups runs as gemm_fs/gemmi_s (cooperative matrices only), 32 positions a
         // workgroup (as on CUDA).
         let sm = tiles == 0 && grid[0] * grid[1] < 112 && if f { self.0.coop } else { self.0.coop_i8 != 0 };
-        let grid = if sm { [grid[0], nd.div_ceil(32), 1] } else { grid };
+        let grid = if a8 { [rows.div_ceil(128), if tiles != 0 { n_tiles } else { nd.div_ceil(64) }, 1] }
+            else if small { [grid[0], nd.div_ceil(32), 1] }
+            else if sm { [grid[0], nd.div_ceil(32), 1] } else { grid };
         let tail = [&(rows as u32) as &dyn Arg, &nk, &act, &w_scale];
         // gemmi loads q8 rows 16 bytes at a time: their stride (cols * 11 / 8) is aligned only for cols % 128 == 0.
         if f {
             if !same { q8.1 = None; }
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
-            self.run(if !self.0.coop { if self.0.mm { "gemm_f_mm" } else { "gemm_f_dp" } } else if sm { "gemm_fs" } else { "gemm_f" }, &spec, grid, &args)?;
+            let kernel = if self.0.coop {
+                if sm { "gemm_fs" } else { "gemm_f" }
+            } else if a8 && tiles != 0 {
+                match small_bm { Some(8) => "gemm_f_a8s8", _ => "gemm_f_a8s" }
+            } else if a8 {
+                "gemm_f_a8"
+            } else if small {
+                "gemm_f_mm32"
+            } else if self.0.mm {
+                "gemm_f_mm"
+            } else {
+                "gemm_f_dp"
+            };
+            let fixed = fixed_gemm_kernel(kernel, ty);
+            self.run(if fixed.is_empty() { kernel } else { fixed }, &spec, grid, &args)?;
             // Tile lists: gemm_f skips the tiles of at most 32 positions, which gemm_fs takes (as gemms_* on CUDA).
             if self.0.coop && tiles != 0 { self.run("gemm_fs", &spec, grid, &args)?; }
             return Ok(());
@@ -1355,6 +1530,28 @@ impl Vk {
         }
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
         Ok(())
+    }
+}
+
+/// Compile-time-fixed dequant variant of a Vulkan GEMM kernel for the matrix's quant type, or "" when none exists.
+/// The generic kernels branch on specialization constants T/SBB and carry every quant type's decode code (~180 KB
+/// SPIR-V); the fixed variants are ~25 KB and let the driver drop all other branches.
+fn fixed_gemm_kernel(base: &str, ty: GgmlType) -> &'static str {
+    use GgmlType::*;
+    match (base, ty) {
+        ("gemm_f_a8", Q6K) => "gemm_f_a8_q6k", ("gemm_f_a8", Q8_0) => "gemm_f_a8_q8",
+        ("gemm_f_a8", Q5K) => "gemm_f_a8_q5k", ("gemm_f_a8", Q4K) => "gemm_f_a8_q4k", ("gemm_f_a8", F32) => "gemm_f_a8_f32",
+        ("gemm_f_a8s", MXFP4) => "gemm_f_a8s_mxfp4", ("gemm_f_a8s", IQ3S) => "gemm_f_a8s_iq3s",
+        ("gemm_f_a8s", Q6K) => "gemm_f_a8s_q6k", ("gemm_f_a8s", Q8_0) => "gemm_f_a8s_q8",
+        ("gemm_f_a8s", IQ3XXS) => "gemm_f_a8s_iq3xxs",
+        ("gemm_f_a8s8", MXFP4) => "gemm_f_a8s8_mxfp4", ("gemm_f_a8s8", IQ3S) => "gemm_f_a8s8_iq3s",
+        ("gemm_f_a8s8", IQ3XXS) => "gemm_f_a8s8_iq3xxs",
+        ("gemm_f_a8s8", Q6K) => "gemm_f_a8s8_q6k", ("gemm_f_a8s8", Q8_0) => "gemm_f_a8s8_q8",
+        ("gemm_f_mm", Q6K) => "gemm_f_mm_q6k", ("gemm_f_mm", Q8_0) => "gemm_f_mm_q8",
+        ("gemm_f_mm", Q5K) => "gemm_f_mm_q5k", ("gemm_f_mm", Q4K) => "gemm_f_mm_q4k", ("gemm_f_mm", F32) => "gemm_f_mm_f32",
+        ("gemm_f_mm", MXFP4) => "gemm_f_mm_mxfp4", ("gemm_f_mm", IQ3S) => "gemm_f_mm_iq3s", ("gemm_f_mm", IQ3XXS) => "gemm_f_mm_iq3xxs",
+        ("gemm_f_mm32", Q6K) => "gemm_f_mm32_q6k", ("gemm_f_mm32", Q8_0) => "gemm_f_mm32_q8",
+        _ => "",
     }
 }
 
@@ -1442,6 +1639,36 @@ impl Backend for Vk {
     /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
+
+    /// On an integrated GPU (`VK_EXT_external_memory_host`), import the mapped model pages so kernels read them in
+    /// place: no copy into device memory and no second resident copy. A discrete GPU returns false (host reads over
+    /// PCIe belong to the staging path). `STRATA_VK_MAP_HOST=1` forces it for tests.
+    fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
+        if !self.0.igpu && std::env::var_os("STRATA_VK_MAP_HOST").is_none() { return Ok(false); }
+        Ok(self.0.host_import(data)?.is_some())
+    }
+    fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_host(data) }
+    fn host_import_align(&self) -> usize { if self.0.ext_host { self.0.host_align } else { 0 } }
+    fn unified_memory(&self) -> bool { self.0.igpu }
+    fn unpin_host(&self, data: &[u8]) {
+        let (a, e) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let mut maps = self.0.host_maps.lock().unwrap_or_else(|x| x.into_inner());
+        let mut i = 0;
+        while i < maps.len() {
+            if maps[i].base <= a && e <= maps[i].end {
+                let m = maps.remove(i);
+                let _ = self.sync();
+                unsafe { self.0.dev.destroy_buffer(m.buf, None); self.0.dev.free_memory(m.mem, None); }
+            } else { i += 1; }
+        }
+    }
+    fn host_is_pinned(&self, data: &[u8]) -> bool { self.host_ptr(data).is_some() }
+    fn host_ptr(&self, data: &[u8]) -> Option<u64> {
+        if data.is_empty() { return None; }
+        let (a, e) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        let maps = self.0.host_maps.lock().ok()?;
+        maps.iter().find(|m| m.base <= a && e <= m.end).map(|m| m.addr + (a - m.base) as u64)
+    }
 
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
@@ -1771,6 +1998,7 @@ impl Backend for Vk {
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         self.gemm_raw(ty, rows, cols, tiles, n_tiles, 0, 0, x, x_stride, n_x, xrow, y, y_stride, act, 1.0f32)
     }
+    fn small_tile_bm(&self, nt: usize) -> Option<usize> { self.0.coop8.then(|| if nt <= 160 { 8 } else { 32 }) }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
@@ -1782,6 +2010,9 @@ impl Backend for Vk {
         Ok(())
     }
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> { self.gemvq(w, x, 0, 0, y, 0, 1) }
+    fn quantize_xq(&self, x: u64, x_stride: usize, n: usize, nt: usize, out: u64) -> anyhow::Result<()> { self.quant_xq(x, x_stride, n, nt, out) }
+    fn xq_buf(&self) -> Option<u64> { Some(self.1.addr()) }
+    fn gemv_xq(&self, w: &GpuTensor, x: u64, xq: u64, y: u64) -> anyhow::Result<()> { self.gemvq(w, x, 0, xq, y, 0, 1) }
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
     }
@@ -1930,8 +2161,14 @@ impl Backend for Vk {
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
     }
+    fn nemo_read_batch(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, nt: usize) -> anyhow::Result<()> {
+        self.run("nemo_read_batch", &[], [1, nt, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
+    }
     fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
         self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &(n as u32)])
+    }
+    fn nemo_write_batch(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, nt: usize) -> anyhow::Result<()> {
+        self.run("nemo_write_batch", &[], [n.div_ceil(256), nt, 1], &[&x, &mix, &wr, &u, &(n as u32)])
     }
     fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
@@ -1969,7 +2206,7 @@ impl Backend for Vk {
     fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
-        self.run("nemo_gdp_scan", &[], [h * dv / 4, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
+        self.run("nemo_gdp_scan", &[], [h, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
@@ -2313,6 +2550,10 @@ impl Backend for Vk {
         ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
         self.run("router_topk", topk_spec(n), [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &(sigmoid as u32)])
     }
+    fn nemo_route(&self, p: u64, bias: u64, ids: u64, wts: u64, inv: u64, n: usize, k: usize, norm: bool, scale: f32, t: usize) -> anyhow::Result<()> {
+        ensure!(n <= 512 && k <= 32, "nemo_route: {n} experts, top {k}");
+        self.run("nemo_route", topk_spec(n), [t, 1, 1], &[&p, &bias, &ids, &wts, &inv, &(n as u32), &(k as u32), &(norm as u32), &scale])
+    }
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
         let _ = (hid, hmin);
         debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
@@ -2346,7 +2587,9 @@ impl Vk {
         ensure!(xg > 0 && k % xg == 0, "moe_gemv: {k} slots in groups of {xg}");
         let (nc, ws, ntok) = (gemv_cols(self.0.llama, ty, cols)?, self.wspec(ty), k / xg);
         let (w2, y2) = pair.unwrap_or((0, 0));
-        if ty.float_x() {
+        // Apple/Borealis lowers packed int8 dot through integer ALU; dequant-to-f32 GEMV can be a faster route.
+        // Opt-in until measured on x86/AMD too.
+        if ty.float_x() || std::env::var_os("STRATA_VK_GEMV_F").is_some() {
             let z = if pair.is_some() { 2 } else { 1 };
             return self.run("moe_gemv_f", &ws, [rows, k, z], &[&w, &ids, &x, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
                 &(x_stride as u32), &(rows as u32), &nc, &(xg as u32)]);

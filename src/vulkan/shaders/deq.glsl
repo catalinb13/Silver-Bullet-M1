@@ -2,8 +2,13 @@
 // super-block (constant 2): ports of QI<T> and deq8<T> in kernels.cu, which port src/quant/mod.rs (from llama.cpp
 // ggml-quants.c, MIT License, ggml authors).
 #include "tables.glsl"
+#ifdef FIXED_T
+const uint T = FIXED_T;
+const uint SBB = FIXED_SBB;
+#else
 layout(constant_id = 1) const uint T = 0;
 layout(constant_id = 2) const uint SBB = 1024;
+#endif
 // With SHARED_TABLES defined, the IQ3_S / IQ3_XXS / IQ2_S grids come from shared memory, which the shader fills
 // with load_tables (all its invocations) first; the IQ4_NL LUT lives directly in register constants.
 // Bytes of kvalues_iq4nl 0-7 and 8-15. A select and a shift: a constant array indexed per value ran IQ4_NL at a
@@ -98,6 +103,15 @@ uvec2 ld8(U8 w, uint o) {
     if (A4) { U32 u = U32(a); return uvec2(u.v[0], u.v[1]); }
     uint sh = uint(a & 2) * 8, w0 = U32(a & ~3ul).v[0], w1 = U32((a & ~3ul) + 4).v[0], w2 = U32((a + 7) & ~3ul).v[0];
     return uvec2(uint(packUint2x32(uvec2(w0, w1)) >> sh), uint(packUint2x32(uvec2(w1, w2)) >> sh));
+}
+// 8 bytes at any byte alignment: three aligned word loads instead of eight byte loads (MXFP4 blocks are 17-aligned).
+uvec2 ld8a(U8 w, uint o) {
+    uint64_t a = uint64_t(w) + o, base = a & ~3ul;
+    uint sh = uint(a & 3) * 8;
+    uint w0 = U32(base).v[0], w1 = U32(base + 4).v[0], w2 = U32(base + 8).v[0];
+    uint64_t lo = uint64_t(w0) | (uint64_t(w1) << 32);
+    uint64_t v = sh == 0 ? lo : (lo >> sh) | (uint64_t(w2) << (64 - sh));
+    return uvec2(uint(v), uint(v >> 32));
 }
 #ifdef SHARED_TABLES
 void load_tables() {
@@ -303,13 +317,13 @@ void qi8(U8 w, uint b, uint sub, out int q[8], out float d, out float m) {
         uvec2 v = uvec2(u.v[0], u.v[1]);
         [[unroll]] for (uint i = 0; i < 8; i++) q[i] = fp4_lut(((i < 4 ? v.x : v.y) >> (8 * (i & 3) + sh)) & 15);
     } else if (T == 39) {  // MXFP4, 8 blocks of 17: an E8M0 scale, then 16 code bytes; byte 1 + j holds values j, 16 + j
-        // Blocks start at any byte, so the codes are read bytewise. The scale is halved for the doubled E2M1 values
-        // (unpack_mxfp4): 2^(e - 128), with e 0 and 1 as the subnormals 2^-128 and 2^-127. A device that flushes f32
-        // subnormals in arithmetic gives 0 for those two (values below 2^-123); the codes are integers here (the MMQ
-        // paths dot them with 8-bit activations), so the halving cannot move into them.
-        uint p = b + 17 * ib, r = l * 8, o = p + 1 + (r & 15), sh = r < 16 ? 0 : 4, e = u8_(w, p);
+        // Codes start at a 17-aligned byte, so load 8 bytes with aligned word loads. The scale is halved for the
+        // doubled E2M1 values (unpack_mxfp4): 2^(e - 128), with e 0 and 1 as the subnormals 2^-128 and 2^-127.
+        // A device that flushes f32 subnormals gives 0 for those two (values below 2^-123); the codes are integers.
+        uint p = b + 17 * ib, e = u8_(w, p), sh = (l >> 1) * 4;
         d = uintBitsToFloat(e < 2 ? 0x00200000u << e : (e - 1) << 23);
-        [[unroll]] for (uint i = 0; i < 8; i++) q[i] = fp4_lut((u8_(w, o + i) >> sh) & 15);
+        uvec2 v = ld8a(w, p + 1 + (l & 1) * 8);
+        [[unroll]] for (uint i = 0; i < 8; i++) q[i] = fp4_lut(((i < 4 ? v.x : v.y) >> (8 * (i & 3) + sh)) & 15);
     } else {  // IQ4_XS (23), IQ4_NL (20, 8 blocks of 18)
         uint r = l * 8, o;
         iq4_at(w, b, sub, o, d);

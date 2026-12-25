@@ -19,6 +19,10 @@ pub fn att_gqa_min() -> i32 {
 const _: () = assert!(ATT_SPLITS <= 256); // attn_merge keeps one weight per split in a 256-thread block
 /// Positions per GEMM tile. Prefill cuts its tile lists at this size.
 pub const GEMM_BM: usize = 128;
+/// Act flags for Vulkan small-position cooperative tile-list GEMMs (BM 8 / 16, matching the shader XM).
+pub const TILES8: i32 = 1 << 8;
+pub const TILES16: i32 = 1 << 9;
+pub const TILES32: i32 = 1 << 10;
 
 /// `len` bytes of device memory at device address `addr`, freed when the last clone drops.
 #[derive(Clone)]
@@ -280,6 +284,10 @@ pub trait Backend: Send {
     /// The same for pages the host writes into too (a prefill buffer evicted to RAM). False unless the backend can
     /// register those for writes: `pin_host` may have registered them read-only, and a copy into them would fail.
     fn pin_host_rw(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
+    /// Alignment `pin_host` ranges must have (VK_EXT_external_memory_host); 0 when host import is unsupported.
+    fn host_import_align(&self) -> usize { 0 }
+    /// Unified-memory device whose heaps share RAM with the host (Vulkan iGPU).
+    fn unified_memory(&self) -> bool { false }
     /// Release what `pin_host` registered over `data`, so the pages are evictable again. Backends that register
     /// nothing need nothing; a partial overlap with a registration fails silently.
     fn unpin_host(&self, _data: &[u8]) {}
@@ -409,6 +417,8 @@ pub trait Backend: Send {
     /// y = silu(y) * result (SwiGLU with the gate already in y), 2 adds to y; `| SAME_X` as below. `n_x`: rows of x
     /// the tiles read.
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()>;
+    /// Position tile for grouped tile-list GEMMs when the backend has a faster small-position kernel (8 or 16); None = GEMM_BM.
+    fn small_tile_bm(&self, _nt: usize) -> Option<usize> { None }
     /// Whether `gemm` and `gemm_dense` run on int8 tensor cores for `ty` (the alternative is f16 products), so tests
     /// and callers build their reference the way this backend will.
     fn int8_gemm(&self, ty: GgmlType) -> bool;
@@ -447,6 +457,13 @@ pub trait Backend: Send {
     /// For j < k with ids[j] >= 0: y[j] = W_j x[j / xg], where W_j is the `rows` x `cols` matrix at w + ids[j] * stride
     /// bytes. `pair` = (w2, y2) also computes the same product for the matrices at byte offset w2 into the output at
     /// byte offset y2. `xq` (not 0): x pre-quantized by `quant_xq` (k / xg rows), read in place of x.
+    /// Quantize `nt` rows of `n` floats into the backend's shared quantized-x scratch for `gemv_xq`.
+    fn quantize_xq(&self, _x: u64, _x_stride: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> {
+        anyhow::bail!("quantize_xq not supported")
+    }
+    fn xq_buf(&self) -> Option<u64> { None }
+    /// GEMV with an already quantized activation (`xq`); float-x weights use `x` directly.
+    fn gemv_xq(&self, w: &GpuTensor, x: u64, _xq: u64, y: u64) -> anyhow::Result<()> { self.gemv(w, x, y) }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()>;
     /// `moe_gemv` in about `blocks` thread blocks (more rows a warp): for weights read over PCIe (the host share),
     /// whose blocks wait on the link and would otherwise hold SMs the VRAM GEMVs beside them need.
@@ -549,8 +566,10 @@ pub trait Backend: Send {
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
+    fn nemo_read_batch(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_batch not implemented", self.name()) }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    fn nemo_write_batch(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write_batch not implemented", self.name()) }
     /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
@@ -964,6 +983,10 @@ pub trait Backend: Send {
     /// MiniCPM5's biased selection and unbiased normalized weights for prefill rows.
     fn minicpm5_router_topk(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _ids: u64, _wts: u64, _t: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
+    }
+    /// NemoChonk routing on device: biased top-k ids, unbiased normalized weights, and the identity pair map.
+    fn nemo_route(&self, _p: u64, _bias: u64, _ids: u64, _wts: u64, _inv: u64, _n: usize, _k: usize, _norm: bool, _scale: f32, _t: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: NemoChonk device routing is not implemented", self.name())
     }
     /// MiniCPM5 selects sigmoid router scores plus bias, but weights the chosen experts with the unbiased scores.
     fn minicpm5_moe_route(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32) -> anyhow::Result<()> {

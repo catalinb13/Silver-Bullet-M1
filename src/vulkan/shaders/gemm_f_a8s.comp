@@ -1,0 +1,138 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+// NemoChonk narrow MoE cooperative GEMM, matching llama.cpp's Apple/Borealis narrow tiles: 128 output rows x
+// XM_TILE (8 or 16) positions per 256-invocation workgroup (8 warps), BK=32 (20-word shared stride, 16-byte aligned).
+// Each warp owns 16 output rows and XM_TILE positions: 2 accumulators for XM_TILE=8, 4 for XM_TILE=16.
+#ifndef XM_TILE
+#define XM_TILE 32
+#endif
+// XM_TILE=32 uses 8 warps, each warp 32 positions x 16 rows; XM_TILE=8/16 use 8 warps with XM_TILE positions x 16 rows.
+#define THREADS 256
+const uint WARPS = THREADS / 32;
+layout(local_size_x = THREADS) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
+const uint XM = XM_TILE, BN = 128, BK = 32, PW = 20, AP = XM_TILE / 8;
+#ifdef F16ACC
+#define ACC coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#else
+#define ACC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#endif
+#define IDX coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define MA  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MB  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+shared uint xs[XM * PW], ws[BN * PW];
+shared float ix[128];
+uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
+// Weight K step kb (32 columns): each invocation decodes 8 values of two rows (tid/4 + 64 q); j=tid%4 picks
+// the 8-column group inside the 32-column step. sub = (kb % 8) * 4 + j indexes 8-value groups in the 256 block.
+#if defined(FIXED_T) && FIXED_T == 39 && !defined(NO_MXLOADER)
+// MXFP4: a 32-column step is exactly one 17-byte block. Two invocations per row each read 8 code bytes once and
+// decode both nibbles: low nibbles are columns j*8..j*8+7, high nibbles columns 16+j*8..23+j*8.
+void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
+    uint row = tid >> 1, j = tid & 1, blk = kb & 7;
+    if (tid >= 256) { wv = uint[8](0, 0, 0, 0, 0, 0, 0, 0); return; }
+    float lo[8], hi[8];
+    [[unroll]] for (uint i = 0; i < 8; i++) { lo[i] = 0.0; hi[i] = 0.0; }
+    if (n0 + row < p.rows) {
+        uint base = (n0 + row) * rowb(p.nk * 32) + (kb >> 3) * SBB + 17 * blk;
+        uint e = u8_(wt, base);
+        float d = uintBitsToFloat(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        uvec2 bytes = ld8a(wt, base + 1 + j * 8);
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            uint b = (i < 4 ? bytes.x : bytes.y) >> (8 * (i & 3));
+            lo[i] = d * float(fp4_lut(b & 15));
+            hi[i] = d * float(fp4_lut((b >> 4) & 15));
+        }
+    }
+    [[unroll]] for (uint e = 0; e < 4; e++) {
+        wv[e] = h2(lo[2 * e], lo[2 * e + 1]);
+        wv[4 + e] = h2(hi[2 * e], hi[2 * e + 1]);
+    }
+}
+void stw(uint tid, uint wv[8]) {
+    if (tid >= 256) return;
+    uint row = tid >> 1, j = tid & 1;
+    [[unroll]] for (uint e = 0; e < 4; e++) {
+        ws[row * PW + j * 4 + e] = wv[e];
+        ws[row * PW + 8 + j * 4 + e] = wv[4 + e];
+    }
+}
+#else
+void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
+    uint sb = kb >> 3, part = kb & 7, j = tid & 3, r = tid >> 2;
+    if (tid >= 256) { wv = uint[8](0, 0, 0, 0, 0, 0, 0, 0); return; }
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = r + 64 * q;
+        float v[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        if (n0 + row < p.rows) deq8(wt, (n0 + row) * rowb(p.nk * 32) + sb * SBB, part * 4 + j, v);
+        [[unroll]] for (uint e = 0; e < 4; e++) wv[4 * q + e] = h2(v[2 * e], v[2 * e + 1]);
+    }
+}
+void stw(uint tid, uint wv[8]) {
+    if (tid >= 256) return;
+    uint j = tid & 3, r = tid >> 2;
+    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(r + 64 * q) * PW + j * 4 + e] = wv[4 * q + e];
+}
+#endif
+void main() {
+    uint tid = gl_LocalInvocationID.x, w = WARP, n0 = gl_WorkGroupID.x * BN, m0, cnt;
+    U8 wt;
+    if (uint64_t(p.tiles) != 0) {
+        uint64_t t = p.tiles.v[2 * gl_WorkGroupID.y + 1];
+        wt = U8(p.tiles.v[2 * gl_WorkGroupID.y]); m0 = uint(t); cnt = uint(t >> 32);
+    } else {
+        wt = U8(p.wd); m0 = gl_WorkGroupID.y * XM; cnt = min(XM, p.nd - m0);
+    }
+    uint wm = 0, wn = w * 16;
+    for (uint i = tid; i < 128; i += THREADS) ix[i] = float(i < 64 ? i / 8 : (i - 64) % 8);
+    load_tables();
+    ACC acc[AP * 2];
+    [[unroll]] for (uint i = 0; i < AP * 2; i++) acc[i] = ACC(0.0);
+    // X: 8 invocations per position, each converts 4 floats; only the first XM*8 invocations load.
+    uint xr = tid >> 3, xc = (tid & 7) * 4, xb = ~0u;
+    if (tid < XM * 8)
+        xb = xr < cnt ? ((uint64_t(p.xrow) != 0 ? uint(p.xrow.v[m0 + xr]) : m0 + xr) * p.xs + xc) / 4 : ~0u;
+    uint wv[8];
+    ldw(wt, n0, 0, tid, wv);
+    stw(tid, wv);
+    for (uint kb = 0; kb < p.nk; kb++) {
+        if (tid < XM * 8) {
+            vec4 v = xb != ~0u ? p.x.v[xb + kb * BK / 4] : vec4(0.0);
+            v = clamp(v, vec4(-65504.0), vec4(65504.0));
+            xs[xr * PW + xc / 2] = h2(v.x, v.y); xs[xr * PW + xc / 2 + 1] = h2(v.z, v.w);
+        }
+        barrier();
+        if (kb + 1 < p.nk) ldw(wt, n0, kb + 1, tid, wv);
+        [[unroll]] for (uint kk = 0; kk < BK; kk += 8) {
+            MB b[2];
+            [[unroll]] for (uint j = 0; j < 2; j++)
+                coopMatLoad(b[j], ws, (wn + 8 * j) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutColumnMajor);
+            MA a[AP];
+            [[unroll]] for (uint i = 0; i < AP; i++)
+                coopMatLoad(a[i], xs, (wm + 8 * i) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint i = 0; i < AP; i++) [[unroll]] for (uint j = 0; j < 2; j++)
+                acc[2 * i + j] = coopMatMulAdd(a[i], b[j], acc[2 * i + j]);
+        }
+        barrier();
+        if (kb + 1 < p.nk) stw(tid, wv);
+    }
+    IDX ri, ci;
+    coopMatLoad(ri, ix, 0, 8, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(ci, ix, 64, 8, gl_CooperativeMatrixLayoutRowMajor);
+    for (uint e = 0; e < ri.length(); e++) {
+        [[unroll]] for (uint i = 0; i < AP; i++) [[unroll]] for (uint j = 0; j < 2; j++) {
+            uint r = wm + 8 * i + uint(ri[e]), n = wn + 8 * j + uint(ci[e]);
+            if (r >= cnt || n0 + n >= p.rows) continue;
+            uint o = (m0 + r) * p.ys + n0 + n;
+            float v = float(acc[2 * i + j][e]) * p.sc;
+            p.y.v[o] = p.act == 0 ? v : p.act == 1 ? silu(p.y.v[o]) * v : p.y.v[o] + v;
+        }
+    }
+}
