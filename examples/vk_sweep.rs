@@ -215,6 +215,89 @@ fn main() {
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }
             }
         }
+        "gemvn" => {
+            // gemvn <rows> <cols> <blk_bytes> <blk_elems> <nt> <iters> <f16x> <spv:rpw[:label]>...
+            // SoA weight layout of gemvn_f_soa.comp (Q6_K: N*210, Q8_0: N*34 bytes, N = rows * cols/blk_elems);
+            // random bytes, since this measures the memory traffic and ALU of one nt-row pass.
+            let rows: usize = args[2].parse().unwrap();
+            let cols: usize = args[3].parse().unwrap();
+            let bb: usize = args[4].parse().unwrap();
+            let be: usize = args[5].parse().unwrap();
+            let nt: usize = args[6].parse().unwrap();
+            let iters: usize = args[7].parse().unwrap();
+            let f16x: bool = args[8].parse::<usize>().unwrap() != 0;
+            let wb = rows * (cols / be) * bb;
+            let wdata = make_bytes(wb, 999, bb, 0, bb == 17);
+            let (_, _, wa, _) = ctx.alloc_host(wb, Some(&wdata));
+            let xb = if f16x {
+                let n = nt * cols;
+                let data: Vec<u8> = vec![0x00u8, 0x3c].into_iter().cycle().take(n * 2).collect();
+                ctx.alloc_host(n * 2, Some(&data)).2
+            } else {
+                let xdata: Vec<f32> = (0..nt * cols).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+                ctx.alloc_host(nt * cols * 4, Some(unsafe { std::slice::from_raw_parts(xdata.as_ptr().cast(), nt * cols * 4) })).2
+            };
+            let (_, _, ya, yp) = ctx.alloc_host(rows * 4, None);
+            let mut pc = vec![];
+            push_u64(&mut pc, wa); push_u64(&mut pc, xb); push_u64(&mut pc, ya);
+            push_u32(&mut pc, rows as u32); push_u32(&mut pc, cols as u32);
+            push_u32(&mut pc, cols as u32); push_u32(&mut pc, rows as u32); push_u32(&mut pc, nt as u32);
+            push_f32(&mut pc, 1.0);
+            for spec in &args[9..] {
+                let mut it = spec.split(':');
+                let spv = it.next().unwrap();
+                let rpw: u32 = it.next().unwrap().parse().unwrap();
+                let label = it.next().unwrap_or(spv);
+                let pipe = ctx.load_pipe(spv, &[]);
+                let dt = ctx.run_timed(pipe, &pc, (rows as u32).div_ceil(rpw), 1, iters, 3);
+                let sum: f64 = if yp.is_null() { 0.0 } else {
+                    let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), rows) };
+                    y.iter().map(|&v| v as f64).sum()
+                };
+                println!("{label:32} {:6.1} us ({:5.1} GB/s w) sum={sum:.3}", dt * 1e6, wb as f64 / dt / 1e9);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
+        "gemvq" => {
+            // gemvq <rows> <cols> <blk_bytes> <blk_elems> <nt> <iters> <spv:split[:label]>...
+            // The pre-quantized-activation path (gemv_q.comp): int8 x rows + f32 scales per 32 behind them.
+            let rows: usize = args[2].parse().unwrap();
+            let cols: usize = args[3].parse().unwrap();
+            let bb: usize = args[4].parse().unwrap();
+            let be: usize = args[5].parse().unwrap();
+            let nt: usize = args[6].parse().unwrap();
+            let iters: usize = args[7].parse().unwrap();
+            let rb = (cols / be) * bb;
+            let wb = rb * rows;
+            let wdata = make_bytes(wb, 777, bb, if bb == 210 { 208 } else { 0 }, bb == 17);
+            let (_, _, wa, _) = ctx.alloc_host(wb, Some(&wdata));
+            let xqlen = nt * (cols + (cols / 32) * 4);
+            let xqdata = vec![1u8; xqlen];
+            let (_, _, xqa, _) = ctx.alloc_host(xqlen, Some(&xqdata));
+            let (_, _, ya, yp) = ctx.alloc_host(nt * rows * 4, None);
+            let mut pc = vec![];
+            push_u64(&mut pc, wa); push_u64(&mut pc, xqa); push_u64(&mut pc, ya);
+            push_u64(&mut pc, 0); push_u64(&mut pc, 0); push_u64(&mut pc, 0);
+            push_u32(&mut pc, rows as u32); push_u32(&mut pc, rows as u32); push_u32(&mut pc, 0);
+            push_u32(&mut pc, cols as u32); push_f32(&mut pc, 1.0); push_f32(&mut pc, 0.0);
+            let (tab, _) = rusting_strata::vulkan::iq_tables();
+            let (_, _, taba, _) = ctx.alloc_host(tab.len(), Some(&tab));
+            let (tab_lo, tab_hi) = (taba as u32, (taba >> 32) as u32);
+            for spec in &args[8..] {
+                let mut it = spec.split(':');
+                let spv = it.next().unwrap();
+                let split: u32 = it.next().unwrap().parse().unwrap();
+                let label = it.next().unwrap_or(spv);
+                let pipe = ctx.load_pipe(spv, &[0, 0, 0, tab_lo, tab_hi, nt as u32, split]);
+                let dt = ctx.run_timed(pipe, &pc, (rows as u32).div_ceil(8 / split), 1, iters, 3);
+                let sum: f64 = if yp.is_null() { 0.0 } else {
+                    let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), rows) };
+                    y.iter().map(|&v| v as f64).sum()
+                };
+                println!("{label:32} {:6.1} us ({:5.1} GB/s w) sum={sum:.3}", dt * 1e6, wb as f64 / dt / 1e9);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
         "moe" => {
             // moe <rows> <cols> <blk_bytes> <blk_elems> <k> <xg> <n_exp> <iters> <spv:rpw[:label]>...
             let rows: usize = args[2].parse().unwrap();
