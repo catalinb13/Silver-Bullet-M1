@@ -628,6 +628,8 @@ pub trait Backend: Send {
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
     fn nemo_read_batch(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_batch not implemented", self.name()) }
+    /// Same weighted stream readout as `nemo_read_batch`, but raw: no RMSNorm and no affine (`o = w . x`).
+    fn nemo_read_raw(&self, _x: u64, _w: u64, _o: u64, _n: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_raw not implemented", self.name()) }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
     /// Fused `nemo_write(_add)` + `nemo_read` (+ optional second router `nemo_read`) in one dispatch.

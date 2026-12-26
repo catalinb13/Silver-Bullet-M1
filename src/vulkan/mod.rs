@@ -235,6 +235,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_gdp_norm", include_bytes!("spv/nemo_gdp_norm.spv")),
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
     ("nemo_read_batch", include_bytes!("spv/nemo_read_batch.spv")),
+    ("nemo_read_raw", include_bytes!("spv/nemo_read_raw.spv")),
     ("nemo_moe_combine_norm", include_bytes!("spv/nemo_moe_combine_norm.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_write_batch", include_bytes!("spv/nemo_write_batch.spv")),
@@ -2676,6 +2677,9 @@ impl Backend for Vk {
     }
     fn nemo_read_batch(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, nt: usize) -> anyhow::Result<()> {
         self.run("nemo_read_batch", &[], [1, nt, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
+    }
+    fn nemo_read_raw(&self, x: u64, w: u64, o: u64, n: usize, nt: usize) -> anyhow::Result<()> {
+        self.run("nemo_read_raw", &[], [1, nt, 1], &[&x, &w, &o, &(n as u32)])
     }
     fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
         self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &0u64, &(n as u32)])

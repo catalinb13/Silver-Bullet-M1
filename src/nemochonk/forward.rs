@@ -1191,7 +1191,11 @@ impl<'a> NemoModel<'a> {
                     let b = &*d.parts[0].be;
                     let nd = self.ndev.as_ref().unwrap();
                     let n_taps = tap_layers.len();
-                    if matches!(tap_mode, 2 | 5 | 6 | 7 | 9 | 10 | 11 | 12 | 13 | 15 | 16) {
+                    if tap_mode == 17 {
+                        // DFlash2 `block_readout` contract: raw weighted sum of the post-FFN streams, no norm.
+                        let rw = if il + 1 < cfg.n_layer { nd.layers[il + 1].attn_hc.read() } else { nd.head_read.addr() };
+                        b.nemo_read_raw(xs_dev.addr(), rw, tap_tmp.addr(), n, nt).expect("tap read raw");
+                    } else if matches!(tap_mode, 2 | 5 | 6 | 7 | 9 | 10 | 11 | 12 | 13 | 15 | 16) {
                         // Unnormed weighted sum / mean / single-stream (bring-up diagnostic only).
                         if tap_mode == 13 && il == cfg.n_layer - 1 {
                             b.nemo_read_batch(xs_dev.addr(), nd.head_read.addr(), nd.out_norm.addr(), tap_tmp.addr(), n, eps, nt).expect("tap read");
