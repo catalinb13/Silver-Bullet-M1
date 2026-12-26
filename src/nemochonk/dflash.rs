@@ -35,9 +35,11 @@ struct DfLayer<'a> {
 
 struct DfSelector<'a> {
     hidden_proj: Mat<'a>, // [rank, n_embd] on GPU
-    pred_data: &'a [u8],
+    /// Codebook and successor tables, dequantized rows the host picks candidates from. Held in memory, not borrowed
+    /// from the mmap'd file: a GGUF larger than RAM on a compressed filesystem makes an uncached row cost ms.
+    pred_data: Vec<u8>,
     pred_ty: GgmlType,
-    succ_data: &'a [u8],
+    succ_data: Vec<u8>,
     succ_ty: GgmlType,
     rank: usize,
     top_k: usize,
@@ -196,9 +198,9 @@ impl<'a> NemoDFlash<'a> {
             let succ_m = Mat::load_host(g, "dflash.selector.succ_codebook.weight")?;
             Some(DfSelector {
                 hidden_proj,
-                pred_data: pred_m.data,
+                pred_data: pred_m.data.to_vec(),
                 pred_ty: pred_m.ty,
-                succ_data: succ_m.data,
+                succ_data: succ_m.data.to_vec(),
                 succ_ty: succ_m.ty,
                 rank: selector_rank,
                 top_k: selector_top_k.clamp(1, 32),

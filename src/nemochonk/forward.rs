@@ -82,9 +82,15 @@ impl VerifySnap {
     pub fn taps_addr(&self) -> u64 { self.taps_dev.addr() }
 }
 
+/// Rows of `token_embd` kept dequantized in `NemoModel::emb_cache`.
+const EMB_CACHE: usize = 256;
+
 pub struct NemoModel<'a> {
     pub cfg: NemoConfig,
     tok_embd: Mat<'a>,
+    /// Dequantized rows of `tok_embd` by token id, at most `EMB_CACHE` of them: its host copy lies in the mmap'd
+    /// GGUF, and a row whose page is not cached (a file larger than RAM on a compressed filesystem) costs ms.
+    emb_cache: std::cell::RefCell<std::collections::HashMap<u32, Vec<f32>>>,
     out_norm: Vec<f32>,
     out_w: Mat<'a>,
     head_read: Vec<f32>,
@@ -397,6 +403,7 @@ impl<'a> NemoModel<'a> {
         }
         let model = NemoModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
+            emb_cache: Default::default(),
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w,
             head_read: vec_f32(g, "hc_head_read.weight")?,
@@ -684,7 +691,16 @@ impl<'a> NemoModel<'a> {
 
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
 
-    pub fn embed_tok(&self, tok: u32, dst: &mut [f32]) { self.tok_embd.row_into(tok as usize, dst); }
+    /// Dequantized row `tok` of `tok_embd`, kept in `emb_cache`.
+    pub fn embed_tok(&self, tok: u32, dst: &mut [f32]) {
+        let mut c = self.emb_cache.borrow_mut();
+        if let Some(v) = c.get(&tok) { dst.copy_from_slice(v); return; }
+        if c.len() >= EMB_CACHE { c.clear(); }
+        let mut v = vec![0f32; self.tok_embd.cols];
+        self.tok_embd.row_into(tok as usize, &mut v);
+        dst.copy_from_slice(&v);
+        c.insert(tok, v);
+    }
 
     pub fn out_w(&self) -> &Mat<'a> { &self.out_w }
 
@@ -756,7 +772,7 @@ impl<'a> NemoModel<'a> {
             let mut xs = Vec::with_capacity(nt * 3 * n);
             for &t in &toks[done..done + nt] {
                 let mut emb = vec![0f32; n];
-                self.tok_embd.row_into(t as usize, &mut emb);
+                self.embed_tok(t, &mut emb);
                 for _ in 0..3 { xs.extend_from_slice(&emb); }
             }
             let t0 = std::time::Instant::now();
@@ -784,7 +800,7 @@ impl<'a> NemoModel<'a> {
         let mut xs = Vec::with_capacity(nt * 3 * n);
         for &t in toks {
             let mut emb = vec![0f32; n];
-            self.tok_embd.row_into(t as usize, &mut emb);
+            self.embed_tok(t, &mut emb);
             for _ in 0..3 { xs.extend_from_slice(&emb); }
         }
         let t0 = std::time::Instant::now();
@@ -1308,7 +1324,7 @@ impl<'a> NemoModel<'a> {
             let mut xs: Vec<f32> = Vec::with_capacity(nt * 3 * n);
             for &t in toks {
                 let mut emb = vec![0f32; n];
-                self.tok_embd.row_into(t as usize, &mut emb);
+                self.embed_tok(t, &mut emb);
                 for _ in 0..3 { xs.extend_from_slice(&emb); }
             }
             return self.forward_prefill_dev(&xs, nt, p0, want, t0);
@@ -1319,7 +1335,7 @@ impl<'a> NemoModel<'a> {
         let mut xs: Vec<f32> = Vec::with_capacity(nt * 3 * n);
         for &t in toks {
             let mut emb = vec![0f32; n];
-            self.tok_embd.row_into(t as usize, &mut emb);
+            self.embed_tok(t, &mut emb);
             for _ in 0..3 { xs.extend_from_slice(&emb); }
         }
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
@@ -1397,7 +1413,7 @@ impl<'a> NemoModel<'a> {
         let cfg = &self.cfg;
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         let mut emb = vec![0f32; cfg.n_embd];
-        self.tok_embd.row_into(tok as usize, &mut emb);
+        self.embed_tok(tok, &mut emb);
         let nd = self.ndev.as_ref().unwrap();
         let lock = || dev::get().unwrap().lock().unwrap();
         nd.embed(&lock(), &emb).expect("nemochonk: embed");
