@@ -42,6 +42,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("dflash_qknorm_rope", include_bytes!("spv/dflash_qknorm_rope.spv")),
     ("dflash_attn", include_bytes!("spv/dflash_attn.spv")),
+    ("dflash_fp8_qdq", include_bytes!("spv/dflash_fp8_qdq.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_a8", include_bytes!("spv/gemm_f_a8.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
@@ -129,8 +130,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_q8_m8_soa", include_bytes!("spv/gemvn_q8_m8_soa.spv")),
     ("gemvn_f32_m4", include_bytes!("spv/gemvn_f32_m4.spv")),
     ("gemvn_f32_m8", include_bytes!("spv/gemvn_f32_m8.spv")),
+    ("gemvn_f32_l16_m4", include_bytes!("spv/gemvn_f32_l16_m4.spv")),
     ("gemvn_bf16_m4", include_bytes!("spv/gemvn_bf16_m4.spv")),
     ("gemvn_bf16_m8", include_bytes!("spv/gemvn_bf16_m8.spv")),
+    ("gemvn_bf16_l32_m4", include_bytes!("spv/gemvn_bf16_l32_m4.spv")),
     ("gemvn_q5k_m4", include_bytes!("spv/gemvn_q5k_m4.spv")),
     ("gemvn_q5k_m8", include_bytes!("spv/gemvn_q5k_m8.spv")),
 ("f32_to_f16", include_bytes!("spv/f32_to_f16.spv")),
@@ -1893,8 +1896,12 @@ impl Vk {
                 (Q8_0, _) => ("gemvn_q8_m4_soa", 16),
                 (Q5K, 1..=4) => ("gemvn_q5k_m4", 32),
                 (Q5K, _) => ("gemvn_q5k_m8", 32),
+                // Few-row matrices (routers, ssm_alpha/beta) need more lanes per row than LPR=8
+                // gives, or the grid is only a couple of workgroups: 2 WGs for a 24x3072 BF16 gate.
+                (F32, 1..=4) if rows <= 2048 => ("gemvn_f32_l16_m4", 8),
                 (F32, 1..=4) => ("gemvn_f32_m4", 16),
                 (F32, _) => ("gemvn_f32_m8", 16),
+                (BF16, 1..=4) if rows <= 256 => ("gemvn_bf16_l32_m4", 4),
                 (BF16, 1..=4) => ("gemvn_bf16_m4", 16),
                 (BF16, _) => ("gemvn_bf16_m8", 16),
                 _ => return Ok(false),
@@ -2966,6 +2973,9 @@ impl Backend for Vk {
     }
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
         self.run("dflash2_conv", &[], [h.div_ceil(256), t, 1], &[&x, &dyn_w, &base, &out, &(h as u32), &(gs as u32), &(k as u32), &(t as u32), &(part as u32)])
+    }
+    fn dflash_fp8_qdq(&self, x: u64, o: u64, rows: usize, cols: usize) -> anyhow::Result<()> {
+        self.run("dflash_fp8_qdq", &[], [rows, 1, 1], &[&x, &o, &(rows as u32), &(cols as u32)])
     }
     fn dflash_qknorm_rope(&self, q: u64, k: u64, v: u64, qn: u64, kn: u64, kc: u64, vc: u64,
                           nh: usize, nkv: usize, hd: usize, pos0: usize, b_len: usize, do_rope: bool, eps: f32, theta: f32) -> anyhow::Result<()> {

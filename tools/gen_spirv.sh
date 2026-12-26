@@ -126,6 +126,10 @@ for m in 4 8; do
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_bf16_m${m}.spv" gemvn_f_soa.comp
     "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=4 -DMAX_M=$m -o "$out/gemvn_q5k_m${m}.spv" gemvn_f_q5k_u4.comp
 done
+# Few-row F32/BF16 m4 GEMVs (routers, ssm_alpha/beta): one workgroup per row or two needs more lanes per
+# row than the default LPR=8, which leaves a 512x3072 router at 32 WGs / 152 GB/s and a 24x3072 gate at 2 WGs.
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=0 -DFAST_WG=128 -DLPR=16 -DMAX_M=4 -o "$out/gemvn_f32_l16_m4.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=32 -DMAX_M=4 -o "$out/gemvn_bf16_l32_m4.spv" gemvn_f_soa.comp
 # F16-activation multi-row GEMVs (1.5-2.1x faster on Q5_K/Q6_K/Q8_0 small-batch verify and DFlash2 drafting).
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=4 -o "$out/gemvn_q6k_f16_m4_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=4 -o "$out/gemvn_q8_f16_m4_soa.spv" gemvn_f_soa.comp

@@ -79,8 +79,10 @@ pub struct NemoDFlash<'a> {
     th: Buf,
     logits: Buf,
     h_proj: Buf,
+    tq: Buf,
     max_commit: usize,
     no_selector: bool,
+    qdq: bool,
 }
 
 fn vec_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
@@ -223,6 +225,8 @@ impl<'a> NemoDFlash<'a> {
         let th = b.alloc(4 * max_commit * n_embd)?;
         let logits = b.alloc(4 * (max_b - 1) * target_n_vocab)?;
         let h_proj = b.alloc(4 * (max_b - 1) * sel_r)?;
+        // fp8-E4M3 QDQ copy of the concatenated tap rows that `fc` projects.
+        let tq = b.alloc(4 * max_commit * fc.cols)?;
         d.drop_repack_tmp();
 
         crate::say!(
@@ -233,8 +237,9 @@ impl<'a> NemoDFlash<'a> {
             block_size, mask_token_id, target_layers, kv_cap, pos: 0,
             n_embd, n_ff, n_head, n_head_kv, head_dim, eps, rope_theta,
             conv_k, conv_gs, swa_window, fc, hidden_norm, out_norm, layers, selector,
-            x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, max_commit,
+            x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, tq, max_commit,
             no_selector: std::env::var_os("STRATA_DFLASH_NO_SELECTOR").is_some(),
+            qdq: std::env::var_os("STRATA_DFLASH_NO_FP8_QDQ").is_none(),
         })
     }
 
@@ -263,6 +268,11 @@ impl<'a> NemoDFlash<'a> {
         while off < nt {
             let cnt = (nt - off).min(self.max_commit);
             let src = taps_addr + (4 * off * self.fc.cols) as u64;
+            // The drafter's `fc` was trained on per-token fp8-E4M3 QDQ'd tap rows (tessera dflash2_fuse).
+            let src = if self.qdq {
+                b.dflash_fp8_qdq(src, self.tq.addr(), cnt, self.fc.cols)?;
+                self.tq.addr()
+            } else { src };
             Self::proj(d, &self.fc, src, self.th.addr(), cnt)?;
             b.rms_norm(self.th.addr(), self.n_embd, self.hidden_norm.addr(), self.th.addr(), self.n_embd, self.n_embd, cnt, self.eps)?;
             let pos0 = self.pos + off;

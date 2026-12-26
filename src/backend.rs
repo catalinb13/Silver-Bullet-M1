@@ -925,6 +925,11 @@ pub trait Backend: Send {
     }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
+    /// DFlash2 drafter input: per-row OCP FP8 E4M3 quantize-dequantize of the `rows x cols` f32 rows at `x`
+    /// into `o` (no aliasing) — the QDQ the drafter's `fc` is trained on.
+    fn dflash_fp8_qdq(&self, _x: u64, _o: u64, _rows: usize, _cols: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: dflash_fp8_qdq not implemented", self.name())
+    }
     /// DFlash2 per-head RMSNorm + optional NeoX RoPE, writing K/V straight into the draft cache at `pos0..pos0+b_len`.
     #[allow(clippy::too_many_arguments)]
     fn dflash_qknorm_rope(&self, _q: u64, _k: u64, _v: u64, _qn: u64, _kn: u64, _kc: u64, _vc: u64,
