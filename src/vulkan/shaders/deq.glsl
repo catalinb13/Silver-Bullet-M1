@@ -108,9 +108,9 @@ uvec2 ld8(U8 w, uint o) {
 uvec2 ld8a(U8 w, uint o) {
     uint64_t a = uint64_t(w) + o, base = a & ~3ul;
     uint sh = uint(a & 3) * 8;
-    uint w0 = U32(base).v[0], w1 = U32(base + 4).v[0], w2 = U32(base + 8).v[0];
+    uint w0 = U32(base).v[0], w1 = U32(base + 4).v[0];
     uint64_t lo = uint64_t(w0) | (uint64_t(w1) << 32);
-    uint64_t v = sh == 0 ? lo : (lo >> sh) | (uint64_t(w2) << (64 - sh));
+    uint64_t v = sh == 0 ? lo : (lo >> sh) | (uint64_t(U32(base + 8).v[0]) << (64 - sh));
     return uvec2(uint(v), uint(v >> 32));
 }
 #ifdef SHARED_TABLES

@@ -26,16 +26,208 @@ shared float ix[128];
 uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
 // W step kb as halves: invocation decodes values 8 j .. 8 j + 7 of rows tid / 8 + 64 q (q < 2) into wv[4 q ..].
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
-    uint sb = kb / 4, part = kb % 4, j = tid % 8;
+    uint sblk = kb / 4, part = kb % 4, j = tid % 8;
+#if defined(FIXED_T) && FIXED_T == 39
+    // Fast MXFP4 loader (XM=64 tile lists for hot experts u > 32): 4 threads per 32-value block, branchless E2M1->F16.
+    uint rb = p.nk * 64u * 136u / 256u;
+    uint blk = (part << 1u) | (j >> 2u), qj = j & 3u;
+#ifdef SOA_W
+    uint nb = p.nk * 2u;
+    uint N = p.rows * nb;
+    uint64_t wb = uint64_t(wt);
+#endif
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 64u * q;
+        if (n0 + row < p.rows) {
+#ifdef SOA_W
+            uint idx = (n0 + row) * nb + sblk * 8u + blk;
+            uint e = uint(U8(wb + uint64_t(N) * 16ul).v[idx]);
+            float d = uintBitsToFloat((min(e, 240u) + 14u) << 23u);
+            uint qw = U32(wb + uint64_t(idx) * 16ul + uint64_t(qj * 4u)).v[0];
+#else
+            uint base = (n0 + row) * rb + sblk * 136u + 17u * blk;
+            uint e = u8_(wt, base);
+            float d = uintBitsToFloat((min(e, 240u) + 14u) << 23u);
+            uint64_t a = uint64_t(wt) + base + 1u + qj * 4u, ab = a & ~3ul;
+            uint sh = uint(a & 3ul) * 8u, w0 = U32(ab).v[0];
+            uint qw = sh == 0u ? w0 : ((w0 >> sh) | (U32(ab + 4ul).v[0] << (32u - sh)));
+#endif
+            uint l0 = qw & 0x0F0F0F0Fu, h0 = (qw >> 4u) & 0x0F0F0F0Fu;
+            uint l1 = l0 >> 16u, h1 = h0 >> 16u;
+            uint e0 = ((l0 & 0x0007u) << 9u) | ((l0 & 0x0008u) << 12u) | ((l0 & 0x0700u) << 17u) | ((l0 & 0x0800u) << 20u);
+            uint e1 = ((l1 & 0x0007u) << 9u) | ((l1 & 0x0008u) << 12u) | ((l1 & 0x0700u) << 17u) | ((l1 & 0x0800u) << 20u);
+            uint e2 = ((h0 & 0x0007u) << 9u) | ((h0 & 0x0008u) << 12u) | ((h0 & 0x0700u) << 17u) | ((h0 & 0x0800u) << 20u);
+            uint e3 = ((h1 & 0x0007u) << 9u) | ((h1 & 0x0008u) << 12u) | ((h1 & 0x0700u) << 17u) | ((h1 & 0x0800u) << 20u);
+            wv[4 * q] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e0)) * d));
+            wv[4 * q + 1] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e1)) * d));
+            wv[4 * q + 2] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e2)) * d));
+            wv[4 * q + 3] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e3)) * d));
+        } else {
+            [[unroll]] for (uint i = 0; i < 4; i++) wv[4 * q + i] = 0u;
+        }
+    }
+#elif defined(FIXED_T) && (FIXED_T == 21 || FIXED_T == 18)
+    // Fast IQ3_S (21) / IQ3_XXS (18) loader for XM=64 tile lists (u > 32): unpack8 + IEEE-754 sign-bit XOR.
+    uint rb = p.nk * 64u * SBB / 256u;
+    uint jj = j & 3u, part2 = (part << 1u) | (j >> 2u);
+#ifdef SOA_W
+    uint nb = p.nk / 4u;
+    uint N = p.rows * nb;
+    uint64_t wb = uint64_t(wt);
+#endif
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 64u * q;
+        if (n0 + row < p.rows) {
+#ifdef SOA_W
+            uint idx = (n0 + row) * nb + sblk;
+            uint qq = uint(U16(wb).v[idx * 32u + 4u * part2 + jj]);
+#if FIXED_T == 21
+            uint hb = uint(U8(wb + uint64_t(N) * 96ul).v[idx * 8u + part2]);
+            uint sg = uint(U8(wb + uint64_t(N) * 64ul).v[idx * 32u + 4u * part2 + jj]);
+            uint scb = uint(U8(wb + uint64_t(N) * 104ul).v[idx * 4u + (part2 >> 1u)]);
+            float d = float(uint16BitsToFloat16(U16(wb + uint64_t(N) * 108ul).v[idx])) * float(1u + 2u * ((scb >> (4u * (part2 & 1u))) & 15u));
+            uint g0 = s_g3[(qq & 255u) | ((hb << (8u - 2u * jj)) & 256u)];
+            uint g1 = s_g3[(qq >> 8u) | ((hb << (7u - 2u * jj)) & 256u)];
+#else
+            uint aux = U32(wb + uint64_t(N) * 64ul).v[idx * 8u + part2];
+            float d = float(uint16BitsToFloat16(U16(wb + uint64_t(N) * 96ul).v[idx])) * (0.5 + float(aux >> 28u)) * 0.5;
+            uint sg = ksign((aux >> (7u * jj)) & 127u);
+            uint g0 = s_g3[qq & 255u];
+            uint g1 = s_g3[qq >> 8u];
+#endif
+#else
+            uint b = (n0 + row) * rb + sblk * SBB;
+            uint qq = ld16(wt, b + 2u + 8u * part2 + 2u * jj);
+#if FIXED_T == 21
+            uint hb = u8_(wt, b + 66u + part2);
+            uint sg = u8_(wt, b + 74u + 4u * part2 + jj);
+            float d = ldh(wt, b) * float(1u + 2u * ((u8_(wt, b + 106u + (part2 >> 1u)) >> (4u * (part2 & 1u))) & 15u));
+            uint g0 = s_g3[(qq & 255u) | ((hb << (8u - 2u * jj)) & 256u)];
+            uint g1 = s_g3[(qq >> 8u) | ((hb << (7u - 2u * jj)) & 256u)];
+#else
+            uint aux = ld32(wt, b + 66u + 4u * part2);
+            float d = ldh(wt, b) * (0.5 + float(aux >> 28u)) * 0.5;
+            uint sg = ksign((aux >> (7u * jj)) & 127u);
+            uint g0 = s_g3[qq & 255u];
+            uint g1 = s_g3[qq >> 8u];
+#endif
+#endif
+            vec4 v0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0))) ^ ((uvec4(sg) << uvec4(31u, 30u, 29u, 28u)) & 0x80000000u)) * d;
+            vec4 v1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1))) ^ ((uvec4(sg) << uvec4(27u, 26u, 25u, 24u)) & 0x80000000u)) * d;
+            wv[4 * q] = h2(v0.x, v0.y); wv[4 * q + 1] = h2(v0.z, v0.w);
+            wv[4 * q + 2] = h2(v1.x, v1.y); wv[4 * q + 3] = h2(v1.z, v1.w);
+        } else {
+            [[unroll]] for (uint i = 0; i < 4; i++) wv[4 * q + i] = 0u;
+        }
+    }
+#elif defined(FIXED_T) && FIXED_T == 14
+    // Fast Q6_K loader: direct 16-bit loads + unpack8 -> vec4 -> f16vec2 (no int q[8] array).
+    uint sub = part * 8u + j;
+    uint e = sub * 8u, n = e >> 7u, r0 = e & 127u, qt = r0 >> 5u, k0 = r0 & 31u, ns = 4u * (qt >> 1u), hs = 2u * qt;
+    uint ql_off = 64u * n + (qt & 1u) * 32u + k0;
+    uint qh_off = 128u + 32u * n + k0;
+    uint sc_off = 192u + 8u * n + (k0 >> 4u) + 2u * qt;
+    uint rb = p.nk * 64u * 210u / 256u;
+#ifdef SOA_W
+    uint nb = p.nk / 4u;
+    uint N = p.rows * nb;
+    uint64_t wb = uint64_t(wt);
+#endif
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 64u * q;
+        if (n0 + row < p.rows) {
+#ifdef SOA_W
+            uint idx = (n0 + row) * nb + sblk;
+            float d = float(uint16BitsToFloat16(U16(wb + uint64_t(N) * 208ul).v[idx]))
+                * float(sb(uint(U8(wb + uint64_t(N) * 192ul + uint64_t(idx) * 16ul + uint64_t(sc_off - 192u)).v[0])));
+            uvec2 l = U32x2(wb + uint64_t(idx) * 128ul + uint64_t(ql_off)).v[0];
+            uvec2 h = U32x2(wb + uint64_t(N) * 128ul + uint64_t(idx) * 64ul + uint64_t(qh_off - 128u)).v[0];
+#else
+            uint b = (n0 + row) * rb + sblk * 210u;
+            float d = ldh(wt, b + 208u) * float(sb(u8_(wt, b + sc_off)));
+            uvec2 l = ld8(wt, b + ql_off);
+            uvec2 h = ld8(wt, b + qh_off);
+#endif
+            uint lo = ((l.x >> ns) & 0x0F0F0F0Fu) | (((h.x >> hs) & 0x03030303u) << 4u);
+            uint hi = ((l.y >> ns) & 0x0F0F0F0Fu) | (((h.y >> hs) & 0x03030303u) << 4u);
+            vec4 q0 = (vec4(unpack8(lo)) - 32.0) * d;
+            vec4 q1 = (vec4(unpack8(hi)) - 32.0) * d;
+            wv[4 * q] = h2(q0.x, q0.y); wv[4 * q + 1] = h2(q0.z, q0.w);
+            wv[4 * q + 2] = h2(q1.x, q1.y); wv[4 * q + 3] = h2(q1.z, q1.w);
+        } else {
+            [[unroll]] for (uint i = 0; i < 4; i++) wv[4 * q + i] = 0u;
+        }
+    }
+#elif defined(FIXED_T) && FIXED_T == 8
+    // Fast Q8_0 loader: direct scale + 8 bytes -> f16vec2 (no int q[8] array).
+    uint sub = part * 8u + j;
+    uint blk_off = 34u * (sub >> 2u);
+    uint q_off = blk_off + 2u + (sub & 3u) * 8u;
+    uint rb = p.nk * 64u * 272u / 256u;
+#ifdef SOA_W
+    uint nb = p.nk * 2u;
+    uint N = p.rows * nb;
+    uint64_t wb = uint64_t(wt);
+#endif
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 64u * q;
+        if (n0 + row < p.rows) {
+#ifdef SOA_W
+            uint idx = (n0 + row) * nb + sblk * 8u + (sub >> 2u);
+            float d = float(uint16BitsToFloat16(U16(wb + uint64_t(N) * 32ul).v[idx]));
+            uvec2 v = U32x2(wb + uint64_t(idx) * 32ul + uint64_t((sub & 3u) * 8u)).v[0];
+#else
+            uint b = (n0 + row) * rb + sblk * 272u;
+            float d = ldh(wt, b + blk_off);
+            uvec2 v = ld8(wt, b + q_off);
+#endif
+            wv[4 * q] = h2(float(sb(v.x)) * d, float(sb(v.x >> 8u)) * d);
+            wv[4 * q + 1] = h2(float(sb(v.x >> 16u)) * d, float(sb(v.x >> 24u)) * d);
+            wv[4 * q + 2] = h2(float(sb(v.y)) * d, float(sb(v.y >> 8u)) * d);
+            wv[4 * q + 3] = h2(float(sb(v.y >> 16u)) * d, float(sb(v.y >> 24u)) * d);
+        } else {
+            [[unroll]] for (uint i = 0; i < 4; i++) wv[4 * q + i] = 0u;
+        }
+    }
+#elif defined(FIXED_T) && FIXED_T == 30
+    // Fast BF16 loader: 16-byte aligned uvec4 load -> 8 f16vec2 values.
+    uint sub = part * 8u + j;
+    uint rb = p.nk * 64u * 2u;
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 64u * q;
+        if (n0 + row < p.rows) {
+            uvec4 w4 = U32x4(uint64_t(wt) + (n0 + row) * rb + sblk * 512u + sub * 16u).v[0];
+            wv[4 * q] = h2(uintBitsToFloat(w4.x << 16u), uintBitsToFloat(w4.x & 0xFFFF0000u));
+            wv[4 * q + 1] = h2(uintBitsToFloat(w4.y << 16u), uintBitsToFloat(w4.y & 0xFFFF0000u));
+            wv[4 * q + 2] = h2(uintBitsToFloat(w4.z << 16u), uintBitsToFloat(w4.z & 0xFFFF0000u));
+            wv[4 * q + 3] = h2(uintBitsToFloat(w4.w << 16u), uintBitsToFloat(w4.w & 0xFFFF0000u));
+        } else {
+            [[unroll]] for (uint i = 0; i < 4; i++) wv[4 * q + i] = 0u;
+        }
+    }
+#else
     [[unroll]] for (uint q = 0; q < 2; q++) {
         uint r = tid / 8 + 64 * q;
         float v[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        if (n0 + r < p.rows) deq8(wt, (n0 + r) * rowb(p.nk * 64) + sb * SBB, part * 8 + j, v);
+        if (n0 + r < p.rows) deq8(wt, (n0 + r) * rowb(p.nk * 64) + sblk * SBB, part * 8 + j, v);
         [[unroll]] for (uint e = 0; e < 4; e++) wv[4 * q + e] = h2(v[2 * e], v[2 * e + 1]);
     }
+#endif
 }
 void stw(uint tid, uint wv[8]) {
+#if defined(FIXED_T) && FIXED_T == 39
+    uint blk = (tid & 7u) >> 2u, qj = tid & 3u;
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 64u * q;
+        uint col = blk * 16u + qj * 2u;
+        ws[row * PW + col] = wv[4 * q];
+        ws[row * PW + col + 1u] = wv[4 * q + 1u];
+        ws[row * PW + col + 8u] = wv[4 * q + 2u];
+        ws[row * PW + col + 9u] = wv[4 * q + 3u];
+    }
+#else
     [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(tid / 8 + 64 * q) * PW + (tid % 8) * 4 + e] = wv[4 * q + e];
+#endif
 }
 void main() {
     uint tid = gl_LocalInvocationID.x, w = WARP, n0 = gl_WorkGroupID.x * BN, m0, cnt;

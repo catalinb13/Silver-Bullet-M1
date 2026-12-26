@@ -1,0 +1,72 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+// MXFP4 SoA pointer-list prefill MoE GEMV (u=1) with 1 lane per 32-value block (128-bit uvec4 load).
+// 16x fewer WGs, 16x fewer LUT builds, zero s_red reduction barrier vs 4-lane/block (206.8 GB/s w on up u=1).
+#ifndef FAST_WG
+#define FAST_WG 256
+#endif
+#ifndef LPR
+#define LPR 4
+#endif
+layout(local_size_x = FAST_WG) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
+shared uint s_fp4_p[256];
+
+void store_out(uint o, float s) {
+    float v = s * p.sc;
+    p.y.v[o] = p.act == 0u ? v : p.act == 1u ? silu(p.y.v[o]) * v : p.y.v[o] + v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    const int tbl[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    for (uint j = tid; j < 256u; j += FAST_WG) {
+        s_fp4_p[j] = packFloat2x16(f16vec2(float(tbl[j & 15u]), float(tbl[j >> 4u])));
+    }
+    barrier();
+    const uint RPW = FAST_WG / uint(LPR);
+    uint r_in_wg = tid / uint(LPR);
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint row = gl_WorkGroupID.x * RPW + r_in_wg;
+    if (row >= p.rows) return;
+    uint64_t tinfo = p.tiles.v[2u * gl_WorkGroupID.y + 1u];
+    uint64_t wbase = p.tiles.v[2u * gl_WorkGroupID.y];
+    uint m0 = uint(tinfo);
+    uint cnt = uint(tinfo >> 32u);
+    if (cnt == 0u) return;
+    uint xr = uint64_t(p.xrow) != 0ul ? uint(p.xrow.v[m0]) : m0;
+    uint xbase = (xr * p.xs) >> 2u;
+    uint nb = p.nk;
+    uint64_t ebase = wbase + uint64_t(p.rows) * uint64_t(nb) * 16ul;
+
+    float acc = 0.0;
+    for (uint i = l_in_row; i < nb; i += uint(LPR)) {
+        uint idx = row * nb + i;
+        uvec4 q = U4R(wbase + uint64_t(idx) * 16ul).v[0];
+        uint eb = uint(U8(ebase).v[idx]);
+        float d = uintBitsToFloat(eb < 2u ? (0x00200000u << eb) : ((eb - 1u) << 23u));
+        uint xv = xbase + i * 8u;
+        float16_t s = float16_t(0.0);
+        uint qa[4] = uint[4](q.x, q.y, q.z, q.w);
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            f16vec2 p0 = unpackFloat2x16(s_fp4_p[qa[c] & 255u]);
+            f16vec2 p1 = unpackFloat2x16(s_fp4_p[(qa[c] >> 8u) & 255u]);
+            f16vec2 p2 = unpackFloat2x16(s_fp4_p[(qa[c] >> 16u) & 255u]);
+            f16vec2 p3 = unpackFloat2x16(s_fp4_p[qa[c] >> 24u]);
+            s += dot(f16vec4(clamp(p.x.v[xv + c], vec4(-65504.0), vec4(65504.0))), f16vec4(p0.x, p1.x, p2.x, p3.x))
+               + dot(f16vec4(clamp(p.x.v[xv + 4u + c], vec4(-65504.0), vec4(65504.0))), f16vec4(p0.y, p1.y, p2.y, p3.y));
+        }
+        acc = fma(float(s), d, acc);
+    }
+    if (uint(LPR) >= 32u) acc += subgroupShuffleXor(acc, 16u);
+    if (uint(LPR) >= 16u) acc += subgroupShuffleXor(acc, 8u);
+    if (uint(LPR) >= 8u)  acc += subgroupShuffleXor(acc, 4u);
+    if (uint(LPR) >= 4u)  acc += subgroupShuffleXor(acc, 2u);
+    if (uint(LPR) >= 2u)  acc += subgroupShuffleXor(acc, 1u);
+    if (l_in_row == 0u) store_out(m0 * p.ys + row, acc);
+}

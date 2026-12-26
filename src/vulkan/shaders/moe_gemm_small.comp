@@ -1,0 +1,292 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+// Narrow float-activation multi-use MoE GEMM for tiles of 1..4 token-expert uses (Apple AGX / UMA).
+// Reads each weight row once and dots against up to 4 activation rows via L1 cache (no bv0[4]/bv1[4] register
+// arrays, keeping GPRs low for 1024-thread occupancy). Zero ws shared memory, zero per-K-step barriers.
+// Same push constants and tile-list format as gemm_f_a8 / gemm_f_a8s (nk = cols / 32).
+#ifndef FAST_T
+#define FAST_T 39
+#endif
+#ifndef FAST_WG
+#define FAST_WG 64
+#endif
+#ifndef FAST_ROWS
+#define FAST_ROWS 4
+#endif
+#ifndef MAX_M
+#define MAX_M 4
+#endif
+layout(local_size_x = FAST_WG) in;
+#include "common.glsl"
+#include "tables.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
+
+uint u8_(U8 w, uint o) { return uint(w.v[o]); }
+uint ld16_(U8 w, uint o) { return uint(U16(uint64_t(w)).v[o >> 1u]); }
+uint ld32_2(U8 w, uint o) { return ld16_(w, o) | (ld16_(w, o + 2u) << 16u); }
+float ldh_(U8 w, uint o) { return float(uint16BitsToFloat16(uint16_t(ld16_(w, o)))); }
+uint ksign_(uint i) { return i | ((bitCount(i) & 1u) << 7u); }
+
+void store_out(uint o, float s) {
+    float v = s * p.sc;
+    p.y.v[o] = p.act == 0u ? v : p.act == 1u ? silu(p.y.v[o]) * v : p.y.v[o] + v;
+}
+
+#if FAST_T == 39
+// MXFP4: 17 bytes per 32-value block. 4 lanes per block, 8 values per lane (2x vec4).
+shared float s_fp4[16];
+shared float s_red[FAST_WG / 4][FAST_ROWS * 4];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 16u) {
+        const int tbl[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+        s_fp4[tid] = float(tbl[tid]);
+    }
+    barrier();
+    uint first_row = gl_WorkGroupID.x * FAST_ROWS;
+    if (first_row >= p.rows) return;
+    uint nrows = min(FAST_ROWS, p.rows - first_row);
+    uint64_t tinfo = p.tiles.v[2u * gl_WorkGroupID.y + 1u];
+    U8 w = U8(p.tiles.v[2u * gl_WorkGroupID.y]);
+    uint m0 = uint(tinfo), cnt = min(4u, uint(tinfo >> 32u));
+    uint xbase[4];
+    [[unroll]] for (uint m = 0u; m < 4u; m++) {
+        uint xr = m < cnt ? (uint64_t(p.xrow) != 0ul ? uint(p.xrow.v[m0 + m]) : (m0 + m)) : 0u;
+        xbase[m] = (xr * p.xs) >> 2u;
+    }
+
+    uint itid = tid & 3u, ix = tid >> 2u;
+    uint it_size = FAST_WG / 4u;
+    uint nb = p.nk;
+    uint rb = nb * 17u;
+
+    float acc[FAST_ROWS][4];
+    [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++)
+        [[unroll]] for (uint m = 0u; m < 4u; m++) acc[r][m] = 0.0;
+
+    for (uint i = ix; i < nb; i += it_size) {
+        uint xoff = i * 8u + itid;
+        [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+            if (r >= nrows) continue;
+            uint b = (first_row + r) * rb + i * 17u;
+            uint eb = u8_(w, b);
+            float d = uintBitsToFloat(eb < 2u ? (0x00200000u << eb) : ((eb - 1u) << 23u));
+            uint64_t ca = uint64_t(w) + b + 1u + itid * 4u;
+            uint sh = uint(ca & 3ul) * 8u;
+            uint w0 = U32(ca & ~3ul).v[0];
+            uint qw = sh == 0u ? w0 : ((w0 >> sh) | (U32((ca & ~3ul) + 4ul).v[0] << (32u - sh)));
+            uint q0 = qw & 255u, q1 = (qw >> 8u) & 255u, q2 = (qw >> 16u) & 255u, q3 = qw >> 24u;
+            vec4 v0 = vec4(s_fp4[q0 & 15u], s_fp4[q1 & 15u], s_fp4[q2 & 15u], s_fp4[q3 & 15u]);
+            vec4 v1 = vec4(s_fp4[q0 >> 4u], s_fp4[q1 >> 4u], s_fp4[q2 >> 4u], s_fp4[q3 >> 4u]);
+            [[unroll]] for (uint m = 0u; m < 4u; m++) {
+                if (m < cnt) {
+                    uint xv = xbase[m] + xoff;
+                    acc[r][m] = fma(dot(p.x.v[xv], v0) + dot(p.x.v[xv + 4u], v1), d, acc[r][m]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
+            float v = acc[r][m];
+            v += subgroupShuffleXor(v, 2u);
+            v += subgroupShuffleXor(v, 1u);
+            if (itid == 0u) s_red[ix][r * 4u + m] = v;
+        }
+    }
+    barrier();
+    if (tid < nrows * 4u) {
+        uint r = tid >> 2u, m = tid & 3u;
+        if (m < cnt) {
+            float s = 0.0;
+            [[unroll]] for (uint q = 0u; q < FAST_WG / 4u; q++) s += s_red[q][tid];
+            store_out((m0 + m) * p.ys + first_row + r, s);
+        }
+    }
+}
+
+#elif FAST_T == 21
+// IQ3_S: 110 bytes per 256-value block. 32 lanes per block, 8 values per lane (2x vec4).
+shared float s_red[FAST_WG / 32][FAST_ROWS * MAX_M];
+void main() {
+    uint first_row = gl_WorkGroupID.x * FAST_ROWS;
+    if (first_row >= p.rows) return;
+    uint nrows = min(uint(FAST_ROWS), p.rows - first_row);
+    uint64_t tinfo = p.tiles.v[2u * gl_WorkGroupID.y + 1u];
+    U8 w = U8(p.tiles.v[2u * gl_WorkGroupID.y]);
+    uint m0 = uint(tinfo), cnt = min(uint(MAX_M), uint(tinfo >> 32u));
+    uint xbase[MAX_M];
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+        uint xr = m < cnt ? (uint64_t(p.xrow) != 0ul ? uint(p.xrow.v[m0 + m]) : (m0 + m)) : 0u;
+        xbase[m] = (xr * p.xs) >> 2u;
+    }
+
+    uint tid = gl_LocalInvocationID.x, itid = tid & 31u, ix = tid >> 5u;
+    uint it_size = FAST_WG / 32u;
+    uint nb = p.nk >> 3u;
+#ifdef SOA_W
+    uint N = p.rows * nb;
+    uint64_t wb = uint64_t(w);
+    uint64_t sg_base = wb + uint64_t(N) * 64ul;
+    uint64_t qh_base = sg_base + uint64_t(N) * 32ul;
+    uint64_t sc_base = qh_base + uint64_t(N) * 8ul;
+    uint64_t d_base  = sc_base + uint64_t(N) * 4ul;
+#else
+    uint rb = nb * 110u;
+#endif
+    uint ib = itid >> 2u, l = itid & 3u;
+
+    float acc[FAST_ROWS][MAX_M];
+    [[unroll]] for (uint r = 0u; r < uint(FAST_ROWS); r++)
+        [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[r][m] = 0.0;
+
+    for (uint i = ix; i < nb; i += it_size) {
+        uint xoff = i * 64u + itid * 2u;
+        vec4 bv0[MAX_M], bv1[MAX_M];
+        [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+            uint xv = xbase[m] + xoff;
+            bv0[m] = p.x.v[xv];
+            bv1[m] = p.x.v[xv + 1u];
+        }
+        uint qqa[FAST_ROWS], hba[FAST_ROWS], sga[FAST_ROWS], sba[FAST_ROWS];
+        float da[FAST_ROWS];
+        [[unroll]] for (uint r = 0u; r < uint(FAST_ROWS); r++) {
+            uint row = first_row + min(r, nrows - 1u);
+#ifdef SOA_W
+            uint idx = row * nb + i;
+            qqa[r] = uint(U16(wb).v[idx * 32u + 4u * ib + l]);
+            hba[r] = uint(U8(qh_base).v[idx * 8u + ib]);
+            sga[r] = uint(U8(sg_base).v[idx * 32u + 4u * ib + l]);
+            sba[r] = uint(U8(sc_base).v[idx * 4u + (ib >> 1u)]);
+            da[r]  = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+#else
+            uint b = row * rb + i * 110u;
+            qqa[r] = ld16_(w, b + 2u + 8u * ib + 2u * l);
+            hba[r] = u8_(w, b + 66u + ib);
+            sga[r] = u8_(w, b + 74u + 4u * ib + l);
+            sba[r] = u8_(w, b + 106u + (ib >> 1u));
+            da[r]  = ldh_(w, b);
+#endif
+        }
+        [[unroll]] for (uint r = 0u; r < uint(FAST_ROWS); r++) {
+            if (r >= nrows) continue;
+            uint qq = qqa[r], hb = hba[r], sg = sga[r];
+            float d = da[r] * float(1u + 2u * ((sba[r] >> (4u * (ib & 1u))) & 15u));
+            uint g0 = iq3s_grid[(qq & 255u) | ((hb << (8u - 2u * l)) & 256u)];
+            uint g1 = iq3s_grid[(qq >> 8u) | ((hb << (7u - 2u * l)) & 256u)];
+            vec4 v0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0))) ^ ((uvec4(sg) << uvec4(31u, 30u, 29u, 28u)) & 0x80000000u));
+            vec4 v1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1))) ^ ((uvec4(sg) << uvec4(27u, 26u, 25u, 24u)) & 0x80000000u));
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+                acc[r][m] = fma(dot(bv0[m], v0) + dot(bv1[m], v1), d, acc[r][m]);
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < uint(FAST_ROWS); r++) {
+        [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+            float v = warp_sum(acc[r][m]);
+            if (itid == 0u) s_red[ix][r * uint(MAX_M) + m] = v;
+        }
+    }
+    barrier();
+    if (tid < nrows * uint(MAX_M)) {
+        uint r = tid / uint(MAX_M), m = tid % uint(MAX_M);
+        if (m < cnt) {
+            float s = 0.0;
+            [[unroll]] for (uint q = 0u; q < FAST_WG / 32u; q++) s += s_red[q][tid];
+            store_out((m0 + m) * p.ys + first_row + r, s);
+        }
+    }
+}
+
+#elif FAST_T == 18
+// IQ3_XXS: 98 bytes per 256-value block. 32 lanes per block, 8 values per lane (2x vec4).
+shared float s_red[FAST_WG / 32][FAST_ROWS * MAX_M];
+void main() {
+    uint first_row = gl_WorkGroupID.x * FAST_ROWS;
+    if (first_row >= p.rows) return;
+    uint nrows = min(uint(FAST_ROWS), p.rows - first_row);
+    uint64_t tinfo = p.tiles.v[2u * gl_WorkGroupID.y + 1u];
+    U8 w = U8(p.tiles.v[2u * gl_WorkGroupID.y]);
+    uint m0 = uint(tinfo), cnt = min(uint(MAX_M), uint(tinfo >> 32u));
+    uint xbase[MAX_M];
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+        uint xr = m < cnt ? (uint64_t(p.xrow) != 0ul ? uint(p.xrow.v[m0 + m]) : (m0 + m)) : 0u;
+        xbase[m] = (xr * p.xs) >> 2u;
+    }
+
+    uint tid = gl_LocalInvocationID.x, itid = tid & 31u, ix = tid >> 5u;
+    uint it_size = FAST_WG / 32u;
+    uint nb = p.nk >> 3u;
+#ifdef SOA_W
+    uint N = p.rows * nb;
+    uint64_t wb = uint64_t(w);
+    uint64_t aux_base = wb + uint64_t(N) * 64ul;
+    uint64_t d_base   = aux_base + uint64_t(N) * 32ul;
+#else
+    uint rb = nb * 98u;
+#endif
+    uint ib = itid >> 2u, l = itid & 3u;
+
+    float acc[FAST_ROWS][MAX_M];
+    [[unroll]] for (uint r = 0u; r < uint(FAST_ROWS); r++)
+        [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[r][m] = 0.0;
+
+    for (uint i = ix; i < nb; i += it_size) {
+        uint xoff = i * 64u + itid * 2u;
+        vec4 bv0[MAX_M], bv1[MAX_M];
+        [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+            uint xv = xbase[m] + xoff;
+            bv0[m] = p.x.v[xv];
+            bv1[m] = p.x.v[xv + 1u];
+        }
+        uint qqa[FAST_ROWS], auxa[FAST_ROWS];
+        float da[FAST_ROWS];
+        [[unroll]] for (uint r = 0u; r < uint(FAST_ROWS); r++) {
+            uint row = first_row + min(r, nrows - 1u);
+#ifdef SOA_W
+            uint idx = row * nb + i;
+            qqa[r] = uint(U16(wb).v[idx * 32u + 4u * ib + l]);
+            auxa[r] = U32(aux_base).v[idx * 8u + ib];
+            da[r] = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+#else
+            uint b = row * rb + i * 98u;
+            qqa[r] = ld16_(w, b + 2u + 8u * ib + 2u * l);
+            auxa[r] = ld32_2(w, b + 66u + 4u * ib);
+            da[r] = ldh_(w, b);
+#endif
+        }
+        [[unroll]] for (uint r = 0u; r < uint(FAST_ROWS); r++) {
+            if (r >= nrows) continue;
+            uint qq = qqa[r], aux = auxa[r];
+            float d = da[r] * (0.5 + float(aux >> 28u)) * 0.5;
+            uint sg = ksign_((aux >> (7u * l)) & 127u);
+            uint g0 = iq3xxs_grid[qq & 255u];
+            uint g1 = iq3xxs_grid[qq >> 8u];
+            vec4 v0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0))) ^ ((uvec4(sg) << uvec4(31u, 30u, 29u, 28u)) & 0x80000000u));
+            vec4 v1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1))) ^ ((uvec4(sg) << uvec4(27u, 26u, 25u, 24u)) & 0x80000000u));
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+                acc[r][m] = fma(dot(bv0[m], v0) + dot(bv1[m], v1), d, acc[r][m]);
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < uint(FAST_ROWS); r++) {
+        [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+            float v = warp_sum(acc[r][m]);
+            if (itid == 0u) s_red[ix][r * uint(MAX_M) + m] = v;
+        }
+    }
+    barrier();
+    if (tid < nrows * uint(MAX_M)) {
+        uint r = tid / uint(MAX_M), m = tid % uint(MAX_M);
+        if (m < cnt) {
+            float s = 0.0;
+            [[unroll]] for (uint q = 0u; q < FAST_WG / 32u; q++) s += s_red[q][tid];
+            store_out((m0 + m) * p.ys + first_row + r, s);
+        }
+    }
+}
+#endif

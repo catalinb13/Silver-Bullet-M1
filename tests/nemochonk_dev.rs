@@ -67,6 +67,29 @@ fn nemo_kv_and_attention_match_host() {
     assert_eq!(diff(&gk, &hk), 0, "K rows are not the host's f16 values");
     assert_eq!(diff(&gv, &hv), 0, "V rows are not the host's f16 values");
     assert!(rel(&gi, &hi) < 1e-3, "indexer key rel err {:e}", rel(&gi, &hi));
+    // Batched KV write (`nemo_kv_batch`) covering nonzero starting position and multi-row chunks.
+    let (bkc, bvc, bic) = (g.zeros::<f32>(steps * hd).unwrap(), g.zeros::<f32>(steps * hd).unwrap(), g.zeros::<f32>(steps * id).unwrap());
+    let (mut bhk, mut bhv, mut bhi) = (vec![], vec![], vec![]);
+    let mut bpos = 0usize;
+    for bnt in [13usize, 1, 26] {
+        let (k, v, ik) = (rand(bnt * hd, &mut s, 3.0), rand(bnt * hd, &mut s, 3.0), rand(bnt * id, &mut s, 3.0));
+        let (kb, vb, ib) = (common::up(g, &k), common::up(g, &v), common::up(g, &ik));
+        g.nemo_kv_batch(kb.addr(), vb.addr(), ib.addr(), nwb.addr(), nbb.addr(), bkc.addr(), bvc.addr(), bic.addr(), bpos, bnt, hd, id, eps).unwrap();
+        bhk.extend(k.iter().map(|&x| r16(x)));
+        bhv.extend(v.iter().map(|&x| r16(x)));
+        for t in 0..bnt {
+            let row = &ik[t * id..(t + 1) * id];
+            let mean = row.iter().sum::<f32>() / id as f32;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / id as f32;
+            let inv = 1.0 / (var + eps).sqrt();
+            bhi.extend(row.iter().zip(&nw).zip(&nb).map(|((x, w), b)| r16((x - mean) * inv * w + b)));
+        }
+        bpos += bnt;
+    }
+    let (bgk, bgv, bgi): (Vec<f32>, Vec<f32>, Vec<f32>) = (common::down(g, &bkc), common::down(g, &bvc), common::down(g, &bic));
+    assert_eq!(diff(&bgk, &bhk), 0, "nemo_kv_batch K mismatch");
+    assert_eq!(diff(&bgv, &bhv), 0, "nemo_kv_batch V mismatch");
+    assert!(rel(&bgi, &bhi) < 1e-3, "nemo_kv_batch indexer key rel err {:e}", rel(&bgi, &bhi));
     // Attention over the cache the host built.
     let q = rand(nh * hd, &mut s, 1.0);
     let (qb, ob) = (common::up(g, &q), g.zeros::<f32>(nh * hd).unwrap());
@@ -324,6 +347,720 @@ fn nemo_gdp_narrow_value_width_matches_host() {
     assert!(rel(&got_s[..h * dv * dk], &hs) < 1e-4, "{bk}: state rel err {:e}", rel(&got_s[..h * dv * dk], &hs));
     assert!(got_o[h * dv..].iter().all(|&x| x == 7.0), "{bk}: wrote past the output");
     assert!(got_s[h * dv * dk..].iter().all(|&x| x == 7.0), "{bk}: wrote past the state");
+    }
+}
+
+fn make_quant_bytes(ty: rusting_strata::quant::GgmlType, rows: usize, cols: usize, seed: &mut u64) -> Vec<u8> {
+    use rusting_strata::quant::GgmlType;
+    let total = ty.row_bytes(cols as u64) * rows;
+    let mut out = vec![0u8; total];
+    for b in &mut out {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = (*seed >> 33) as u8;
+    }
+    match ty {
+        GgmlType::F32 => {
+            for (i, c) in out.chunks_exact_mut(4).enumerate() {
+                let v = (((i * 37 + 11) % 97) as f32 - 48.0) * 0.015;
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        GgmlType::BF16 => {
+            for (i, c) in out.chunks_exact_mut(2).enumerate() {
+                let v = half::bf16::from_f32((((i * 29 + 7) % 83) as f32 - 41.0) * 0.02);
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        GgmlType::MXFP4 => {
+            for blk in out.chunks_exact_mut(17) {
+                // Exercise normal and low E8M0 exponents (including 0/1 subnormal scales when small).
+                blk[0] = 120 + (blk[1] & 7);
+            }
+        }
+        GgmlType::Q6K | GgmlType::Q5K | GgmlType::Q8_0 | GgmlType::IQ3S | GgmlType::IQ3XXS => {
+            let off = if ty == GgmlType::Q6K { 208 } else { 0 };
+            for blk in out.chunks_exact_mut(ty.block_bytes()) {
+                let d = f16::from_f32(0.01 + (blk[(off + 2) % ty.block_bytes()] as f32) * 0.0004);
+                blk[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                if ty == GgmlType::Q5K {
+                    let dm = f16::from_f32(0.005 + (blk[4] as f32) * 0.0002);
+                    blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn mat_ref_dot(ty: rusting_strata::quant::GgmlType, w: &[u8], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
+    let rb = ty.row_bytes(cols as u64);
+    let mut row = vec![0f32; cols];
+    let mut out = vec![0f32; rows];
+    for r in 0..rows {
+        rusting_strata::quant::dequant_row(ty, &w[r * rb..(r + 1) * rb], &mut row);
+        out[r] = row.iter().zip(x).map(|(a, b)| a * b).sum();
+    }
+    out
+}
+
+fn relu_sqr_host(v: f32, lim: f32) -> f32 {
+    let v = if lim > 0.0 { lim * (v / lim).tanh() } else { v };
+    v.max(0.0).powi(2)
+}
+
+#[test]
+fn nemo_read_write_add_and_combine_norm_match_host() {
+    for (bk, gpu) in common::backends_except(&["cuda"]) {
+        eprintln!("backend {bk}");
+        let g: &dyn Backend = &*gpu;
+        let mut s = 101;
+        // Exercise both nemo_read's shared-memory fast path (n <= 3072) and fallback path (n > 3072).
+        for n in [3072usize, 4096] {
+            let x = rand(3 * n, &mut s, 2.0);
+            let (w, norm) = (rand(3, &mut s, 1.0), rand(n, &mut s, 1.5));
+            let (xb, wb, nb, ob) = (common::up(g, &x), common::up(g, &w), common::up(g, &norm), g.zeros::<f32>(n).unwrap());
+            g.nemo_read(xb.addr(), wb.addr(), nb.addr(), ob.addr(), n, 1e-5).unwrap();
+            let got: Vec<f32> = common::down(g, &ob);
+            let sum: Vec<f32> = (0..n).map(|e| (0..3).map(|i| w[i] * x[i * n + e]).sum()).collect();
+            let inv = 1.0 / (sum.iter().map(|v| v * v).sum::<f32>() / n as f32 + 1e-5).sqrt();
+            let want: Vec<f32> = sum.iter().zip(&norm).map(|(v, nw)| v * inv * nw).collect();
+            assert!(rel(&got, &want) < 1e-5, "{bk} nemo_read n={n} rel err {:e}", rel(&got, &want));
+        }
+        // nemo_write_add with u2 == 0 and u2 != 0
+        let n = 3072usize;
+        for use_u2 in [false, true] {
+            let x = rand(3 * n, &mut s, 2.0);
+            let (mix, wr, u, u2) = (rand(9, &mut s, 1.0), rand(3, &mut s, 1.0), rand(n, &mut s, 1.0), rand(n, &mut s, 1.0));
+            let (xb, mb, wrb, ub, u2b) = (common::up(g, &x), common::up(g, &mix), common::up(g, &wr), common::up(g, &u), common::up(g, &u2));
+            g.nemo_write_add(xb.addr(), mb.addr(), wrb.addr(), ub.addr(), if use_u2 { u2b.addr() } else { 0 }, n).unwrap();
+            let got: Vec<f32> = common::down(g, &xb);
+            let mut want = vec![0f32; 3 * n];
+            for o in 0..3 {
+                for e in 0..n {
+                    let uv = u[e] + if use_u2 { u2[e] } else { 0.0 };
+                    want[o * n + e] = (0..3).map(|i| mix[o * 3 + i] * x[i * n + e]).sum::<f32>() + wr[o] * uv;
+                }
+            }
+            assert!(rel(&got, &want) < 1e-6, "{bk} nemo_write_add u2={use_u2} rel err {:e}", rel(&got, &want));
+        }
+        // nemo_moe_combine_norm with nl = 768 and 1024, including zero weights
+        for nl in [768usize, 1024] {
+            let k = 10usize;
+            let down = rand(k * nl, &mut s, 2.0);
+            let mut wts = rand(k, &mut s, 1.0);
+            wts[2] = 0.0;
+            wts[7] = 0.0;
+            let rnorm = rand(nl, &mut s, 1.2);
+            let (db, wb, rb, yb) = (common::up(g, &down), common::up(g, &wts), common::up(g, &rnorm), g.zeros::<f32>(nl).unwrap());
+            g.nemo_moe_combine_norm(db.addr(), wb.addr(), rb.addr(), yb.addr(), nl, k, 1e-5).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let comb: Vec<f32> = (0..nl).map(|i| (0..k).map(|j| wts[j] * down[j * nl + i]).sum()).collect();
+            let inv = 1.0 / (comb.iter().map(|v| v * v).sum::<f32>() / nl as f32 + 1e-5).sqrt();
+            let want: Vec<f32> = comb.iter().zip(&rnorm).map(|(v, nw)| v * inv * nw).collect();
+            assert!(rel(&got, &want) < 1e-5, "{bk} nemo_moe_combine_norm nl={nl} rel err {:e}", rel(&got, &want));
+        }
+    }
+}
+
+#[test]
+fn fast_gemv_and_moe_gemv_match_host() {
+    use rusting_strata::backend::GpuTensor;
+    use rusting_strata::quant::GgmlType;
+    for (bk, gpu) in common::backends_except(&["cuda", "hip"]) {
+        eprintln!("backend {bk}");
+        let g: &dyn Backend = &*gpu;
+        let mut s = 2026;
+        // gemv and gemv_relu across fast types, including tail nrows < FAST_ROWS (e.g. 5, 19)
+        for &(ty, rows, cols) in &[
+            (GgmlType::Q6K, 5usize, 256usize),
+            (GgmlType::Q6K, 19, 512),
+            (GgmlType::Q5K, 6, 256),
+            (GgmlType::Q5K, 17, 512),
+            (GgmlType::Q5K, 64, 512),
+            (GgmlType::Q8_0, 7, 256),
+            (GgmlType::Q8_0, 18, 512),
+            (GgmlType::BF16, 13, 128),
+            (GgmlType::BF16, 13, 256),
+            (GgmlType::F32, 11, 128),
+            (GgmlType::F32, 11, 256),
+        ] {
+            let w = make_quant_bytes(ty, rows, cols, &mut s);
+            let x = rand(cols, &mut s, 1.5);
+            let wb = g.alloc(w.len()).unwrap();
+            g.htod(&w, &wb, 0).unwrap();
+            let mut wt = GpuTensor::new(ty, rows, cols, wb);
+            wt.scale = 0.75;
+            let xb = common::up(g, &x);
+            let yb = g.zeros::<f32>(rows).unwrap();
+            let base = mat_ref_dot(ty, &w, rows, cols, &x);
+            g.gemv(&wt, xb.addr(), yb.addr()).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let want: Vec<f32> = base.iter().map(|v| v * wt.scale).collect();
+            let tol = if ty == GgmlType::F32 { 1e-5 } else { 2e-2 };
+            assert!(rel(&got, &want) < tol, "{bk} gemv {ty:?} {rows}x{cols} rel err {:e}", rel(&got, &want));
+            // gemv_relu with lim = 16.0
+            let lim = 16.0f32;
+            g.gemv_relu(&wt, xb.addr(), yb.addr(), lim).unwrap();
+            let got_r: Vec<f32> = common::down(g, &yb);
+            let want_r: Vec<f32> = want.iter().map(|&v| relu_sqr_host(v, lim)).collect();
+            assert!(rel(&got_r, &want_r) < tol.max(1e-4), "{bk} gemv_relu {ty:?} {rows}x{cols} rel err {:e}", rel(&got_r, &want_r));
+        }
+        // Unaligned weight pointer check (must safely fall back without crashing or corrupting).
+        {
+            let (ty, rows, cols) = (GgmlType::F32, 4usize, 128usize);
+            let w = make_quant_bytes(ty, rows, cols, &mut s);
+            let mut padded = vec![0xAAu8; 4 + w.len()];
+            padded[4..].copy_from_slice(&w);
+            let wb = g.alloc(padded.len()).unwrap();
+            g.htod(&padded, &wb, 0).unwrap();
+            let mut wt = GpuTensor::new(ty, rows, cols, wb.clone());
+            wt.ptr = wb.addr() + 4;
+            let x = rand(cols, &mut s, 1.0);
+            let xb = common::up(g, &x);
+            let yb = g.zeros::<f32>(rows).unwrap();
+            g.gemv(&wt, xb.addr(), yb.addr()).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let want = mat_ref_dot(ty, &w, rows, cols, &x);
+            assert!(rel(&got, &want) < 1e-5, "{bk} unaligned F32 gemv rel err {:e}", rel(&got, &want));
+        }
+        // moe_gemv_unique and moe_gemv_unique_relu across MXFP4, IQ3_S, IQ3_XXS with negative slot
+        for &(ty, rows, cols, k, xg) in &[
+            (GgmlType::MXFP4, 7usize, 256usize, 4usize, 4usize),
+            (GgmlType::MXFP4, 9, 512, 4, 1),
+            (GgmlType::MXFP4, 7, 2048, 4, 1),
+            (GgmlType::IQ3S, 5, 256, 4, 1),
+            (GgmlType::IQ3XXS, 6, 256, 4, 2),
+        ] {
+            let n_exp = 6usize;
+            let ebytes = ty.row_bytes(cols as u64) * rows;
+            let w = make_quant_bytes(ty, n_exp * rows, cols, &mut s);
+            let wb = g.alloc(w.len()).unwrap();
+            g.htod(&w, &wb, 0).unwrap();
+            let ids = vec![3i32, -1, 0, 5];
+            let idsb = common::up(g, &ids);
+            let ntok = k / xg;
+            let x = rand(ntok * cols, &mut s, 1.5);
+            let xb = common::up(g, &x);
+            let yb = g.zeros::<f32>(k * rows).unwrap();
+            g.moe_gemv_unique_relu(ty, rows, cols, wb.addr(), ebytes, idsb.addr(), k, xb.addr(), cols, xg, yb.addr(), 16.0).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            for slot in 0..k {
+                if ids[slot] < 0 { continue; }
+                let e = ids[slot] as usize;
+                let t = slot / xg;
+                let want: Vec<f32> = mat_ref_dot(ty, &w[e * ebytes..(e + 1) * ebytes], rows, cols, &x[t * cols..(t + 1) * cols])
+                    .into_iter().map(|v| relu_sqr_host(v, 16.0)).collect();
+                let err = rel(&got[slot * rows..(slot + 1) * rows], &want);
+                assert!(err < 2e-2, "{bk} moe_gemv_unique_relu {ty:?} slot={slot} rel err {err:e}");
+            }
+        }
+        // Regression test for batch() + xq_buf() clobbering (the STRATA_VK_NOFAST_GEMV=1 bug):
+        // two different input vectors quantized into the shared xq_buf() inside one batch must stay correct.
+        if let Some(xq) = g.xq_buf() {
+            let (rows, cols) = (16usize, 256usize);
+            let w0 = make_quant_bytes(GgmlType::Q8_0, rows, cols, &mut s);
+            let w1 = make_quant_bytes(GgmlType::Q6K, rows, cols, &mut s);
+            let (b0, b1) = (g.alloc(w0.len()).unwrap(), g.alloc(w1.len()).unwrap());
+            g.htod(&w0, &b0, 0).unwrap();
+            g.htod(&w1, &b1, 0).unwrap();
+            let (t0, t1) = (GpuTensor::new(GgmlType::Q8_0, rows, cols, b0), GpuTensor::new(GgmlType::Q6K, rows, cols, b1));
+            let (x0, x1) = (rand(cols, &mut s, 1.5), rand(cols, &mut s, 1.5));
+            let (x0b, x1b) = (common::up(g, &x0), common::up(g, &x1));
+            let (y0b, y1b) = (g.zeros::<f32>(rows).unwrap(), g.zeros::<f32>(rows).unwrap());
+            g.quantize_xq(x0b.addr(), 0, cols, 1, xq).unwrap();
+            g.batch(&mut || {
+                g.gemv_xq(&t0, x0b.addr(), xq, y0b.addr())?;
+                g.gemv(&t1, x1b.addr(), y1b.addr())?;
+                Ok(())
+            }).unwrap();
+            let (g0, g1): (Vec<f32>, Vec<f32>) = (common::down(g, &y0b), common::down(g, &y1b));
+            let (e0, e1) = (mat_ref_dot(GgmlType::Q8_0, &w0, rows, cols, &x0), mat_ref_dot(GgmlType::Q6K, &w1, rows, cols, &x1));
+            assert!(rel(&g0, &e0) < 2e-2, "{bk} batch xq race y0 rel err {:e}", rel(&g0, &e0));
+            assert!(rel(&g1, &e1) < 2e-2, "{bk} batch xq race y1 rel err {:e}", rel(&g1, &e1));
+        }
+    }
+}
+
+#[test]
+fn fast_gemm_tiny_and_moe_u4_and_a8_match_host() {
+    use rusting_strata::backend::{GpuTensor, TILES1, TILES2, TILES4, TILES8, TILES16, TILES32, TILES64};
+    use rusting_strata::quant::GgmlType;
+    for (bk, gpu) in common::backends_except(&["cuda", "hip"]) {
+        eprintln!("backend {bk}");
+        let g: &dyn Backend = &*gpu;
+        let mut s = 777;
+        // gemm_f_tiny_bf16 (rows <= 128, nd <= 512) and gemm_f_a8_bf16 (rows > 128)
+        for &(rows, cols, nd, act) in &[
+            (24usize, 128usize, 1usize, 0i32),
+            (72, 128, 19, 0),
+            (128, 256, 37, 2),
+            (140, 128, 33, 0),
+        ] {
+            let w = make_quant_bytes(GgmlType::BF16, rows, cols, &mut s);
+            let x = rand(nd * cols, &mut s, 1.0);
+            let y0 = rand(nd * rows, &mut s, 0.5);
+            let wb = g.alloc(w.len()).unwrap();
+            g.htod(&w, &wb, 0).unwrap();
+            let mut wt = GpuTensor::new(GgmlType::BF16, rows, cols, wb);
+            wt.scale = 0.5;
+            let (xb, yb) = (common::up(g, &x), common::up(g, &y0));
+            g.gemm_dense(&wt, nd, xb.addr(), cols, yb.addr(), rows, act).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let mut want = vec![0f32; nd * rows];
+            for t in 0..nd {
+                let d = mat_ref_dot(GgmlType::BF16, &w, rows, cols, &x[t * cols..(t + 1) * cols]);
+                for r in 0..rows {
+                    let v = d[r] * wt.scale;
+                    want[t * rows + r] = if act == 2 { y0[t * rows + r] + v } else { v };
+                }
+            }
+            let tol = if rows <= 128 && std::env::var_os("STRATA_VK_COOP_A8").is_some() { 1e-4 } else { 5e-3 };
+            assert!(rel(&got, &want) < tol, "{bk} bf16 gemm {rows}x{cols} nd={nd} act={act} rel err {:e}", rel(&got, &want));
+        }
+        // gemm_f_a8_{q6k,q8} dense + bn64 (underfilled g128) + a8s8_f32 (g128 <= 8, nd <= 128)
+        for &(ty, rows, cols, nd) in &[
+            (GgmlType::Q6K, 130usize, 256usize, 65usize),
+            (GgmlType::Q8_0, 130, 256, 65),
+            (GgmlType::Q6K, 3072, 256, 128),
+            (GgmlType::Q6K, 4096, 256, 128),  // xm128_q6k (g128=64)
+            (GgmlType::Q6K, 4608, 256, 128),  // bn64_q6k (g128=72)
+            (GgmlType::Q6K, 1024, 256, 512),  // xm128_q6k (nd=512, g128=64)
+            (GgmlType::Q8_0, 768, 256, 128),
+            (GgmlType::Q8_0, 1024, 1536, 512), // xm128_q8 (nd=512, cols>=1536, g128=64)
+            (GgmlType::F32, 512, 256, 128),
+            (GgmlType::F32, 1024, 256, 128),
+        ] {
+            let w = make_quant_bytes(ty, rows, cols, &mut s);
+            let x = rand(nd * cols, &mut s, 1.0);
+            let wb = g.alloc(w.len()).unwrap();
+            g.htod(&w, &wb, 0).unwrap();
+            let wt = GpuTensor::new(ty, rows, cols, wb);
+            let (xb, yb) = (common::up(g, &x), g.zeros::<f32>(nd * rows).unwrap());
+            g.gemm_dense(&wt, nd, xb.addr(), cols, yb.addr(), rows, 0).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let mut want = vec![0f32; nd * rows];
+            for t in 0..nd {
+                want[t * rows..(t + 1) * rows].copy_from_slice(&mat_ref_dot(ty, &w, rows, cols, &x[t * cols..(t + 1) * cols]));
+            }
+            assert!(rel(&got, &want) < 2e-2, "{bk} gemm_f_a8 {ty:?} {rows}x{cols} nd={nd} rel err {:e}", rel(&got, &want));
+        }
+        // gemv_f_q8_big (rows >= 3072 && cols >= 3072)
+        {
+            let (rows, cols) = (3072usize, 3072usize);
+            let w = make_quant_bytes(GgmlType::Q8_0, rows, cols, &mut s);
+            let x = rand(cols, &mut s, 1.0);
+            let wb = g.alloc(w.len()).unwrap();
+            g.htod(&w, &wb, 0).unwrap();
+            let wt = GpuTensor::new(GgmlType::Q8_0, rows, cols, wb);
+            let (xb, yb) = (common::up(g, &x), g.zeros::<f32>(rows).unwrap());
+            g.gemv(&wt, xb.addr(), yb.addr()).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let want = mat_ref_dot(GgmlType::Q8_0, &w, rows, cols, &x);
+            assert!(rel(&got, &want) < 2e-2, "{bk} gemv_f_q8_big rel err {:e}", rel(&got, &want));
+        }
+        // Narrow MoE tile-list GEMMs: TILES1/TILES2 (MXFP4 u=1, u=2), TILES4 (u4 for IQ3_S/IQ3_XXS, fallback a8s8 for MXFP4), TILES8, TILES16, TILES32, TILES64
+        for &(ty, flag, cnt, cols) in &[
+            (GgmlType::MXFP4, TILES1, 1usize, 256usize),
+            (GgmlType::MXFP4, TILES1, 1, 2048),
+            (GgmlType::MXFP4, TILES2, 2, 256),
+            (GgmlType::MXFP4, TILES2, 1, 2048),
+            (GgmlType::IQ3S, TILES4, 3, 256),
+            (GgmlType::IQ3XXS, TILES4, 4, 256),
+            (GgmlType::MXFP4, TILES4, 3, 256),
+            (GgmlType::MXFP4, TILES8, 6, 256),
+            (GgmlType::MXFP4, TILES16, 11, 256),
+            (GgmlType::MXFP4, TILES32, 19, 256),
+            (GgmlType::MXFP4, TILES64, 45, 256),
+            (GgmlType::IQ3S, TILES8, 5, 256),
+            (GgmlType::IQ3S, TILES16, 9, 256),
+            (GgmlType::IQ3S, TILES64, 45, 256),
+            (GgmlType::IQ3XXS, TILES8, 5, 256),
+            (GgmlType::IQ3XXS, TILES64, 45, 256),
+        ] {
+            let (rows, n_exp, nt) = (130usize, 2usize, 64usize);
+            let ebytes = ty.row_bytes(cols as u64) * rows;
+            let w = make_quant_bytes(ty, n_exp * rows, cols, &mut s);
+            let wb = g.alloc(w.len()).unwrap();
+            g.htod(&w, &wb, 0).unwrap();
+            let x = rand(nt * cols, &mut s, 1.0);
+            let xb = common::up(g, &x);
+            let xrow: Vec<i32> = (0..cnt).map(|i| ((i * 5 + 1) % nt) as i32).collect();
+            let rb = common::up(g, &xrow);
+            let tiles = [wb.addr() + ebytes as u64, (cnt as u64) << 32];
+            let tb = common::up(g, &tiles);
+            let yb = g.zeros::<f32>(cnt * rows).unwrap();
+            g.gemm(ty, rows, cols, tb.addr(), 1, xb.addr(), cols, nt, rb.addr(), yb.addr(), rows, flag).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let mut want = vec![0f32; cnt * rows];
+            for (slot, &xr) in xrow.iter().enumerate() {
+                let d = mat_ref_dot(ty, &w[ebytes..2 * ebytes], rows, cols, &x[xr as usize * cols..(xr as usize + 1) * cols]);
+                want[slot * rows..(slot + 1) * rows].copy_from_slice(&d);
+            }
+            let err = rel(&got, &want);
+            assert!(err < 2e-2, "{bk} moe tile {ty:?} flag={flag} cnt={cnt} rel err {err:e}");
+        }
+    }
+}
+
+#[test]
+fn soa_repack_gemv_and_gemm_match_host() {
+    use rusting_strata::backend::{GpuTensor, SOA_W, TILES1, TILES2, TILES4, TILES8, TILES16, TILES32, TILES64};
+    use rusting_strata::quant::GgmlType;
+    let _guard = common::gpu_lock();
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        if !g.supports_soa() { continue; }
+        let mut s = 0x50A5_0A50_1234_5678u64;
+        let repack = |ty: GgmlType, rows: usize, cols: usize, n_mats: usize, w: &[u8]| {
+            let stride = ty.row_bytes(cols as u64) * rows;
+            assert_eq!(w.len(), stride * n_mats);
+            let src = g.alloc(w.len()).unwrap();
+            let dst = g.alloc(w.len()).unwrap();
+            g.htod(w, &src, 0).unwrap();
+            g.repack_soa(ty, rows, cols, n_mats, stride, src.addr(), dst.addr()).unwrap();
+            g.sync().unwrap();
+            (dst, stride)
+        };
+        // Dense SoA GEMV + GEMV_RELU (Q6_K incl. cols>=4096 dn kernel, Q8_0 across big/small/tail shapes)
+        for &(ty, rows, cols, lim) in &[
+            (GgmlType::Q6K, 136usize, 256usize, 0.0f32),
+            (GgmlType::Q6K, 256, 3072, 7.0),
+            (GgmlType::Q6K, 136, 4096, 0.0), // gemv_f_q6k_dn_soa
+            (GgmlType::Q8_0, 130, 256, 0.0),
+            (GgmlType::Q8_0, 768, 3072, 0.0),
+            (GgmlType::Q8_0, 3072, 3072, 0.0),
+            (GgmlType::Q8_0, 3072, 1536, 7.0),
+        ] {
+            let w = make_quant_bytes(ty, rows, cols, &mut s);
+            let (dst, _) = repack(ty, rows, cols, 1, &w);
+            let wt = GpuTensor::new(ty, rows, cols, dst).with_soa(true);
+            let x = rand(cols, &mut s, 0.8);
+            let xb = common::up(g, &x);
+            let yb = g.zeros::<f32>(rows).unwrap();
+            if lim > 0.0 { g.gemv_relu(&wt, xb.addr(), yb.addr(), lim).unwrap(); }
+            else { g.gemv(&wt, xb.addr(), yb.addr()).unwrap(); }
+            let got: Vec<f32> = common::down(g, &yb);
+            let mut want = mat_ref_dot(ty, &w, rows, cols, &x);
+            if lim > 0.0 {
+                for v in &mut want {
+                    let c = (*v / lim).tanh() * lim;
+                    *v = if c > 0.0 { c * c } else { 0.0 };
+                }
+            }
+            let err = rel(&got, &want);
+            assert!(err < 2e-2, "{bk} soa gemv {ty:?} {rows}x{cols} lim={lim} rel err {err:e}");
+        }
+        // MoE SoA GEMV_UNIQUE + GEMV_UNIQUE_RELU (MXFP4 up/dn, IQ3_S, IQ3_XXS, negative slot)
+        for &(ty, rows, cols, xg, lim) in &[
+            (GgmlType::MXFP4, 130usize, 768usize, 4usize, 16.0f32),
+            (GgmlType::MXFP4, 66, 2048, 1, 0.0),
+            (GgmlType::IQ3S, 72, 512, 1, 0.0),
+            (GgmlType::IQ3XXS, 72, 512, 1, 0.0),
+        ] {
+            let (n_exp, k) = (4usize, 4usize);
+            let w = make_quant_bytes(ty, n_exp * rows, cols, &mut s);
+            let (dst, ebytes) = repack(ty, rows, cols, n_exp, &w);
+            let ids = [2i32, 0, -1, 3];
+            let ntok = k / xg;
+            let x = rand(ntok * cols, &mut s, 0.8);
+            let xb = common::up(g, &x);
+            let idsb = common::up(g, &ids);
+            let yb = g.zeros::<f32>(k * rows).unwrap();
+            if lim > 0.0 {
+                g.moe_gemv_unique_relu_soa(ty, rows, cols, dst.addr(), ebytes, idsb.addr(), k, xb.addr(), cols, xg, yb.addr(), lim, true).unwrap();
+            } else {
+                g.moe_gemv_unique_soa(ty, rows, cols, dst.addr(), ebytes, idsb.addr(), k, xb.addr(), cols, xg, yb.addr(), None, 0, true).unwrap();
+            }
+            let got: Vec<f32> = common::down(g, &yb);
+            for (slot, &e) in ids.iter().enumerate() {
+                if e < 0 { continue; }
+                let t = slot / xg;
+                let mut want = mat_ref_dot(ty, &w[e as usize * ebytes..(e as usize + 1) * ebytes], rows, cols, &x[t * cols..(t + 1) * cols]);
+                if lim > 0.0 {
+                    for v in &mut want {
+                        let c = (*v / lim).tanh() * lim;
+                        *v = if c > 0.0 { c * c } else { 0.0 };
+                    }
+                }
+                let err = rel(&got[slot * rows..(slot + 1) * rows], &want);
+                assert!(err < 2e-2, "{bk} soa moe_gemv {ty:?} {rows}x{cols} slot={slot} rel err {err:e}");
+            }
+        }
+        // Dense SoA GEMM (a8, bn64, xm128, a8s8_q8)
+        for &(ty, rows, cols, nd) in &[
+            (GgmlType::Q6K, 136usize, 256usize, 65usize),
+            (GgmlType::Q6K, 4096, 256, 128),  // xm128_q6k_soa
+            (GgmlType::Q6K, 4608, 256, 128),  // bn64_q6k_soa
+            (GgmlType::Q8_0, 128, 256, 128),  // a8s8_q8_soa
+            (GgmlType::Q8_0, 768, 256, 128),  // bn64_q8_soa
+            (GgmlType::Q8_0, 1024, 1536, 512), // xm128_q8_soa
+            (GgmlType::Q8_0, 130, 256, 65),
+        ] {
+            let w = make_quant_bytes(ty, rows, cols, &mut s);
+            let (dst, _) = repack(ty, rows, cols, 1, &w);
+            let wt = GpuTensor::new(ty, rows, cols, dst).with_soa(true);
+            let x = rand(nd * cols, &mut s, 0.8);
+            let xb = common::up(g, &x);
+            let yb = g.zeros::<f32>(nd * rows).unwrap();
+            g.gemm_dense(&wt, nd, xb.addr(), cols, yb.addr(), rows, 0).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let mut want = vec![0f32; nd * rows];
+            for t in 0..nd {
+                want[t * rows..(t + 1) * rows].copy_from_slice(&mat_ref_dot(ty, &w, rows, cols, &x[t * cols..(t + 1) * cols]));
+            }
+            let err = rel(&got, &want);
+            assert!(err < 2e-2, "{bk} soa gemm_dense {ty:?} {rows}x{cols} nd={nd} rel err {err:e}");
+        }
+        // Narrow MoE SoA tile-list GEMMs (TILES1/2/4/8/16/32/64)
+        for &(ty, flag, cnt, cols) in &[
+            (GgmlType::MXFP4, TILES1, 1usize, 256usize),
+            (GgmlType::MXFP4, TILES1, 1, 2048),
+            (GgmlType::MXFP4, TILES2, 2, 256),
+            (GgmlType::MXFP4, TILES2, 2, 2048), // moe_gemv_u2_mxfp4_dn_soa
+            (GgmlType::MXFP4, TILES4, 3, 256),  // moe_gemv_u4_mxfp4_soa (partial)
+            (GgmlType::MXFP4, TILES4, 4, 256),  // moe_gemv_u4_mxfp4_soa
+            (GgmlType::MXFP4, TILES4, 4, 2048), // moe_gemv_u4_mxfp4_dn_soa
+            (GgmlType::MXFP4, TILES4, 3, 2048), // partial cnt=3
+            (GgmlType::MXFP4, TILES8, 6, 256),
+            (GgmlType::MXFP4, TILES16, 11, 256),
+            (GgmlType::MXFP4, TILES32, 19, 256),
+            (GgmlType::MXFP4, TILES64, 45, 256),
+            (GgmlType::IQ3S, TILES1, 1, 256),
+            (GgmlType::IQ3S, TILES2, 2, 256),
+            (GgmlType::IQ3S, TILES4, 3, 256),
+            (GgmlType::IQ3S, TILES8, 5, 256),
+            (GgmlType::IQ3S, TILES16, 9, 256),
+            (GgmlType::IQ3S, TILES32, 19, 256),
+            (GgmlType::IQ3S, TILES64, 45, 256),
+            (GgmlType::IQ3XXS, TILES1, 1, 256),
+            (GgmlType::IQ3XXS, TILES2, 2, 256),
+            (GgmlType::IQ3XXS, TILES4, 4, 256),
+            (GgmlType::IQ3XXS, TILES8, 5, 256),
+            (GgmlType::IQ3XXS, TILES16, 9, 256),
+            (GgmlType::IQ3XXS, TILES32, 19, 256),
+            (GgmlType::IQ3XXS, TILES64, 45, 256),
+        ] {
+            let (rows, n_exp, nt) = (136usize, 2usize, 64usize);
+            let w = make_quant_bytes(ty, n_exp * rows, cols, &mut s);
+            let (dst, ebytes) = repack(ty, rows, cols, n_exp, &w);
+            let x = rand(nt * cols, &mut s, 0.8);
+            let xb = common::up(g, &x);
+            let xrow: Vec<i32> = (0..cnt).map(|i| ((i * 5 + 1) % nt) as i32).collect();
+            let rb = common::up(g, &xrow);
+            let tiles = [dst.addr() + ebytes as u64, (cnt as u64) << 32];
+            let tb = common::up(g, &tiles);
+            let yb = g.zeros::<f32>(cnt * rows).unwrap();
+            g.gemm(ty, rows, cols, tb.addr(), 1, xb.addr(), cols, nt, rb.addr(), yb.addr(), rows, flag | SOA_W).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            let mut want = vec![0f32; cnt * rows];
+            for (slot, &xr) in xrow.iter().enumerate() {
+                let d = mat_ref_dot(ty, &w[ebytes..2 * ebytes], rows, cols, &x[xr as usize * cols..(xr as usize + 1) * cols]);
+                want[slot * rows..(slot + 1) * rows].copy_from_slice(&d);
+            }
+            let err = rel(&got, &want);
+            assert!(err < 2e-2, "{bk} soa moe tile {ty:?} flag={flag} cnt={cnt} rel err {err:e}");
+        }
+        // Fused nemo_wr parity vs separate nemo_write(_add) + nemo_read (+ router read)
+        {
+            let n = 3072usize;
+            let eps = 1e-6f32;
+            let x = rand(3 * n, &mut s, 1.0);
+            let mix = rand(9, &mut s, 0.5);
+            let wr = rand(3, &mut s, 0.5);
+            let u = rand(n, &mut s, 0.5);
+            let u2 = rand(n, &mut s, 0.5);
+            let rc = rand(3, &mut s, 0.5);
+            let nc = rand(n, &mut s, 0.8);
+            let rr = rand(3, &mut s, 0.5);
+            let nr = rand(n, &mut s, 0.8);
+            let (mixb, wrb, ub, u2b, rcb, ncb, rrb, nrb) = (
+                common::up(g, &mix), common::up(g, &wr), common::up(g, &u), common::up(g, &u2),
+                common::up(g, &rc), common::up(g, &nc), common::up(g, &rr), common::up(g, &nr),
+            );
+            for (do_w, do_u2, do_r) in [(false, false, true), (true, false, false), (true, true, true)] {
+                let (x_ref, x_got) = (common::up(g, &x), common::up(g, &x));
+                let (oc_ref, oc_got) = (g.zeros::<f32>(n).unwrap(), g.zeros::<f32>(n).unwrap());
+                let (or_ref, or_got) = (g.zeros::<f32>(n).unwrap(), g.zeros::<f32>(n).unwrap());
+                if do_w {
+                    if do_u2 { g.nemo_write_add(x_ref.addr(), mixb.addr(), wrb.addr(), ub.addr(), u2b.addr(), n).unwrap(); }
+                    else { g.nemo_write(x_ref.addr(), mixb.addr(), wrb.addr(), ub.addr(), n).unwrap(); }
+                }
+                g.nemo_read(x_ref.addr(), rcb.addr(), ncb.addr(), oc_ref.addr(), n, eps).unwrap();
+                if do_r { g.nemo_read(x_ref.addr(), rrb.addr(), nrb.addr(), or_ref.addr(), n, eps).unwrap(); }
+                g.nemo_wr(
+                    x_got.addr(), mixb.addr(), wrb.addr(),
+                    if do_w { ub.addr() } else { 0 },
+                    if do_w && do_u2 { u2b.addr() } else { 0 },
+                    rcb.addr(), ncb.addr(), oc_got.addr(),
+                    rrb.addr(), nrb.addr(), if do_r { or_got.addr() } else { 0 },
+                    n, eps,
+                ).unwrap();
+                let (xr, xg): (Vec<f32>, Vec<f32>) = (common::down(g, &x_ref), common::down(g, &x_got));
+                let (cr, cg): (Vec<f32>, Vec<f32>) = (common::down(g, &oc_ref), common::down(g, &oc_got));
+                assert!(rel(&xg, &xr) < 1e-5, "{bk} nemo_wr ({do_w},{do_u2},{do_r}) x rel err {:e}", rel(&xg, &xr));
+                assert!(rel(&cg, &cr) < 1e-5, "{bk} nemo_wr ({do_w},{do_u2},{do_r}) oc rel err {:e}", rel(&cg, &cr));
+                if do_r {
+                    let (rr_, rg): (Vec<f32>, Vec<f32>) = (common::down(g, &or_ref), common::down(g, &or_got));
+                    assert!(rel(&rg, &rr_) < 1e-5, "{bk} nemo_wr ({do_w},{do_u2},{do_r}) or rel err {:e}", rel(&rg, &rr_));
+                }
+            }
+        }
+        // Fused nemo_gdp_conv parity vs separate conv_silu + nemo_gdp (including state & conv_state updates).
+        {
+            let (h, dk, dv, r) = (4usize, 128usize, 64usize, 3usize);
+            let ch = h * (dk + r * (dk + dv));
+            let eps = 1e-6f32;
+            let qkv = rand(ch, &mut s, 0.7);
+            let conv0 = rand(3 * ch, &mut s, 0.5);
+            let conv_w = rand(ch * 4, &mut s, 0.4);
+            let al = rand(h, &mut s, 0.6);
+            let be = rand(r * h, &mut s, 0.6);
+            let gt = rand(h * dv, &mut s, 0.6);
+            let dtb = rand(h, &mut s, 0.3);
+            let a = rand(h, &mut s, 0.5).into_iter().map(|v| -v.abs() - 0.1).collect::<Vec<_>>();
+            let norm = rand(h * dv, &mut s, 0.9);
+            let st0 = rand(h * dv * dk, &mut s, 0.4);
+            let (qkvb, cwb, alb, beb, gtb, dtbb, ab, normb) = (
+                common::up(g, &qkv), common::up(g, &conv_w), common::up(g, &al), common::up(g, &be),
+                common::up(g, &gt), common::up(g, &dtb), common::up(g, &a), common::up(g, &norm),
+            );
+            let (conv_r, conv_g) = (common::up(g, &conv0), common::up(g, &conv0));
+            let (st_r, st_g) = (common::up(g, &st0), common::up(g, &st0));
+            let mixed = g.zeros::<f32>(ch).unwrap();
+            let (o_r, o_g) = (g.zeros::<f32>(h * dv).unwrap(), g.zeros::<f32>(h * dv).unwrap());
+            let scale = 1.0 / (dk as f32).sqrt();
+            g.conv_silu(qkvb.addr(), conv_r.addr(), cwb.addr(), mixed.addr(), ch, 4, 0, eps).unwrap();
+            g.nemo_gdp(mixed.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), normb.addr(), st_r.addr(), o_r.addr(), h, dk, dv, r, scale, eps, Some(-10.0)).unwrap();
+            g.nemo_gdp_conv(qkvb.addr(), conv_g.addr(), cwb.addr(), alb.addr(), beb.addr(), gtb.addr(), dtbb.addr(), ab.addr(), normb.addr(), st_g.addr(), o_g.addr(), h, dk, dv, r, ch, scale, eps, Some(-10.0)).unwrap();
+            let (cr, cg): (Vec<f32>, Vec<f32>) = (common::down(g, &conv_r), common::down(g, &conv_g));
+            let (sr, sg): (Vec<f32>, Vec<f32>) = (common::down(g, &st_r), common::down(g, &st_g));
+            let (or_, og): (Vec<f32>, Vec<f32>) = (common::down(g, &o_r), common::down(g, &o_g));
+            assert!(rel(&cg, &cr) < 1e-6, "{bk} nemo_gdp_conv conv rel err {:e}", rel(&cg, &cr));
+            assert!(rel(&sg, &sr) < 1e-5, "{bk} nemo_gdp_conv state rel err {:e}", rel(&sg, &sr));
+            assert!(rel(&og, &or_) < 1e-5, "{bk} nemo_gdp_conv out rel err {:e}", rel(&og, &or_));
+        }
+    }
+}
+
+#[test]
+fn soa_vs_aos_exact_and_mxfp4_extremes() {
+    use rusting_strata::backend::{GpuTensor, SOA_W, TILES1, TILES2, TILES4};
+    use rusting_strata::quant::GgmlType;
+    let _guard = common::gpu_lock();
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        if !g.supports_soa() { continue; }
+        let mut s = 0xDEAD_BEEF_1337_4242u64;
+        let repack = |ty: GgmlType, rows: usize, cols: usize, n_mats: usize, w: &[u8]| {
+            let stride = ty.row_bytes(cols as u64) * rows;
+            let src = g.alloc(w.len()).unwrap();
+            let dst = g.alloc(w.len()).unwrap();
+            g.htod(w, &src, 0).unwrap();
+            g.repack_soa(ty, rows, cols, n_mats, stride, src.addr(), dst.addr()).unwrap();
+            g.sync().unwrap();
+            (src, dst, stride)
+        };
+        // 1. Dense Q6_K / Q8_0 SoA vs AoS on exact NemoChonk shapes (incl. nd=250 non-multiple-of-64).
+        for &(ty, rows, cols, nd) in &[
+            (GgmlType::Q6K, 4096usize, 3072usize, 250usize), // attn_q / xm128 or bn64
+            (GgmlType::Q6K, 3072, 3072, 250),                // gdp_o / attn_o
+            (GgmlType::Q6K, 3072, 4096, 250),
+            (GgmlType::Q6K, 9216, 3072, 250),
+            (GgmlType::Q8_0, 768, 3072, 250),                // lat_down
+            (GgmlType::Q8_0, 3072, 768, 250),                // lat_up
+            (GgmlType::Q8_0, 3072, 1536, 250),
+            (GgmlType::Q8_0, 256, 3072, 128),                // a8s8_q8
+            (GgmlType::Q8_0, 128, 3072, 128),                // a8s8_q8
+            (GgmlType::Q6K, 3072, 3072, 128),
+            (GgmlType::Q8_0, 3072, 3072, 256),
+            (GgmlType::Q6K, 4608, 3072, 128),                // g128=72 bn64
+        ] {
+            let w = make_quant_bytes(ty, rows, cols, &mut s);
+            let (aos, soa, _) = repack(ty, rows, cols, 1, &w);
+            let wt_aos = GpuTensor::new(ty, rows, cols, aos);
+            let wt_soa = GpuTensor::new(ty, rows, cols, soa).with_soa(true);
+            let x = rand(nd * cols, &mut s, 0.8);
+            let xb = common::up(g, &x);
+            let (ya, ys) = (g.zeros::<f32>(nd * rows).unwrap(), g.zeros::<f32>(nd * rows).unwrap());
+            g.gemm_dense(&wt_aos, nd, xb.addr(), cols, ya.addr(), rows, 0).unwrap();
+            g.gemm_dense(&wt_soa, nd, xb.addr(), cols, ys.addr(), rows, 0).unwrap();
+            let (ga, gs): (Vec<f32>, Vec<f32>) = (common::down(g, &ya), common::down(g, &ys));
+            let err = rel(&gs, &ga);
+            let diffs = ga.iter().zip(&gs).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            eprintln!("SOA vs AOS gemm_dense {ty:?} {rows}x{cols} nd={nd}: rel={err:e} diffs={diffs}/{}", ga.len());
+            assert!(err < 1e-6, "{bk} SOA vs AOS mismatch {ty:?} {rows}x{cols} nd={nd}: rel={err:e} diffs={diffs}");
+        }
+        // 2. Dense Q6_K / Q8_0 SoA vs AoS GEMV (check near-zero/exact match).
+        for &(ty, rows, cols) in &[
+            (GgmlType::Q6K, 3072usize, 3072usize),
+            (GgmlType::Q6K, 4096, 3072),
+            (GgmlType::Q6K, 3072, 4096),
+            (GgmlType::Q8_0, 768, 3072),
+            (GgmlType::Q8_0, 3072, 768),
+            (GgmlType::Q8_0, 3072, 3072),
+        ] {
+            let w = make_quant_bytes(ty, rows, cols, &mut s);
+            let (aos, soa, _) = repack(ty, rows, cols, 1, &w);
+            let wt_aos = GpuTensor::new(ty, rows, cols, aos);
+            let wt_soa = GpuTensor::new(ty, rows, cols, soa).with_soa(true);
+            let x = rand(cols, &mut s, 0.8);
+            let xb = common::up(g, &x);
+            let (ya, ys) = (g.zeros::<f32>(rows).unwrap(), g.zeros::<f32>(rows).unwrap());
+            g.gemv(&wt_aos, xb.addr(), ya.addr()).unwrap();
+            g.gemv(&wt_soa, xb.addr(), ys.addr()).unwrap();
+            let (ga, gs): (Vec<f32>, Vec<f32>) = (common::down(g, &ya), common::down(g, &ys));
+            let err = rel(&gs, &ga);
+            eprintln!("SOA vs AOS gemv {ty:?} {rows}x{cols}: rel={err:e}");
+            assert!(err < 1e-5, "{bk} SOA vs AOS gemv mismatch {ty:?} {rows}x{cols}: rel={err:e}");
+        }
+        // 3. MXFP4 large-activation (x ~ 10000.0) & small-activation (x ~ 1e-5) & eb=255 checks.
+        for &(flag, cnt, cols, soa_flag) in &[
+            (TILES1, 1usize, 256usize, SOA_W),
+            (TILES1, 1, 2048, SOA_W),
+            (TILES2, 2, 256, SOA_W),
+            (TILES2, 2, 2048, SOA_W),
+            (TILES4, 4, 256, SOA_W),
+            (TILES4, 4, 2048, SOA_W),
+        ] {
+            let (rows, n_exp, nt) = (136usize, 1usize, 4usize);
+            let mut w = make_quant_bytes(GgmlType::MXFP4, n_exp * rows, cols, &mut s);
+            for blk in w.chunks_exact_mut(17) { blk[0] = 120; } // normal small scale
+            let (aos, soa, ebytes) = repack(GgmlType::MXFP4, rows, cols, n_exp, &w);
+            let buf = if soa_flag != 0 { soa } else { aos };
+            let xrow: Vec<i32> = (0..cnt).map(|i| i as i32).collect();
+            let rb = common::up(g, &xrow);
+            let tiles = [buf.addr(), (cnt as u64) << 32];
+            let tb = common::up(g, &tiles);
+            for &(label, scale) in &[("small", 1e-5f32), ("large", 10000.0f32)] {
+                let x = rand(nt * cols, &mut s, scale);
+                let xb = common::up(g, &x);
+                let yb = g.zeros::<f32>(cnt * rows).unwrap();
+                g.gemm(GgmlType::MXFP4, rows, cols, tb.addr(), 1, xb.addr(), cols, nt, rb.addr(), yb.addr(), rows, flag | soa_flag).unwrap();
+                let got: Vec<f32> = common::down(g, &yb);
+                let mut want = vec![0f32; cnt * rows];
+                for (slot, &xr) in xrow.iter().enumerate() {
+                    let d = mat_ref_dot(GgmlType::MXFP4, &w[0..ebytes], rows, cols, &x[xr as usize * cols..(xr as usize + 1) * cols]);
+                    want[slot * rows..(slot + 1) * rows].copy_from_slice(&d);
+                }
+                let has_nonfinite = got.iter().any(|v| !v.is_finite());
+                let err = rel(&got, &want);
+                eprintln!("MXFP4 {label} flag={flag} cols={cols} soa={}: nonfinite={has_nonfinite} rel={err:e}", soa_flag != 0);
+                assert!(!has_nonfinite && err < 1e-3, "{bk} MXFP4 {label} flag={flag} cols={cols} soa={} failed: nonfinite={has_nonfinite} rel={err:e}", soa_flag != 0);
+            }
+            // eb=255 must stay finite (clamped to 240).
+            let mut w255 = w.clone();
+            for blk in w255.chunks_exact_mut(17) { blk[0] = 255; }
+            let (_, soa255, _) = repack(GgmlType::MXFP4, rows, cols, n_exp, &w255);
+            let x = rand(nt * cols, &mut s, 0.5);
+            let xb = common::up(g, &x);
+            let tiles255 = [soa255.addr(), (cnt as u64) << 32];
+            let tb255 = common::up(g, &tiles255);
+            let yb = g.zeros::<f32>(cnt * rows).unwrap();
+            g.gemm(GgmlType::MXFP4, rows, cols, tb255.addr(), 1, xb.addr(), cols, nt, rb.addr(), yb.addr(), rows, flag | SOA_W).unwrap();
+            let got: Vec<f32> = common::down(g, &yb);
+            assert!(got.iter().all(|v| v.is_finite()), "{bk} MXFP4 eb=255 flag={flag} cols={cols} produced non-finite output!");
+        }
     }
 }
 

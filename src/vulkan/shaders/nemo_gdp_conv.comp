@@ -1,0 +1,104 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 512) in;
+#include "common.glsl"
+// Fused single-token conv_silu (kw=4) + NemoChonk Gated Delta Product (dk=128, r=3, dv<=64).
+// Each head owns a disjoint slice of q, k0..k2, v0..v2 channels, so conv_state updates are race-free
+// and the intermediate `mixed` buffer round-trip + dispatch + barrier are completely eliminated.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P {
+    F32 qkv; F32 conv; F32 conv_w; F32 al; F32 be; F32 gt; F32 dtb; F32 a; F32 norm; F32 state; F32 o;
+    uint h; uint dk; uint dv; uint r; uint ch; float scale; float eps; float dmin; uint has_min;
+} p;
+shared float qs[128];
+shared float ks[3][128];
+shared float vs[3][64];
+shared float out_s[64];
+
+float conv4_silu_upd(uint c, uint ch) {
+    float c0 = p.conv.v[c];
+    float c1 = p.conv.v[ch + c];
+    float c2 = p.conv.v[2u * ch + c];
+    float x = p.qkv.v[c];
+    uint wb = c * 4u;
+    float acc = c0 * p.conv_w.v[wb] + c1 * p.conv_w.v[wb + 1u] + c2 * p.conv_w.v[wb + 2u] + x * p.conv_w.v[wb + 3u];
+    p.conv.v[c] = c1;
+    p.conv.v[ch + c] = c2;
+    p.conv.v[2u * ch + c] = x;
+    return silu(acc);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x, hd = gl_WorkGroupID.x;
+    uint h = p.h, dv = p.dv, ch = p.ch;
+    uint w = WARP, lane = LANE;
+
+    // Warps 0..3: conv+silu + L2-norm for q (w=0) and k0..k2 (w=1..3) concurrently (32 lanes x 4 = 128).
+    if (w <= 3u) {
+        uint base = w == 0u ? hd * 128u : h * 128u + (w - 1u) * h * 128u + hd * 128u;
+        float xv[4];
+        float s = 0.0;
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
+            uint i = lane + 32u * m;
+            float x = conv4_silu_upd(base + i, ch);
+            xv[m] = x;
+            s += x * x;
+        }
+        float inv = inversesqrt(warp_sum(s) + 1e-6);
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
+            uint i = lane + 32u * m;
+            float x = xv[m] * inv;
+            if (w == 0u) qs[i] = x; else ks[w - 1u][i] = x;
+        }
+    } else if (w < 7u) {
+        // Warps 4..6: conv+silu for v0..v2 (dv <= 64).
+        uint step = w - 4u;
+        uint vbase = h * 512u + step * h * dv + hd * dv;
+        [[unroll]] for (uint m = 0u; m < 2u; m++) {
+            uint i = lane + 32u * m;
+            if (i < dv) vs[step][i] = conv4_silu_upd(vbase + i, ch);
+        }
+    }
+    barrier();
+
+    float g = softplus(p.al.v[hd] + p.dtb.v[hd]) * p.a.v[hd];
+    if (p.has_min != 0u) g = clamp(g, p.dmin, 0.0);
+    float e = expf_(g);
+
+    V4 sv = V4(uint64_t(p.state));
+    vec4 q4 = vec4(qs[lane * 4u], qs[lane * 4u + 1u], qs[lane * 4u + 2u], qs[lane * 4u + 3u]);
+    vec4 k0 = vec4(ks[0][lane * 4u], ks[0][lane * 4u + 1u], ks[0][lane * 4u + 2u], ks[0][lane * 4u + 3u]);
+    vec4 k1 = vec4(ks[1][lane * 4u], ks[1][lane * 4u + 1u], ks[1][lane * 4u + 2u], ks[1][lane * 4u + 3u]);
+    vec4 k2 = vec4(ks[2][lane * 4u], ks[2][lane * 4u + 1u], ks[2][lane * 4u + 2u], ks[2][lane * 4u + 3u]);
+    float b0 = sigmoid(p.be.v[hd]);
+    float b1 = sigmoid(p.be.v[h + hd]);
+    float b2 = sigmoid(p.be.v[2u * h + hd]);
+    for (uint j = w; j < dv; j += 16u) {
+        uint row4 = (hd * dv + j) * 32u + lane;
+        vec4 st = sv.v[row4] * e;
+        float d0 = warp_sum(dot(st, k0));
+        st = fma(k0, vec4((vs[0][j] - d0) * b0), st);
+        float d1 = warp_sum(dot(st, k1));
+        st = fma(k1, vec4((vs[1][j] - d1) * b1), st);
+        float d2 = warp_sum(dot(st, k2));
+        st = fma(k2, vec4((vs[2][j] - d2) * b2), st);
+        float rd = warp_sum(dot(st, q4)) * p.scale;
+        sv.v[row4] = st;
+        if (lane == 0u) out_s[j] = rd * silu(p.gt.v[hd * dv + j]);
+    }
+    barrier();
+
+    if (tid < 64u) {
+        float v = tid < dv ? out_s[tid] : 0.0;
+        float ss = warp_sum(v * v);
+        if (lane == 0u) out_s[tid] = v;
+        if (tid == 0u) ks[0][0] = ss;
+        if (tid == 32u) ks[0][1] = ss;
+    }
+    barrier();
+    if (tid < dv) {
+        float total = ks[0][0] + (dv > 32u ? ks[0][1] : 0.0);
+        float inv = inversesqrt(total / float(dv) + p.eps);
+        p.o.v[hd * dv + tid] = out_s[tid] * inv * p.norm.v[hd * dv + tid];
+    }
+}

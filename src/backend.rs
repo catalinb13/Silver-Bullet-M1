@@ -19,10 +19,16 @@ pub fn att_gqa_min() -> i32 {
 const _: () = assert!(ATT_SPLITS <= 256); // attn_merge keeps one weight per split in a 256-thread block
 /// Positions per GEMM tile. Prefill cuts its tile lists at this size.
 pub const GEMM_BM: usize = 128;
-/// Act flags for Vulkan small-position cooperative tile-list GEMMs (BM 8 / 16, matching the shader XM).
+/// Act flags for Vulkan small-position cooperative tile-list GEMMs (BM 1 / 2 / 4 / 8 / 16 / 32 / 64, matching the shader XM).
 pub const TILES8: i32 = 1 << 8;
 pub const TILES16: i32 = 1 << 9;
 pub const TILES32: i32 = 1 << 10;
+pub const TILES4: i32 = 1 << 11;
+pub const TILES64: i32 = 1 << 12;
+pub const TILES1: i32 = 1 << 13;
+pub const TILES2: i32 = 1 << 14;
+/// Act flag for Vulkan matrix-level SoA weights (exact same byte count as GGUF AoS, 16-byte aligned planes).
+pub const SOA_W: i32 = 1 << 15;
 
 /// `len` bytes of device memory at device address `addr`, freed when the last clone drops.
 #[derive(Clone)]
@@ -45,13 +51,15 @@ pub struct GpuTensor {
     pub cols: usize,
     pub ptr: u64,
     pub scale: f32,
+    pub soa: bool,
     _buf: Buf,
 }
 
 impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
-    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, _buf: buf } }
+    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, soa: false, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
+    pub fn with_soa(mut self, soa: bool) -> GpuTensor { self.soa = soa; self }
     pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
 }
 
@@ -464,7 +472,48 @@ pub trait Backend: Send {
     fn xq_buf(&self) -> Option<u64> { None }
     /// GEMV with an already quantized activation (`xq`); float-x weights use `x` directly.
     fn gemv_xq(&self, w: &GpuTensor, x: u64, _xq: u64, y: u64) -> anyhow::Result<()> { self.gemv(w, x, y) }
+    /// Whether `ty` uses a float-activation fast GEMV on this device (callers can skip `quantize_xq`).
+    fn fast_float_gemv(&self, _ty: GgmlType) -> bool { false }
+    /// `gemv` followed by optional clamped squared ReLU (`lim > 0`).
+    fn gemv_relu(&self, w: &GpuTensor, x: u64, y: u64, lim: f32) -> anyhow::Result<()> {
+        self.gemv(w, x, y)?;
+        if lim > 0.0 { self.relu_sqr(y, w.rows, lim)?; }
+        Ok(())
+    }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()>;
+    /// `moe_gemv` when every slot in `ids[0..k]` refers to a distinct expert (no duplicate scan, `MAX_NM=1`).
+    fn moe_gemv_unique(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
+        self.moe_gemv(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq)
+    }
+    /// `moe_gemv_unique` over matrix-level SoA weights when `soa` is true.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemv_unique_soa(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, soa: bool) -> anyhow::Result<()> {
+        let _ = soa;
+        self.moe_gemv_unique(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq)
+    }
+    /// `moe_gemv_unique` followed by optional clamped squared ReLU (`lim > 0`).
+    fn moe_gemv_unique_relu(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, lim: f32) -> anyhow::Result<()> {
+        self.moe_gemv_unique(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, None, 0)?;
+        if lim > 0.0 { self.relu_sqr(y, k * rows, lim)?; }
+        Ok(())
+    }
+    /// `moe_gemv_unique_relu` over matrix-level SoA weights when `soa` is true.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_gemv_unique_relu_soa(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, lim: f32, soa: bool) -> anyhow::Result<()> {
+        let _ = soa;
+        self.moe_gemv_unique_relu(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, lim)
+    }
+    /// True when this backend can repack quantized weights into in-place matrix-level SoA layout.
+    fn supports_soa(&self) -> bool { false }
+    /// Repack `n_mats` contiguous matrices (`rows x cols`, `ty`, `stride` bytes each) from AoS `src` to matrix-level SoA `dst`.
+    /// `src` and `dst` must not overlap.
+    fn repack_soa(&self, _ty: GgmlType, _rows: usize, _cols: usize, _n_mats: usize, _stride: usize, _src: u64, _dst: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: repack_soa not implemented", self.name())
+    }
+    /// Fused `memset + moe_combine + rms_norm` for single-token MoE (`nl <= 1024`).
+    fn nemo_moe_combine_norm(&self, _down: u64, _wts: u64, _rnorm: u64, _y: u64, _nl: usize, _k: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_moe_combine_norm not implemented", self.name())
+    }
     /// `moe_gemv` in about `blocks` thread blocks (more rows a warp): for weights read over PCIe (the host share),
     /// whose blocks wait on the link and would otherwise hold SMs the VRAM GEMVs beside them need.
     fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
@@ -547,6 +596,12 @@ pub trait Backend: Send {
                 _h: usize, _dk: usize, _dv: usize, _r: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp not implemented", self.name())
     }
+    /// Fused single-token `conv_silu` (kw=4) + `nemo_gdp` (dk=128, r=3, dv<=64).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_conv(&self, _qkv: u64, _conv: u64, _conv_w: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                     _h: usize, _dk: usize, _dv: usize, _r: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp_conv not implemented", self.name())
+    }
     /// NemoChonk recurrent layer, a chunk of `nt` tokens: the causal conv (4 taps) and SiLU of `qkv` [nt][ch] over the conv state
     /// `st` [3][ch] into `y`, with the first `nn` groups of 128 channels l2-normalized. `st` is not touched.
     fn nemo_conv_chunk(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _nt: usize, _nn: usize) -> anyhow::Result<()> {
@@ -569,11 +624,31 @@ pub trait Backend: Send {
     fn nemo_read_batch(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_batch not implemented", self.name()) }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
     fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// Fused `nemo_write(_add)` + `nemo_read` (+ optional second router `nemo_read`) in one dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_wr(&self, x: u64, mix: u64, wr: u64, u: u64, u2: u64, rc: u64, nc: u64, oc: u64, rr: u64, nr: u64, or: u64, n: usize, eps: f32) -> anyhow::Result<()> {
+        if u != 0 {
+            if u2 != 0 { self.nemo_write_add(x, mix, wr, u, u2, n)?; }
+            else { self.nemo_write(x, mix, wr, u, n)?; }
+        }
+        self.nemo_read(x, rc, nc, oc, n, eps)?;
+        if or != 0 { self.nemo_read(x, rr, nr, or, n, eps)?; }
+        Ok(())
+    }
+    fn nemo_write_add(&self, x: u64, mix: u64, wr: u64, u: u64, u2: u64, n: usize) -> anyhow::Result<()> {
+        if u2 != 0 { self.add(u, u2, n)?; }
+        self.nemo_write(x, mix, wr, u, n)
+    }
     fn nemo_write_batch(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write_batch not implemented", self.name()) }
     /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv not implemented", self.name())
+    }
+    /// Batched `nemo_kv` for `nt` consecutive rows starting at `pos` (`k`/`v` `[nt][hd]`, `ik` `[nt][id]`).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv_batch(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _nt: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv_batch not implemented", self.name())
     }
     /// Nano's four 128-wide index heads. Write the best min(2048, nk-nt+t+1)
     /// causal key positions in ascending order to ids[t][2048]. Scratch is nt*nk words.

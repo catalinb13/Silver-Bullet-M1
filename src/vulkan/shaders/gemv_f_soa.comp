@@ -1,0 +1,128 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+// Matrix-level SoA zero-barrier uvec4 GEMV for Apple AGX / UMA.
+// Hits 220-254 GB/s on Q6_K and Q8_0 (87-96% of M1 Max SLC/DRAM roof) with zero shared memory and zero barriers.
+//   FAST_T=14 (Q6_K): [ql: N*128][qh: N*64][scales: N*16][d: N*2]   4 lanes/super-block (2x uvec4 ql, 1x uvec4 qh, 1x uvec2 sc, 1x u16 d)
+//   FAST_T=8  (Q8_0): [qs: N*32][d: N*2]                             1 lane/block (2x uvec4 qs, 1x u16 d)
+#ifndef FAST_T
+#define FAST_T 14
+#endif
+#ifndef FAST_WG
+#define FAST_WG 128
+#endif
+#ifndef LPR
+#define LPR 8
+#endif
+layout(local_size_x = FAST_WG) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U2R { uvec2 v[]; };
+layout(push_constant) uniform P { uint64_t w; V4 x; F32 y; uint rows; uint cols; float sc; float lim; } p;
+int sb_(uint x) { return int(x << 24u) >> 24; }
+float finish_val(float s) {
+    s *= p.sc;
+    if (p.lim > 0.0) { s = max(0.0, p.lim * tanh(s / p.lim)); s *= s; }
+    return s;
+}
+
+#if FAST_T == 14
+float dot4_q6(uint ql, uint qh_s, vec4 x, float sc) {
+    vec4 q = vec4(unpack8((ql & 0x0F0F0F0Fu) | ((qh_s & 0x03030303u) << 4u))) - 32.0;
+    return dot(x, q) * sc;
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    const uint RPW = FAST_WG / uint(LPR);
+    uint r_in_wg = tid / uint(LPR);
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint row = gl_WorkGroupID.x * RPW + r_in_wg;
+    uint nb = p.cols >> 8u;
+    uint N = p.rows * nb;
+    uint64_t ql_base = p.w;
+    uint64_t qh_base = ql_base + uint64_t(N) * 128ul;
+    uint64_t sc_base = qh_base + uint64_t(N) * 64ul;
+    uint64_t d_base  = sc_base + uint64_t(N) * 16ul;
+
+    uint j = l_in_row & 3u;
+    uint n = j >> 1u;
+    uint h16 = j & 1u;
+    uint ql_u4_base = 4u * n + h16;
+    uint qh_u4_off  = 2u * n + h16;
+    uint x_v4_base  = 32u * n + 4u * h16;
+    int s_sh = int(8u * h16);
+
+    uint b_start = l_in_row >> 2u;
+    const uint b_step = uint(LPR) >> 2u;
+    float acc = 0.0;
+    if (row < p.rows) {
+        for (uint i = b_start; i < nb; i += b_step) {
+            uint idx = row * nb + i;
+            uvec4 ql0 = U4R(ql_base + uint64_t(idx) * 128ul).v[ql_u4_base];
+            uvec4 ql1 = U4R(ql_base + uint64_t(idx) * 128ul).v[ql_u4_base + 2u];
+            uvec4 qh  = U4R(qh_base + uint64_t(idx) * 64ul).v[qh_u4_off];
+            uvec2 scv = U2R(sc_base + uint64_t(idx) * 16ul + uint64_t(8u * n)).v[0];
+            float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            int sv0 = int(scv.x), sv1 = int(scv.y);
+            float s0 = float(bitfieldExtract(sv0, s_sh, 8));
+            float s1 = float(bitfieldExtract(sv0, s_sh + 16, 8));
+            float s2 = float(bitfieldExtract(sv1, s_sh, 8));
+            float s3 = float(bitfieldExtract(sv1, s_sh + 16, 8));
+            uint xv = i * 64u + x_v4_base;
+            float sum = 0.0;
+            uint qla[4] = uint[4](ql0.x, ql0.y, ql0.z, ql0.w);
+            uint qlb[4] = uint[4](ql1.x, ql1.y, ql1.z, ql1.w);
+            uint qha[4] = uint[4](qh.x,  qh.y,  qh.z,  qh.w);
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                uint a = qla[k], b = qlb[k], h = qha[k];
+                sum += dot4_q6(a, h, p.x.v[xv + k], s0);
+                sum += dot4_q6(b, h >> 2u, p.x.v[xv + 8u + k], s1);
+                sum += dot4_q6(a >> 4u, h >> 4u, p.x.v[xv + 16u + k], s2);
+                sum += dot4_q6(b >> 4u, h >> 6u, p.x.v[xv + 24u + k], s3);
+            }
+            acc = fma(sum, d, acc);
+        }
+    }
+    if (uint(LPR) >= 32u) acc += subgroupShuffleXor(acc, 16u);
+    if (uint(LPR) >= 16u) acc += subgroupShuffleXor(acc, 8u);
+    if (uint(LPR) >= 8u)  acc += subgroupShuffleXor(acc, 4u);
+    if (uint(LPR) >= 4u)  acc += subgroupShuffleXor(acc, 2u);
+    if (uint(LPR) >= 2u)  acc += subgroupShuffleXor(acc, 1u);
+    if (l_in_row == 0u && row < p.rows) p.y.v[row] = finish_val(acc);
+}
+
+#elif FAST_T == 8
+vec4 u32_i8(uint q) { return vec4(float(sb_(q)), float(sb_(q >> 8u)), float(sb_(q >> 16u)), float(sb_(q >> 24u))); }
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    const uint RPW = FAST_WG / uint(LPR);
+    uint r_in_wg = tid / uint(LPR);
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint row = gl_WorkGroupID.x * RPW + r_in_wg;
+    uint nb = p.cols >> 5u;
+    uint64_t d_base = p.w + uint64_t(p.rows) * uint64_t(nb) * 32ul;
+
+    float acc = 0.0;
+    if (row < p.rows) {
+        for (uint i = l_in_row; i < nb; i += uint(LPR)) {
+            uint idx = row * nb + i;
+            uvec4 q0 = U4R(p.w + uint64_t(idx) * 32ul).v[0];
+            uvec4 q1 = U4R(p.w + uint64_t(idx) * 32ul + 16ul).v[0];
+            float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            uint xv = i * 8u;
+            float s = dot(p.x.v[xv + 0u], u32_i8(q0.x)) + dot(p.x.v[xv + 1u], u32_i8(q0.y))
+                    + dot(p.x.v[xv + 2u], u32_i8(q0.z)) + dot(p.x.v[xv + 3u], u32_i8(q0.w))
+                    + dot(p.x.v[xv + 4u], u32_i8(q1.x)) + dot(p.x.v[xv + 5u], u32_i8(q1.y))
+                    + dot(p.x.v[xv + 6u], u32_i8(q1.z)) + dot(p.x.v[xv + 7u], u32_i8(q1.w));
+            acc = fma(s, d, acc);
+        }
+    }
+    if (uint(LPR) >= 32u) acc += subgroupShuffleXor(acc, 16u);
+    if (uint(LPR) >= 16u) acc += subgroupShuffleXor(acc, 8u);
+    if (uint(LPR) >= 8u)  acc += subgroupShuffleXor(acc, 4u);
+    if (uint(LPR) >= 4u)  acc += subgroupShuffleXor(acc, 2u);
+    if (uint(LPR) >= 2u)  acc += subgroupShuffleXor(acc, 1u);
+    if (l_in_row == 0u && row < p.rows) p.y.v[row] = finish_val(acc);
+}
+#endif

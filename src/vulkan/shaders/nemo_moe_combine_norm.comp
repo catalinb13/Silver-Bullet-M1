@@ -1,0 +1,24 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Fused memset + moe_combine + rms_norm for NemoChonk decode MoE (single token, latent width nl <= 1024).
+// y = rms_norm(sum_{j < k} wts[j] * down[j * nl + i]) * rnorm[i].
+layout(push_constant) uniform P { F32 down; F32 wts; F32 rnorm; F32 y; uint nl; uint k; float eps; } p;
+shared float red_buf[1024];
+void main() {
+    uint tid = gl_LocalInvocationID.x, nl = p.nl, k = p.k;
+    float ss = 0.0;
+    for (uint i = tid; i < nl; i += 256u) {
+        precise float acc = 0.0;
+        for (uint j = 0u; j < k; j++) {
+            float w = p.wts.v[j];
+            if (w != 0.0) acc = fma(w, p.down.v[j * nl + i], acc);
+        }
+        red_buf[i] = acc;
+        ss = fma(acc, acc, ss);
+    }
+    float inv = inversesqrt(block_sum(ss) / float(nl) + p.eps);
+    for (uint i = tid; i < nl; i += 256u) {
+        p.y.v[i] = red_buf[i] * inv * p.rnorm.v[i];
+    }
+}

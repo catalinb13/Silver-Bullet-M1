@@ -1,62 +1,96 @@
 #version 460
 #pragma use_vulkan_memory_model
-layout(local_size_x = 512) in;
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
 #include "common.glsl"
 // NemoChonk recurrent layer, a chunk of nt tokens, step 2: per token the decay, the 3 Householder updates of the
 // delta-net state, the read and the output gate, as nemo_gdp does for one token (the per-head RMS norm is
-// nemo_gdp_norm's). One workgroup (16 warps, 512 invocations) owns one head: row_in_head = lane >> 3 covers its
-// 64 value rows, sub = lane & 7 holds 16 of the 128 state floats. q/k vectors are loaded once per token into shared
-// memory, so the 64 value rows no longer re-read them from global memory (64x less mixed traffic).
+// nemo_gdp_norm's). Each workgroup (8 warps, 256 invocations) owns 32 value rows of one head (grid [h, ceil(dv/32), 1]
+// -> 48 WGs for h=24, dv=64, filling all 32 M1 Max cores). Preloads TILE_T=4 tokens of q/k/v/alpha/beta into shared
+// memory with coalesced loads so there is only 1 barrier per 4 tokens and zero q/k register arrays (low GPRs).
 layout(push_constant) uniform P { F32 mixed; F32 al; F32 be; F32 gt; F32 dtb; F32 a; F32 state; F32 o;
                                   uint h; uint dv; uint nt; uint ch; float scale; float dmin; uint has_min; } p;
-const uint DK = 128, EPL = 16;
-shared float sq[DK], sk0[DK], sk1[DK], sk2[DK];
+const uint DK = 128u, EPL = 16u, TILE_T = 4u, ROWS_WG = 32u;
+shared float sq[TILE_T][DK];
+shared float sk0[TILE_T][DK];
+shared float sk1[TILE_T][DK];
+shared float sk2[TILE_T][DK];
+shared float sv[TILE_T][3u * ROWS_WG];
+shared float se[TILE_T];
+shared float sb[TILE_T][3u];
+
 float lsum(float v) { v += subgroupShuffleXor(v, 1); v += subgroupShuffleXor(v, 2); v += subgroupShuffleXor(v, 4); return v; }
+
 void main() {
-    uint tid = gl_LocalInvocationID.x, sub = tid & 7u, j = tid >> 3, hd = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x, sub = tid & 7u, jr = tid >> 3u, hd = gl_WorkGroupID.x;
+    uint j0 = gl_WorkGroupID.y * ROWS_WG, j = j0 + jr;
     uint dv = p.dv, h = p.h, ch = p.ch;
     bool live = j < dv;
     uint row = hd * dv + j;
+    float dtb = p.dtb.v[hd], a_h = p.a.v[hd];
     float st[EPL];
-    [[unroll]] for (uint m = 0; m < EPL; m++) st[m] = live ? p.state.v[row * DK + sub + 8u * m] : 0.0;
-    for (uint t = 0; t < p.nt; t++) {
-        uint tb = t * ch;
-        if (tid < DK) {
-            uint i = hd * DK + tid;
-            sq[tid] = p.mixed.v[tb + i];
-            sk0[tid] = p.mixed.v[tb + h * DK + i];
-            sk1[tid] = p.mixed.v[tb + 2u * h * DK + i];
-            sk2[tid] = p.mixed.v[tb + 3u * h * DK + i];
+    [[unroll]] for (uint m = 0u; m < EPL; m++) st[m] = live ? p.state.v[row * DK + sub + 8u * m] : 0.0;
+
+    for (uint t0 = 0u; t0 < p.nt; t0 += TILE_T) {
+        uint tlim = min(TILE_T, p.nt - t0);
+        uint k_col = tid & 127u;
+        uint k_half = tid >> 7u;  // 0 or 1
+        // Coalesced preload of q, k0, k1, k2 for TILE_T tokens (2 tokens per pass of 256 threads).
+        [[unroll]] for (uint tk = 0u; tk < TILE_T; tk += 2u) {
+            uint tt = tk + k_half;
+            if (tt < tlim) {
+                uint tb = (t0 + tt) * ch + hd * DK + k_col;
+                sq[tt][k_col] = p.mixed.v[tb];
+                sk0[tt][k_col] = p.mixed.v[tb + h * DK];
+                sk1[tt][k_col] = p.mixed.v[tb + 2u * h * DK];
+                sk2[tt][k_col] = p.mixed.v[tb + 3u * h * DK];
+            }
+        }
+        // Coalesced preload of v0, v1, v2 for the 32 rows of this workgroup.
+        if (tid < TILE_T * ROWS_WG) {
+            uint tt = tid >> 5u, rr = tid & 31u;
+            if (tt < tlim && j0 + rr < dv) {
+                uint vb = (t0 + tt) * ch + 4u * h * DK + hd * dv + j0 + rr;
+                sv[tt][rr] = p.mixed.v[vb];
+                sv[tt][ROWS_WG + rr] = p.mixed.v[vb + h * dv];
+                sv[tt][2u * ROWS_WG + rr] = p.mixed.v[vb + 2u * h * dv];
+            }
+        }
+        // Preload decay and beta scalars.
+        if (tid < tlim) {
+            uint t = t0 + tid;
+            float g = softplus(p.al.v[t * h + hd] + dtb) * a_h;
+            if (p.has_min != 0u) g = clamp(g, p.dmin, 0.0);
+            se[tid] = expf_(g);
+            sb[tid][0] = sigmoid(p.be.v[(t * 3u) * h + hd]);
+            sb[tid][1] = sigmoid(p.be.v[(t * 3u + 1u) * h + hd]);
+            sb[tid][2] = sigmoid(p.be.v[(t * 3u + 2u) * h + hd]);
         }
         barrier();
         if (live) {
-            float q[EPL], k0[EPL], k1[EPL], k2[EPL];
-            [[unroll]] for (uint m = 0; m < EPL; m++) {
-                uint i = sub + 8u * m;
-                q[m] = sq[i]; k0[m] = sk0[i]; k1[m] = sk1[i]; k2[m] = sk2[i];
+            for (uint tt = 0u; tt < tlim; tt++) {
+                float e = se[tt];
+                float v0 = sv[tt][jr], v1 = sv[tt][ROWS_WG + jr], v2 = sv[tt][2u * ROWS_WG + jr];
+                float b0 = sb[tt][0], b1 = sb[tt][1], b2 = sb[tt][2];
+                float d = 0.0;
+                [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] *= e; d += st[m] * sk0[tt][sub + 8u * m]; }
+                float delta = (v0 - lsum(d)) * b0;
+                d = 0.0;
+                [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] += delta * sk0[tt][sub + 8u * m]; d += st[m] * sk1[tt][sub + 8u * m]; }
+                delta = (v1 - lsum(d)) * b1;
+                d = 0.0;
+                [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] += delta * sk1[tt][sub + 8u * m]; d += st[m] * sk2[tt][sub + 8u * m]; }
+                delta = (v2 - lsum(d)) * b2;
+                d = 0.0;
+                [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] += delta * sk2[tt][sub + 8u * m]; d += st[m] * sq[tt][sub + 8u * m]; }
+                float res = lsum(d) * p.scale;
+                if (sub == 0u) {
+                    uint out_i = ((t0 + tt) * h + hd) * dv + j;
+                    p.o.v[out_i] = res * silu(p.gt.v[out_i]);
+                }
             }
-            float g = softplus(p.al.v[t * h + hd] + p.dtb.v[hd]) * p.a.v[hd];
-            if (p.has_min != 0) g = clamp(g, p.dmin, 0.0);
-            float e = expf_(g);
-            uint vb = tb + 4u * h * DK + hd * dv + j;
-            float v0 = p.mixed.v[vb], v1 = p.mixed.v[vb + h * dv], v2 = p.mixed.v[vb + 2u * h * dv];
-            float b0 = sigmoid(p.be.v[(t * 3u) * h + hd]), b1 = sigmoid(p.be.v[(t * 3u + 1u) * h + hd]), b2 = sigmoid(p.be.v[(t * 3u + 2u) * h + hd]);
-            float d = 0.0;
-            [[unroll]] for (uint m = 0; m < EPL; m++) { st[m] *= e; d += st[m] * k0[m]; }
-            float delta = (v0 - lsum(d)) * b0;
-            d = 0.0;
-            [[unroll]] for (uint m = 0; m < EPL; m++) { st[m] += delta * k0[m]; d += st[m] * k1[m]; }
-            delta = (v1 - lsum(d)) * b1;
-            d = 0.0;
-            [[unroll]] for (uint m = 0; m < EPL; m++) { st[m] += delta * k1[m]; d += st[m] * k2[m]; }
-            delta = (v2 - lsum(d)) * b2;
-            d = 0.0;
-            [[unroll]] for (uint m = 0; m < EPL; m++) { st[m] += delta * k2[m]; d += st[m] * q[m]; }
-            float res = lsum(d) * p.scale;
-            res *= silu(p.gt.v[(t * h + hd) * dv + j]);
-            if (sub == 0u) p.o.v[(t * h + hd) * dv + j] = res;
         }
         barrier();
     }
-    if (live) [[unroll]] for (uint m = 0; m < EPL; m++) p.state.v[row * DK + sub + 8u * m] = st[m];
+    if (live) [[unroll]] for (uint m = 0u; m < EPL; m++) p.state.v[row * DK + sub + 8u * m] = st[m];
 }

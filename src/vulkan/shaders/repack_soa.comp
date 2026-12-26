@@ -1,0 +1,102 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+// Repack `n_mats` contiguous GGUF AoS weight matrices (`rows x cols`, `stride` bytes each)
+// into 16-byte-aligned Matrix-Level SoA (exact same byte count, zero permanent VRAM overhead).
+//   spec constant 1: T (14=Q6_K, 8=Q8_0, 39=MXFP4, 21=IQ3_S, 18=IQ3_XXS)
+//   Q6_K   (210 B/blk, 256 vals): [ql: N*128][qh: N*64][scales: N*16][d: N*2]
+//   Q8_0   ( 34 B/blk,  32 vals): [qs: N*32][d: N*2]
+//   MXFP4  ( 17 B/blk,  32 vals): [qs: N*16][e: N*1]
+//   IQ3_S  (110 B/blk, 256 vals): [qs: N*64][signs: N*32][qh: N*8][scales: N*4][d: N*2]
+//   IQ3_XXS( 98 B/blk, 256 vals): [qs: N*64][aux: N*32][d: N*2]
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(constant_id = 1) const uint T = 0u;
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer U4W { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32W { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16W { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer U8W { uint8_t v[]; };
+layout(push_constant) uniform P { uint64_t src; uint64_t dst; uint64_t stride; uint n_blocks; uint n_mats; } p;
+
+uint ld_u32_unaligned(U8 s, uint o) {
+    return uint(s.v[o]) | (uint(s.v[o + 1u]) << 8u) | (uint(s.v[o + 2u]) << 16u) | (uint(s.v[o + 3u]) << 24u);
+}
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (idx >= p.n_blocks || m >= p.n_mats) return;
+    uint64_t sb = p.src + uint64_t(m) * p.stride;
+    uint64_t db = p.dst + uint64_t(m) * p.stride;
+    uint N = p.n_blocks;
+
+    if (T == 14u) {
+        // Q6_K: 210 bytes = 105 u16
+        U16 s = U16(sb + uint64_t(idx) * 210ul);
+        U32W ql = U32W(db + uint64_t(idx) * 128ul);
+        U32W qh = U32W(db + uint64_t(N) * 128ul + uint64_t(idx) * 64ul);
+        U32W sc = U32W(db + uint64_t(N) * 192ul + uint64_t(idx) * 16ul);
+        U16W d  = U16W(db + uint64_t(N) * 208ul + uint64_t(idx) * 2ul);
+        [[unroll]] for (uint i = 0u; i < 32u; i++) {
+            ql.v[i] = uint(s.v[2u * i]) | (uint(s.v[2u * i + 1u]) << 16u);
+        }
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            qh.v[i] = uint(s.v[64u + 2u * i]) | (uint(s.v[64u + 2u * i + 1u]) << 16u);
+        }
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            sc.v[i] = uint(s.v[96u + 2u * i]) | (uint(s.v[96u + 2u * i + 1u]) << 16u);
+        }
+        d.v[0] = s.v[104u];
+    } else if (T == 8u) {
+        // Q8_0: 34 bytes = 17 u16
+        U16 s = U16(sb + uint64_t(idx) * 34ul);
+        U32W qs = U32W(db + uint64_t(idx) * 32ul);
+        U16W d  = U16W(db + uint64_t(N) * 32ul + uint64_t(idx) * 2ul);
+        d.v[0] = s.v[0];
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            qs.v[i] = uint(s.v[1u + 2u * i]) | (uint(s.v[2u + 2u * i]) << 16u);
+        }
+    } else if (T == 39u) {
+        // MXFP4: 17 bytes
+        U8 s = U8(sb + uint64_t(idx) * 17ul);
+        U4W qs = U4W(db + uint64_t(idx) * 16ul);
+        U8W e  = U8W(db + uint64_t(N) * 16ul + uint64_t(idx));
+        e.v[0] = s.v[0];
+        qs.v[0] = uvec4(
+            ld_u32_unaligned(s, 1u),
+            ld_u32_unaligned(s, 5u),
+            ld_u32_unaligned(s, 9u),
+            ld_u32_unaligned(s, 13u));
+    } else if (T == 21u) {
+        // IQ3_S: 110 bytes = 55 u16
+        U16 s = U16(sb + uint64_t(idx) * 110ul);
+        U32W qs = U32W(db + uint64_t(idx) * 64ul);
+        U32W sg = U32W(db + uint64_t(N) * 64ul + uint64_t(idx) * 32ul);
+        U32W qh = U32W(db + uint64_t(N) * 96ul + uint64_t(idx) * 8ul);
+        U32W sc = U32W(db + uint64_t(N) * 104ul + uint64_t(idx) * 4ul);
+        U16W d  = U16W(db + uint64_t(N) * 108ul + uint64_t(idx) * 2ul);
+        d.v[0] = s.v[0];
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            qs.v[i] = uint(s.v[1u + 2u * i]) | (uint(s.v[2u + 2u * i]) << 16u);
+        }
+        [[unroll]] for (uint i = 0u; i < 2u; i++) {
+            qh.v[i] = uint(s.v[33u + 2u * i]) | (uint(s.v[34u + 2u * i]) << 16u);
+        }
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            sg.v[i] = uint(s.v[37u + 2u * i]) | (uint(s.v[38u + 2u * i]) << 16u);
+        }
+        sc.v[0] = uint(s.v[53u]) | (uint(s.v[54u]) << 16u);
+    } else if (T == 18u) {
+        // IQ3_XXS: 98 bytes = 49 u16
+        U16 s = U16(sb + uint64_t(idx) * 98ul);
+        U32W qs  = U32W(db + uint64_t(idx) * 64ul);
+        U32W aux = U32W(db + uint64_t(N) * 64ul + uint64_t(idx) * 32ul);
+        U16W d   = U16W(db + uint64_t(N) * 96ul + uint64_t(idx) * 2ul);
+        d.v[0] = s.v[0];
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            qs.v[i] = uint(s.v[1u + 2u * i]) | (uint(s.v[2u + 2u * i]) << 16u);
+        }
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            aux.v[i] = uint(s.v[33u + 2u * i]) | (uint(s.v[34u + 2u * i]) << 16u);
+        }
+    }
+}

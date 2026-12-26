@@ -1,0 +1,395 @@
+//! Fast Vulkan shader micro-benchmark loader for sweeping SPIR-V variants from disk without rebuilding rustingstrata.
+//! Usage:
+//!   vk_sweep gemv <spv> <rows> <cols> <ty_bytes_per_blk> <blk_elems> <iters>
+//!   vk_sweep moe  <spv> <rows> <cols> <ty_bytes_per_blk> <blk_elems> <k> <xg> <iters>
+use ash::vk;
+use std::ffi::CStr;
+use std::time::Instant;
+
+fn make_bytes(len: usize, seed: u64, blk_bytes: usize, scale_off: usize, is_mxfp4: bool) -> Vec<u8> {
+    let mut s = seed;
+    let mut out = vec![0u8; len];
+    for c in out.chunks_mut(8) {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let b = s.to_le_bytes();
+        c.copy_from_slice(&b[..c.len()]);
+    }
+    if is_mxfp4 {
+        for blk in out.chunks_exact_mut(17) { blk[0] = 124; }
+    } else if blk_bytes >= 18 {
+        for blk in out.chunks_exact_mut(blk_bytes) {
+            blk[scale_off..scale_off + 2].copy_from_slice(&0x3000u16.to_le_bytes());
+            if blk_bytes == 176 { blk[2..4].copy_from_slice(&0x2c00u16.to_le_bytes()); }
+        }
+    }
+    out
+}
+
+struct VkCtx {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    pd: vk::PhysicalDevice,
+    dev: ash::Device,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    mem: vk::PhysicalDeviceMemoryProperties,
+    layout: vk::PipelineLayout,
+    stats: bool,
+}
+
+impl VkCtx {
+    fn new(stats: bool) -> Self {
+        let entry = unsafe { ash::Entry::load().unwrap() };
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).unwrap() };
+        let pd = unsafe { instance.enumerate_physical_devices().unwrap()[0] };
+        let qfp = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+        let qf = qfp.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE)).unwrap() as u32;
+        let dexts = unsafe { instance.enumerate_device_extension_properties(pd).unwrap() };
+        let has = |n: &CStr| dexts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
+        let mut exts = vec![];
+        let no_rob = has(ash::ext::pipeline_robustness::NAME);
+        if no_rob { exts.push(ash::ext::pipeline_robustness::NAME.as_ptr()); }
+        let use_stats = stats && has(ash::khr::pipeline_executable_properties::NAME);
+        if use_stats { exts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr()); }
+        let prio = [1.0];
+        let qi = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .buffer_device_address(true).storage_buffer8_bit_access(true)
+            .shader_int8(true).shader_float16(true).vulkan_memory_model(true).vulkan_memory_model_device_scope(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+            .subgroup_size_control(true).compute_full_subgroups(true).shader_integer_dot_product(true);
+        let mut frob = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default().pipeline_robustness(true);
+        let mut fstats = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
+        let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
+        f.features.shader_int16 = vk::TRUE;
+        f.features.shader_int64 = vk::TRUE;
+        if no_rob { f = f.push_next(&mut frob); }
+        if use_stats { f = f.push_next(&mut fstats); }
+        let dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi).enabled_extension_names(&exts).push_next(&mut f), None).unwrap() };
+        let queue = unsafe { dev.get_device_queue(qf, 0) };
+        let pool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qf), None).unwrap() };
+        let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
+        let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
+        let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None).unwrap() };
+        Self { _entry: entry, instance, pd, dev, queue, pool, mem, layout, stats: use_stats }
+    }
+    fn alloc_host(&self, bytes: usize, init: Option<&[u8]>) -> (vk::Buffer, vk::DeviceMemory, u64, *mut u8) {
+        let size = (bytes.max(16) + 255) & !255;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let buf = unsafe { self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size as u64).usage(usage), None).unwrap() };
+        let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
+        let want = if std::env::var_os("SWEEP_DEV").is_some() {
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+        } else {
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::DEVICE_LOCAL
+        };
+        let idx = (0..self.mem.memory_type_count)
+            .find(|&i| (req.memory_type_bits & (1 << i)) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want))
+            .or_else(|| (0..self.mem.memory_type_count).find(|&i| (req.memory_type_bits & (1 << i)) != 0 && self.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)))
+            .unwrap();
+        let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mem = unsafe { self.dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(idx).push_next(&mut fl), None).unwrap() };
+        unsafe { self.dev.bind_buffer_memory(buf, mem, 0).unwrap() };
+        let is_hv = self.mem.memory_types[idx as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+        let ptr = if is_hv {
+            let p = unsafe { self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).unwrap() as *mut u8 };
+            if let Some(d) = init { unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), p, d.len()); } }
+            p
+        } else {
+            std::ptr::null_mut()
+        };
+        let addr = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        (buf, mem, addr, ptr)
+    }
+    fn load_pipe(&self, path: &str, spec: &[u32]) -> vk::Pipeline {
+        let code = std::fs::read(path).unwrap();
+        let words = ash::util::read_spv(&mut std::io::Cursor::new(&code)).unwrap();
+        let m = unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).unwrap() };
+        let n = spec.len() as u32;
+        let entries: Vec<_> = (0..n).map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(4 * i).size(4))
+            .chain([vk::SpecializationMapEntry::default().constant_id(14).offset(4 * n).size(4),
+                    vk::SpecializationMapEntry::default().constant_id(13).offset(4 * n + 4).size(4)]).collect();
+        let data: Vec<u8> = spec.iter().chain([&0u32, &0u32]).flat_map(|v| v.to_le_bytes()).collect();
+        let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")
+            .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).specialization_info(&si);
+        let mut rob = vk::PipelineRobustnessCreateInfoEXT::default()
+            .storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+            .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+            .images(vk::PipelineRobustnessImageBehaviorEXT::DISABLED);
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)
+            .flags(if self.stats { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() })
+            .push_next(&mut rob);
+        let p = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).unwrap()[0] };
+        unsafe { self.dev.destroy_shader_module(m, None) };
+        if self.stats {
+            let pe = ash::khr::pipeline_executable_properties::Device::new(&self.instance, &self.dev);
+            let s = unsafe { pe.get_pipeline_executable_statistics(&vk::PipelineExecutableInfoKHR::default().pipeline(p)).unwrap() };
+            let line: Vec<String> = s.iter().filter(|x| matches!(x.name_as_c_str().ok().and_then(|c| c.to_str().ok()), Some("GPRs" | "Spills" | "Fills" | "Threads" | "Loops" | "IC" | "ALU" | "Instructions")))
+                .map(|x| format!("{}={}", x.name_as_c_str().unwrap().to_str().unwrap(), unsafe { x.value.u64 })).collect();
+            eprint!(" [{}]", line.join(" "));
+        }
+        p
+    }
+    fn run_timed(&self, pipe: vk::Pipeline, pc: &[u8], gx: u32, gy: u32, iters: usize, reps: usize) -> f64 {
+        let cb = unsafe { self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)).unwrap()[0] };
+        let fence = unsafe { self.dev.create_fence(&vk::FenceCreateInfo::default(), None).unwrap() };
+        let record = |n: usize| {
+            unsafe {
+                self.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).unwrap();
+                self.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
+                self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                for i in 0..n {
+                    self.dev.cmd_dispatch(cb, gx, gy, 1);
+                    if i + 1 < n { self.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]); }
+                }
+                self.dev.end_command_buffer(cb).unwrap();
+            }
+        };
+        let submit = || {
+            let si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
+            unsafe {
+                self.dev.queue_submit(self.queue, &[si], fence).unwrap();
+                self.dev.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+                self.dev.reset_fences(&[fence]).unwrap();
+            }
+        };
+        record(2);
+        submit();
+        record(iters);
+        let mut best = f64::MAX;
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            submit();
+            best = best.min(t0.elapsed().as_secs_f64() / iters as f64);
+        }
+        unsafe { self.dev.destroy_fence(fence, None); self.dev.free_command_buffers(self.pool, &[cb]); }
+        best
+    }
+}
+
+fn push_u64(v: &mut Vec<u8>, x: u64) { v.resize(v.len().next_multiple_of(8), 0); v.extend_from_slice(&x.to_le_bytes()); }
+fn push_u32(v: &mut Vec<u8>, x: u32) { v.extend_from_slice(&x.to_le_bytes()); }
+fn push_f32(v: &mut Vec<u8>, x: f32) { v.extend_from_slice(&x.to_le_bytes()); }
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let stats = std::env::var_os("SWEEP_STATS").is_some();
+    let ctx = VkCtx::new(stats);
+    let mode = args[1].as_str();
+    match mode {
+        "gemv" => {
+            // gemv <rows> <cols> <blk_bytes> <blk_elems> <scale_off> <iters> <spv:rpw>...
+            let rows: usize = args[2].parse().unwrap();
+            let cols: usize = args[3].parse().unwrap();
+            let bb: usize = args[4].parse().unwrap();
+            let be: usize = args[5].parse().unwrap();
+            let so: usize = args[6].parse().unwrap();
+            let iters: usize = args[7].parse().unwrap();
+            let rb = (cols / be) * bb;
+            let wb = rb * rows;
+            let wdata = make_bytes(wb, 12345, bb, so, false);
+            let xdata: Vec<f32> = (0..cols).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+            let (_, _, wa, _) = ctx.alloc_host(wb, Some(&wdata));
+            let (_, _, xa, _) = ctx.alloc_host(cols * 4, Some(unsafe { std::slice::from_raw_parts(xdata.as_ptr().cast(), cols * 4) }));
+            let (_, _, ya, yp) = ctx.alloc_host(rows * 4, None);
+            let mut pc = vec![];
+            push_u64(&mut pc, wa); push_u64(&mut pc, xa); push_u64(&mut pc, ya);
+            push_u32(&mut pc, rows as u32); push_u32(&mut pc, cols as u32); push_f32(&mut pc, 1.0); push_f32(&mut pc, 0.0);
+            for spec in &args[8..] {
+                let mut it = spec.split(':');
+                let spv = it.next().unwrap();
+                let rpw: u32 = it.next().unwrap().parse().unwrap();
+                let label = it.next().unwrap_or(spv);
+                let pipe = ctx.load_pipe(spv, &[]);
+                let dt = ctx.run_timed(pipe, &pc, (rows as u32).div_ceil(rpw), 1, iters, 3);
+                let sum: f64 = if yp.is_null() { 0.0 } else {
+                    let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), rows) };
+                    y.iter().map(|&v| v as f64).sum()
+                };
+                println!("{label:28} {:6.1} us ({:5.1} GB/s) sum={sum:.3}", dt * 1e6, wb as f64 / dt / 1e9);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
+        "moe" => {
+            // moe <rows> <cols> <blk_bytes> <blk_elems> <k> <xg> <n_exp> <iters> <spv:rpw[:label]>...
+            let rows: usize = args[2].parse().unwrap();
+            let cols: usize = args[3].parse().unwrap();
+            let bb: usize = args[4].parse().unwrap();
+            let be: usize = args[5].parse().unwrap();
+            let k: usize = args[6].parse().unwrap();
+            let xg: usize = args[7].parse().unwrap();
+            let n_exp: usize = args[8].parse().unwrap();
+            let iters: usize = args[9].parse().unwrap();
+            let ebytes = (cols / be) * bb * rows;
+            let total = ebytes * n_exp;
+            let wdata = make_bytes(total, 54321, bb, 0, bb == 17);
+            let ids: Vec<i32> = (0..k).map(|i| ((i * 7 + 3) % n_exp) as i32).collect();
+            let ntok = k / xg;
+            let xdata: Vec<f32> = (0..ntok * cols).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+            let (_, _, wa, _) = ctx.alloc_host(total, Some(&wdata));
+            let (_, _, idsa, _) = ctx.alloc_host(k * 4, Some(unsafe { std::slice::from_raw_parts(ids.as_ptr().cast(), k * 4) }));
+            let (_, _, xa, _) = ctx.alloc_host(ntok * cols * 4, Some(unsafe { std::slice::from_raw_parts(xdata.as_ptr().cast(), ntok * cols * 4) }));
+            let (_, _, ya, yp) = ctx.alloc_host(k * rows * 4, None);
+            let mut pc = vec![];
+            push_u64(&mut pc, wa); push_u64(&mut pc, idsa); push_u64(&mut pc, xa); push_u64(&mut pc, ya);
+            push_u64(&mut pc, ebytes as u64);
+            push_u32(&mut pc, rows as u32); push_u32(&mut pc, cols as u32); push_u32(&mut pc, xg as u32); push_f32(&mut pc, 0.0);
+            let (tab, _) = rusting_strata::vulkan::iq_tables();
+            let (_, _, taba, _) = ctx.alloc_host(tab.len(), Some(&tab));
+            let (tab_lo, tab_hi) = (taba as u32, (taba >> 32) as u32);
+            let active = (ebytes * k) as f64;
+            for spec in &args[10..] {
+                let mut it = spec.split(':');
+                let spv = it.next().unwrap();
+                let rpw: u32 = it.next().unwrap().parse().unwrap();
+                let label = it.next().unwrap_or(spv);
+                let pipe = ctx.load_pipe(spv, &[0, 0, 0, tab_lo, tab_hi]);
+                let dt = ctx.run_timed(pipe, &pc, (rows as u32).div_ceil(rpw), k as u32, iters, 3);
+                let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), k * rows) };
+                let sum: f64 = y.iter().map(|&v| v as f64).sum();
+                println!("{label:28} {:6.1} us ({:5.1} GB/s) sum={sum:.3}", dt * 1e6, active / dt / 1e9);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
+        "scan" => {
+            // scan <nt> <iters> <spv:gy[:label]>...
+            let nt: usize = args[2].parse().unwrap();
+            let iters: usize = args[3].parse().unwrap();
+            let (h, dk, dv, r) = (24usize, 128usize, 64usize, 3usize);
+            let ch = h * (dk + r * (dk + dv));
+            let f32_bytes = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) };
+            let mixed: Vec<f32> = (0..nt * ch).map(|i| (((i * 13 + 7) % 101) as f32 - 50.0) * 0.002).collect();
+            let al = vec![-0.5f32; nt * h];
+            let be = vec![0.1f32; nt * r * h];
+            let gt = vec![0.2f32; nt * h * dv];
+            let dtb = vec![-1.0f32; h];
+            let a = vec![1.0f32; h];
+            let (_, _, ma, _) = ctx.alloc_host(mixed.len() * 4, Some(f32_bytes(&mixed)));
+            let (_, _, ala, _) = ctx.alloc_host(al.len() * 4, Some(f32_bytes(&al)));
+            let (_, _, bea, _) = ctx.alloc_host(be.len() * 4, Some(f32_bytes(&be)));
+            let (_, _, gta, _) = ctx.alloc_host(gt.len() * 4, Some(f32_bytes(&gt)));
+            let (_, _, dtba, _) = ctx.alloc_host(dtb.len() * 4, Some(f32_bytes(&dtb)));
+            let (_, _, aa, _) = ctx.alloc_host(a.len() * 4, Some(f32_bytes(&a)));
+            let (_, _, sa, sp) = ctx.alloc_host(h * dv * dk * 4, None);
+            let (_, _, oa, op) = ctx.alloc_host(nt * h * dv * 4, None);
+            let mut pc = vec![];
+            for ptr in [ma, ala, bea, gta, dtba, aa, sa, oa] { push_u64(&mut pc, ptr); }
+            push_u32(&mut pc, h as u32); push_u32(&mut pc, dv as u32); push_u32(&mut pc, nt as u32); push_u32(&mut pc, ch as u32);
+            push_f32(&mut pc, 1.0 / (dk as f32).sqrt()); push_f32(&mut pc, -10.0); push_u32(&mut pc, 0);
+            for spec in &args[4..] {
+                let mut it = spec.split(':');
+                let spv = it.next().unwrap();
+                let gy: u32 = it.next().unwrap().parse().unwrap();
+                let label = it.next().unwrap_or(spv);
+                unsafe { std::ptr::write_bytes(sp, 0, h * dv * dk * 4); }
+                let pipe = ctx.load_pipe(spv, &[]);
+                let dt = ctx.run_timed(pipe, &pc, h as u32, gy, iters, 4);
+                let out = unsafe { std::slice::from_raw_parts(op.cast::<f32>(), nt * h * dv) };
+                let sum: f64 = out.iter().map(|&v| v as f64).sum();
+                println!("{label:28} {:6.2} ms (x32 = {:5.1} ms) sum={sum:.4}", dt * 1e3, dt * 32.0 * 1e3);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
+        "gmoe" => {
+            // gmoe <rows> <cols> <bb> <be> <n_exp> <uses> <bm> <iters> <spv:rpw[:label]>...
+            // When rpw == 0, uses coopmat grid [rows.div_ceil(128), n_tiles]; else [rows.div_ceil(rpw), n_tiles].
+            let rows: usize = args[2].parse().unwrap();
+            let cols: usize = args[3].parse().unwrap();
+            let bb: usize = args[4].parse().unwrap();
+            let be: usize = args[5].parse().unwrap();
+            let n_exp: usize = args[6].parse().unwrap();
+            let uses: usize = args[7].parse().unwrap();
+            let bm: usize = args[8].parse().unwrap();
+            let iters: usize = args[9].parse().unwrap();
+            let ebytes = (cols / be) * bb * rows;
+            let total = ebytes * n_exp;
+            let wdata = make_bytes(total, 99991, bb, 0, bb == 17);
+            let nt = 512usize;
+            let xdata = vec![0.1f32; nt * cols];
+            let (_, _, wa, _) = ctx.alloc_host(total, Some(&wdata));
+            let (_, _, xa, _) = ctx.alloc_host(nt * cols * 4, Some(unsafe { std::slice::from_raw_parts(xdata.as_ptr().cast(), nt * cols * 4) }));
+            let mut tiles = Vec::<u64>::new();
+            let mut xrow = Vec::<i32>::new();
+            for e in 0..n_exp {
+                let m0 = xrow.len();
+                for at in (0..uses).step_by(bm) {
+                    tiles.push(wa + (e * ebytes) as u64);
+                    tiles.push((m0 + at) as u64 | (bm.min(uses - at) as u64) << 32);
+                }
+                for u in 0..uses { xrow.push(((e * 13 + u * 7) % nt) as i32); }
+            }
+            let n_tiles = tiles.len() / 2;
+            let (_, _, ta, _) = ctx.alloc_host(tiles.len() * 8, Some(unsafe { std::slice::from_raw_parts(tiles.as_ptr().cast(), tiles.len() * 8) }));
+            let (_, _, ra, _) = ctx.alloc_host(xrow.len() * 4, Some(unsafe { std::slice::from_raw_parts(xrow.as_ptr().cast(), xrow.len() * 4) }));
+            let (_, _, ya, yp) = ctx.alloc_host(xrow.len() * rows * 4, None);
+            let (tab, _) = rusting_strata::vulkan::iq_tables();
+            let (_, _, taba, _) = ctx.alloc_host(tab.len(), Some(&tab));
+            let (tab_lo, tab_hi) = (taba as u32, (taba >> 32) as u32);
+            let mut pc = vec![];
+            push_u64(&mut pc, ta); push_u64(&mut pc, 0); push_u64(&mut pc, xa); push_u64(&mut pc, ra); push_u64(&mut pc, ya);
+            push_u32(&mut pc, nt as u32); push_u32(&mut pc, cols as u32); push_u32(&mut pc, rows as u32);
+            push_u32(&mut pc, rows as u32); push_u32(&mut pc, (cols / 32) as u32); push_u32(&mut pc, 0); push_f32(&mut pc, 1.0);
+            let flops = 2.0 * rows as f64 * cols as f64 * (n_exp * uses) as f64;
+            for spec in &args[10..] {
+                let mut it = spec.split(':');
+                let spv = it.next().unwrap();
+                let rpw: usize = it.next().unwrap().parse().unwrap();
+                let label = it.next().unwrap_or(spv);
+                let gx = rows.div_ceil(if rpw == 0 { 128 } else { rpw }) as u32;
+                let pipe = ctx.load_pipe(spv, &[0, 0, 0, tab_lo, tab_hi]);
+                let dt = ctx.run_timed(pipe, &pc, gx, n_tiles as u32, iters, 4);
+                let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), xrow.len() * rows) };
+                let sum: f64 = y.iter().map(|&v| v as f64).sum();
+                println!("{label:28} {:6.2} ms ({:5.2} TFLOPS, {:5.1} GB/s w) sum={sum:.2}", dt * 1e3, flops / dt / 1e12, total as f64 / dt / 1e9);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
+        "gdense" => {
+            // gdense <rows> <cols> <bb> <be> <nt> <iters> <spv:bm_n:bm_m[:label]>...
+            // bm_n = output row tile (128 default), bm_m = position tile (64 default). nk = cols / bm_k (64 if bm_m==64 else 32).
+            let rows: usize = args[2].parse().unwrap();
+            let cols: usize = args[3].parse().unwrap();
+            let bb: usize = args[4].parse().unwrap();
+            let be: usize = args[5].parse().unwrap();
+            let nt: usize = args[6].parse().unwrap();
+            let iters: usize = args[7].parse().unwrap();
+            let rb = (cols / be) * bb;
+            let total = rb * rows;
+            let wdata = make_bytes(total, 31415, bb, if bb == 210 { 208 } else { 0 }, bb == 17);
+            let xdata = vec![0.1f32; nt * cols];
+            let (_, _, wa, _) = ctx.alloc_host(total, Some(&wdata));
+            let (_, _, xa, _) = ctx.alloc_host(nt * cols * 4, Some(unsafe { std::slice::from_raw_parts(xdata.as_ptr().cast(), nt * cols * 4) }));
+            let (_, _, ya, yp) = ctx.alloc_host(nt * rows * 4, None);
+            let (tab, _) = rusting_strata::vulkan::iq_tables();
+            let (_, _, taba, _) = ctx.alloc_host(tab.len(), Some(&tab));
+            let (tab_lo, tab_hi) = (taba as u32, (taba >> 32) as u32);
+            let flops = 2.0 * rows as f64 * cols as f64 * nt as f64;
+            for spec in &args[8..] {
+                let mut it = spec.split(':');
+                let spv = it.next().unwrap();
+                let bm_n: usize = it.next().unwrap().parse().unwrap();
+                let bm_m: usize = it.next().unwrap().parse().unwrap();
+                let label = it.next().unwrap_or(spv);
+                let bk = if bm_m == 64 { 64 } else { 32 };
+                let mut pc = vec![];
+                push_u64(&mut pc, 0); push_u64(&mut pc, wa); push_u64(&mut pc, xa); push_u64(&mut pc, 0); push_u64(&mut pc, ya);
+                push_u32(&mut pc, nt as u32); push_u32(&mut pc, cols as u32); push_u32(&mut pc, rows as u32);
+                push_u32(&mut pc, rows as u32); push_u32(&mut pc, (cols / bk) as u32); push_u32(&mut pc, 0); push_f32(&mut pc, 1.0);
+                let gx = rows.div_ceil(bm_n) as u32;
+                let gy = nt.div_ceil(bm_m) as u32;
+                let pipe = ctx.load_pipe(spv, &[0, 0, 0, tab_lo, tab_hi]);
+                let dt = ctx.run_timed(pipe, &pc, gx, gy, iters, 4);
+                let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), nt * rows) };
+                let sum: f64 = y.iter().map(|&v| v as f64).sum();
+                println!("{label:28} g{:<4} {:6.2} ms ({:5.2} TFLOPS, {:5.1} GB/s w) sum={sum:.2}", gx * gy, dt * 1e3, flops / dt / 1e12, total as f64 / dt / 1e9);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
+        _ => panic!("unknown mode {mode}"),
+    }
+}

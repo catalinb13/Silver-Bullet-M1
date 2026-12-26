@@ -32,10 +32,11 @@ void main() {
     float z = 0.0;
     for (uint j = t; j < n; j += 256) { float e = expf_(sc[j] - m); sc[j] = e; z += e; }
     z = block_sum(z);
+    float inv_z = fdiv(1.0, z);
     barrier();
     if (t < hd) {
         float acc = 0.0;
-        for (uint j = 0; j < n; j++) acc += fdiv(sc[j], z) * p.vc.v[j * hd + t];
+        for (uint j = 0; j < n; j++) acc = fma(sc[j] * inv_z, p.vc.v[j * hd + t], acc);
         p.o.v[h * hd + t] = acc;
     }
 }

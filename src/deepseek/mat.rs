@@ -157,8 +157,10 @@ pub(crate) mod dev {
         pending: std::collections::HashSet<u32>,
         /// Shared-expert down rows of the current MoE layer (device-resident fused FFN path).
         nemo_shared: Mutex<Option<Buf>>,
-        /// Bulk expert tensors uploaded by `preload_experts`: data pointer -> (owner, base device address, stride).
-        nemo_bulk: std::collections::HashMap<usize, (Buf, u64, usize)>,
+        /// Bulk expert tensors uploaded by `preload_experts`: data pointer -> (owner, base device address, stride, soa).
+        nemo_bulk: std::collections::HashMap<usize, (Buf, u64, usize, bool)>,
+        /// Reusable GPU scratch buffer for AoS->SoA repacking during model load (dropped/reused across tensors).
+        repack_tmp: Option<Buf>,
         /// `mla_attn` key caches on the first GPU: caller key -> (buffer, rows uploaded).
         kv: std::collections::HashMap<usize, (Buf, usize)>,
         /// `gdn_prompt` states on the first GPU: caller key -> [s | conv] (f32).
@@ -863,6 +865,127 @@ pub(crate) mod dev {
         assert_eq!(layer_room(&mut layers, 16, 20), 10);
     }
 
+    #[test]
+    fn soa_relu2_chunk_and_nemo_moe_finish_dev_match_host() {
+        let Ok(be) = crate::backend::open(Some("vulkan"), 0) else {
+            return eprintln!("SKIP: no vulkan backend");
+        };
+        if !be.supports_soa() {
+            return eprintln!("SKIP: supports_soa() is false (set STRATA_VK_COOP_A8=1)");
+        }
+        let (x, y, stage) = (be.alloc(4 * SCRATCH).unwrap(), be.alloc(4 * SCRATCH).unwrap(), be.alloc(STAGE).unwrap());
+        let scr = Mutex::new(be.alloc(1 << 20).unwrap());
+        let slots = Mutex::new(Buf::new(0, 0, ()));
+        let part = Part {
+            index: 0, be, ts: vec![], x, y, stage, bytes: 0, budget: 256 << 20, room: 0, device: 0, hits: 0, fills: 0,
+            scr, slots, free_ts: Default::default(), arena: vec![], dense: None,
+        };
+        let mut d = Dev { parts: vec![part], ..Default::default() };
+        let (n_exp, nl, nf, k, lim, eps) = (4usize, 256usize, 256usize, 2usize, 16.0f32, 1e-5f32);
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        fn make_mxfp4(seed: &mut u64, rows: usize, cols: usize) -> Vec<u8> {
+            let mut b: Vec<u8> = (0..rows * GgmlType::MXFP4.row_bytes(cols as u64)).map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (*seed >> 33) as u8
+            }).collect();
+            for blk in b.chunks_exact_mut(17) { blk[0] = 123; }
+            b
+        }
+        let up_data = make_mxfp4(&mut seed, n_exp * nf, nl);
+        let dn_data = make_mxfp4(&mut seed, n_exp * nl, nf);
+        let up_m = Mat { data: &up_data, ty: GgmlType::MXFP4, rows: n_exp * nf, cols: nl, cpu: true, gpu: None, scale: 1.0 };
+        let dn_m = Mat { data: &dn_data, ty: GgmlType::MXFP4, rows: n_exp * nl, cols: nf, cpu: true, gpu: None, scale: 1.0 };
+        assert_eq!(d.preload_experts(&up_m, &dn_m, n_exp), n_exp);
+        let (_, _, _, up_soa) = *d.nemo_bulk.get(&(up_data.as_ptr() as usize)).unwrap();
+        let (_, _, _, dn_soa) = *d.nemo_bulk.get(&(dn_data.as_ptr() as usize)).unwrap();
+        assert!(up_soa && dn_soa, "expected MXFP4 experts to be repacked to SoA");
+        // Verify Mat slice handles match registered expert ids
+        let us = nf * GgmlType::MXFP4.row_bytes(nl as u64);
+        let ds = nl * GgmlType::MXFP4.row_bytes(nf as u64);
+        let up_e: Vec<Mat> = (0..n_exp).map(|e| {
+            let s = &up_data[e * us..(e + 1) * us];
+            let id = d.exs[d.ex[&(s.as_ptr() as usize)]].0;
+            Mat { data: s, ty: GgmlType::MXFP4, rows: nf, cols: nl, cpu: true, gpu: Some(id), scale: 1.0 }
+        }).collect();
+        let dn_e: Vec<Mat> = (0..n_exp).map(|e| {
+            let s = &dn_data[e * ds..(e + 1) * ds];
+            let id = d.exs[d.ex[&(s.as_ptr() as usize)]].0;
+            Mat { data: s, ty: GgmlType::MXFP4, rows: nl, cols: nf, cpu: true, gpu: Some(id), scale: 1.0 }
+        }).collect();
+        fn rf(seed: &mut u64, n: usize, scale: f32) -> Vec<f32> {
+            (0..n).map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((*seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5) * 2.0 * scale
+            }).collect()
+        }
+        let relu2 = |v: f32| { let c = lim * (v / lim).tanh(); if c > 0.0 { c * c } else { 0.0 } };
+        let host_moe = |x: &[f32], nt: usize, sel: &[usize], pairs: &[Vec<(usize, usize, f32)>]| -> Vec<f32> {
+            let mut out = vec![0f32; nt * nl];
+            let mut h = vec![0f32; nf];
+            let mut drow = vec![0f32; nl];
+            for (i, ps) in pairs.iter().enumerate() {
+                let e = sel[i];
+                for &(t, _j, w) in ps {
+                    let mut tmp = vec![0f32; nl];
+                    let mut htmp = vec![0f32; nf];
+                    for r in 0..nf {
+                        dequant_row(GgmlType::MXFP4, &up_data[(e * nf + r) * GgmlType::MXFP4.row_bytes(nl as u64)..][..GgmlType::MXFP4.row_bytes(nl as u64)], &mut tmp);
+                        h[r] = relu2(tmp.iter().zip(&x[t * nl..(t + 1) * nl]).map(|(a, b)| a * b).sum());
+                    }
+                    for r in 0..nl {
+                        dequant_row(GgmlType::MXFP4, &dn_data[(e * nl + r) * GgmlType::MXFP4.row_bytes(nf as u64)..][..GgmlType::MXFP4.row_bytes(nf as u64)], &mut htmp);
+                        drow[r] = htmp.iter().zip(&h).map(|(a, b)| a * b).sum();
+                    }
+                    for r in 0..nl { out[t * nl + r] += w * drow[r]; }
+                }
+            }
+            out
+        };
+        let rel = |a: &[f32], b: &[f32]| -> f64 {
+            let (n, den) = a.iter().zip(b).fold((0f64, 0f64), |(n, den), (x, y)| (n + ((*x - *y) as f64).powi(2), den + (*y as f64).powi(2)));
+            (n / den.max(1e-30)).sqrt()
+        };
+        // 1. relu2_chunk nt=1 (moe_gemv_unique_soa with SOA_W=1)
+        let x1 = rf(&mut seed, nl, 0.5);
+        let sel1 = [2usize, 0];
+        let pairs1 = vec![vec![(0usize, 0usize, 0.6f32)], vec![(0, 1, 0.4)]];
+        let got1 = d.relu2_chunk(&[up_e[2], up_e[0]], &[dn_e[2], dn_e[0]], &pairs1, &x1, k, lim).expect("relu2_chunk nt=1 SoA");
+        let want1 = host_moe(&x1, 1, &sel1, &pairs1);
+        assert!(rel(&got1, &want1) < 1e-4, "relu2_chunk nt=1 SoA rel err {:e}", rel(&got1, &want1));
+        // 2. relu2_chunk nt=2 (gemm TILES8 | SOA_W; tests multi=false guard for SoA)
+        let x2 = rf(&mut seed, 2 * nl, 0.5);
+        let sel2 = [1usize, 3, 0];
+        let pairs2 = vec![vec![(0usize, 0usize, 0.7f32), (1, 0, 0.3)], vec![(0, 1, 0.5)], vec![(1, 1, 0.5)]];
+        let got2 = d.relu2_chunk(&[up_e[1], up_e[3], up_e[0]], &[dn_e[1], dn_e[3], dn_e[0]], &pairs2, &x2, k, lim).expect("relu2_chunk nt=2 SoA");
+        let want2 = host_moe(&x2, 2, &sel2, &pairs2);
+        assert!(rel(&got2, &want2) < 2e-2, "relu2_chunk nt=2 SoA rel err {:e}", rel(&got2, &want2));
+        // 3. nemo_moe_finish_dev with SOA_W=1 (when STRATA_NEMO_FAST=1)
+        if crate::nemochonk::forward::fast() {
+            let rnorm = rf(&mut seed, nl, 1.0);
+            let shared = rf(&mut seed, nl, 0.5);
+            let lat_up_w = rf(&mut seed, nl * nl, 0.5);
+            let lat_up_data: Vec<u8> = lat_up_w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let lat_up_id = d.upload_to(0, &lat_up_data, GgmlType::F32, nl, nl, 1.0, false).unwrap();
+            let lat_up = Mat { data: &lat_up_data, ty: GgmlType::F32, rows: nl, cols: nl, cpu: true, gpu: Some(lat_up_id), scale: 1.0 };
+            let rnorm_b = d.small_f32(&rnorm).unwrap();
+            let shared_b = d.small_f32(&shared).unwrap();
+            let out_addr = d.nemo_moe_finish_dev(&[up_e[2], up_e[0]], &[dn_e[2], dn_e[0]], &pairs1, &x1, k, lim, &lat_up, rnorm_b.addr(), shared_b.addr(), eps)
+                .expect("nemo_moe_finish_dev SoA");
+            let p = &d.parts[0];
+            let got3: Vec<f32> = p.be.get(&p.x, (out_addr - p.x.addr()) as usize / 4, nl).unwrap();
+            let ms = want1.iter().map(|v| v * v).sum::<f32>() / nl as f32;
+            let inv = 1.0 / (ms + eps).sqrt();
+            let normed: Vec<f32> = want1.iter().zip(&rnorm).map(|(v, r)| v * inv * r).collect();
+            let mut want3 = vec![0f32; nl];
+            for r in 0..nl {
+                want3[r] = lat_up_w[r * nl..(r + 1) * nl].iter().zip(&normed).map(|(a, b)| a * b).sum::<f32>() + shared[r];
+            }
+            assert!(rel(&got3, &want3) < 1e-4, "nemo_moe_finish_dev SoA rel err {:e}", rel(&got3, &want3));
+        } else {
+            eprintln!("NOTE: skipping nemo_moe_finish_dev branch (set STRATA_NEMO_FAST=1)");
+        }
+    }
+
     fn open(layer_bytes: Option<&[usize]>) -> Option<Dev> {
         // Unset or 0: every matvec runs on the CPU.
         if std::env::var("STRATA_DS_GPU").map_or(true, |v| v == "0") { return None; }
@@ -1031,8 +1154,33 @@ pub(crate) mod dev {
         #[allow(clippy::too_many_arguments)]
         fn upload_to(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
             self.reclaim();
+            let want_soa = self.parts[d].be.supports_soa()
+                && matches!(ty, GgmlType::Q6K | GgmlType::Q8_0)
+                && cols.is_multiple_of(256)
+                && scale == 1.0
+                && (data.len() & 15) == 0;
+            let t = if want_soa {
+                let dst = self.parts[d].be.alloc(data.len()).ok()?;
+                let need = data.len().max(64 << 20);
+                if self.repack_tmp.as_ref().is_none_or(|b| b.len() < data.len()) {
+                    self.repack_tmp = self.parts[d].be.alloc(need).ok();
+                }
+                let p = &self.parts[d];
+                let ok = (dst.addr() & 15) == 0
+                    && self.repack_tmp.as_ref().is_some_and(|tmp| {
+                        p.be.htod(data, tmp, 0).is_ok()
+                            && p.be.repack_soa(ty, rows, cols, 1, data.len(), tmp.addr(), dst.addr()).is_ok()
+                    });
+                if ok {
+                    GpuTensor::new(ty, rows, cols, dst).with_scale(scale).with_soa(true)
+                } else {
+                    p.be.htod(data, &dst, 0).ok()?;
+                    GpuTensor::new(ty, rows, cols, dst).with_scale(scale)
+                }
+            } else {
+                self.parts[d].be.upload(&Tensor { ty, cols, rows, data, scale }).ok()?
+            };
             let p = &mut self.parts[d];
-            let t = p.be.upload(&Tensor { ty, cols, rows, data, scale }).ok()?;
             p.bytes += data.len();
             p.ts.push(t);
             if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
@@ -1075,19 +1223,51 @@ pub(crate) mod dev {
         fn upload_dense(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32, heap: bool) -> Option<u32> {
             if !arena_on(&*self.parts[d].be) || crate::backend::upload_type(ty) != ty || data.len() > CHUNK { return None; }
             self.reclaim();
-            let p = &mut self.parts[d];
             let len = data.len().next_multiple_of(CHUNK_ALIGN);
-            if !p.dense.as_ref().is_some_and(|(b, used)| used + len <= b.len()) {
-                let n = chunk_size(p.budget.saturating_sub(p.bytes), len)?;
-                let b = p.be.alloc(n).ok()?;
-                p.bytes += n;
-                p.dense = Some((b, 0));
-            }
-            let (chunk, used) = p.dense.as_mut().unwrap();
-            let view = Buf::new(chunk.addr() + *used as u64, data.len(), chunk.clone());
-            p.be.htod(data, &view, 0).ok()?;
-            *used += len;
-            p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale));
+            let (view, want_soa) = {
+                let p = &mut self.parts[d];
+                if !p.dense.as_ref().is_some_and(|(b, used)| used + len <= b.len()) {
+                    let n = chunk_size(p.budget.saturating_sub(p.bytes), len)?;
+                    let b = p.be.alloc(n).ok()?;
+                    p.bytes += n;
+                    p.dense = Some((b, 0));
+                }
+                let (chunk, used) = p.dense.as_ref().unwrap();
+                let view = Buf::new(chunk.addr() + *used as u64, data.len(), chunk.clone());
+                let want_soa = p.be.supports_soa()
+                    && matches!(ty, GgmlType::Q6K | GgmlType::Q8_0)
+                    && cols.is_multiple_of(256)
+                    && scale == 1.0
+                    && (view.addr() & 15) == 0
+                    && (data.len() & 15) == 0;
+                (view, want_soa)
+            };
+            let soa = if want_soa {
+                let need = data.len().max(64 << 20);
+                if self.repack_tmp.as_ref().is_none_or(|b| b.len() < data.len()) {
+                    self.repack_tmp = self.parts[d].be.alloc(need).ok();
+                }
+                let p = &mut self.parts[d];
+                if let Some(tmp) = self.repack_tmp.as_ref() {
+                    let ok = p.be.htod(data, tmp, 0).is_ok()
+                        && p.be.repack_soa(ty, rows, cols, 1, data.len(), tmp.addr(), view.addr()).is_ok();
+                    if ok {
+                        true
+                    } else {
+                        p.be.htod(data, &view, 0).ok()?;
+                        false
+                    }
+                } else {
+                    p.be.htod(data, &view, 0).ok()?;
+                    false
+                }
+            } else {
+                self.parts[d].be.htod(data, &view, 0).ok()?;
+                false
+            };
+            let p = &mut self.parts[d];
+            if let Some((_, used)) = p.dense.as_mut() { *used += len; }
+            p.ts.push(GpuTensor::new(ty, rows, cols, view).with_scale(scale).with_soa(soa));
             if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
         }
@@ -1189,18 +1369,56 @@ pub(crate) mod dev {
             if p.bytes + total > p.budget { return 0; }
             let upbuf = match p.be.alloc(up.data.len()) { Ok(b) => b, Err(_) => return 0 };
             let downbuf = match p.be.alloc(down.data.len()) { Ok(b) => b, Err(_) => return 0 };
-            if p.be.htod(up.data, &upbuf, 0).is_err() || p.be.htod(down.data, &downbuf, 0).is_err() { return 0; }
+            let can_soa = |m: &Mat, addr: u64, stride: usize| {
+                p.be.supports_soa()
+                    && m.ty == GgmlType::MXFP4
+                    && m.cols.is_multiple_of(256)
+                    && (stride & 15) == 0
+                    && (addr & 15) == 0
+            };
+            let up_want = can_soa(up, upbuf.addr(), us);
+            let dn_want = can_soa(down, downbuf.addr(), ds);
+            if (up_want || dn_want) && self.repack_tmp.as_ref().is_none_or(|b| b.len() < us.max(ds)) {
+                let need = (64 << 20).max(us.max(ds));
+                self.repack_tmp = self.parts[d].be.alloc(need).ok();
+            }
+            let upload_bulk = |be: &dyn crate::backend::Backend, m: &Mat, rows: usize, stride: usize, dst: &Buf, want: bool, tmp: Option<&Buf>| -> Option<bool> {
+                if want && let Some(scratch) = tmp && scratch.len() >= stride {
+                    let chunk_n = (scratch.len() / stride).clamp(1, n_expert);
+                    let mut e0 = 0usize;
+                    while e0 < n_expert {
+                        let cnt = chunk_n.min(n_expert - e0);
+                        let bytes = cnt * stride;
+                        be.htod(&m.data[e0 * stride..e0 * stride + bytes], scratch, 0).ok()?;
+                        be.repack_soa(m.ty, rows, m.cols, cnt, stride, scratch.addr(), dst.addr() + (e0 * stride) as u64).ok()?;
+                        crate::weights::cold(&m.data[e0 * stride..e0 * stride + bytes]);
+                        e0 += cnt;
+                    }
+                    return Some(true);
+                }
+                be.htod(m.data, dst, 0).ok()?;
+                Some(false)
+            };
+            let p = &mut self.parts[d];
+            let tmp = self.repack_tmp.as_ref();
+            let Some(up_soa) = upload_bulk(&*p.be, up, upr, us, &upbuf, up_want, tmp) else { return 0 };
+            let Some(dn_soa) = upload_bulk(&*p.be, down, dnr, ds, &downbuf, dn_want, tmp) else { return 0 };
+            if up_soa || dn_soa { let _ = p.be.sync(); }
+            else {
+                crate::weights::cold(up.data);
+                crate::weights::cold(down.data);
+            }
             p.bytes += total;
-            self.nemo_bulk.insert(up.data.as_ptr() as usize, (upbuf.clone(), upbuf.addr(), us));
-            self.nemo_bulk.insert(down.data.as_ptr() as usize, (downbuf.clone(), downbuf.addr(), ds));
+            self.nemo_bulk.insert(up.data.as_ptr() as usize, (upbuf.clone(), upbuf.addr(), us, up_soa));
+            self.nemo_bulk.insert(down.data.as_ptr() as usize, (downbuf.clone(), downbuf.addr(), ds, dn_soa));
             let mut ids = Vec::with_capacity(2 * n_expert);
             for e in 0..n_expert {
                 let up_id = p.ts.len() as u32;
                 if up_id >= (1 << SHIFT) { break; }
-                p.ts.push(GpuTensor::new(up.ty, upr, up.cols, Buf::new(upbuf.addr() + (e * us) as u64, us, upbuf.clone())));
+                p.ts.push(GpuTensor::new(up.ty, upr, up.cols, Buf::new(upbuf.addr() + (e * us) as u64, us, upbuf.clone())).with_soa(up_soa));
                 let down_id = p.ts.len() as u32;
                 if down_id >= (1 << SHIFT) { break; }
-                p.ts.push(GpuTensor::new(down.ty, dnr, down.cols, Buf::new(downbuf.addr() + (e * ds) as u64, ds, downbuf.clone())));
+                p.ts.push(GpuTensor::new(down.ty, dnr, down.cols, Buf::new(downbuf.addr() + (e * ds) as u64, ds, downbuf.clone())).with_soa(dn_soa));
                 ids.push((up_id, down_id, e));
             }
             let n = ids.len();
@@ -1218,6 +1436,8 @@ pub(crate) mod dev {
             }
             n
         }
+        /// Release temporary GPU scratch used for AoS->SoA weight repacking during model load.
+        pub fn drop_repack_tmp(&mut self) { self.repack_tmp = None; }
         /// A GpuTensor id for a host-imported matrix, created on first use. None when the bytes are not imported.
         fn mapped_tensor(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
             if std::env::var("STRATA_UMA_MAP").ok().as_deref() == Some("0") { return None; }
@@ -1495,10 +1715,15 @@ pub(crate) mod dev {
         }
         fn tensors_on(p: &Part, sides: &[&[Mat]]) -> Option<(Buf, Vec<GpuTensor>)> {
             let (b, ptrs) = Self::weights_on(p, sides)?;
-            Some((b, Self::as_tensors(sides, ptrs)))
+            Some((b, Self::as_tensors(p, sides, ptrs)))
         }
-        fn as_tensors(sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
-            sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale)).collect()
+        fn as_tensors(p: &Part, sides: &[&[Mat]], ptrs: Vec<u64>) -> Vec<GpuTensor> {
+            sides.iter().flat_map(|s| s.iter()).zip(ptrs).map(|(m, a)| {
+                let soa = m.gpu.filter(|&t| t != STAGED)
+                    .and_then(|t| p.ts.get((t & ((1 << SHIFT) - 1)) as usize))
+                    .is_some_and(|gt| gt.soa);
+                GpuTensor::new(m.ty, m.rows, m.cols, Buf::new(a, m.data.len(), ())).with_scale(m.scale).with_soa(soa)
+            }).collect()
         }
         /// The device addresses of the matrices of `sides`, in order. The staged ones are copied into one buffer (the
         /// first value; the caller keeps it until the results are read): one allocation for the chunk, because an
@@ -1648,7 +1873,7 @@ pub(crate) mod dev {
                 let mut slots = p.slots.lock().unwrap();
                 if slots.len() < bytes { *slots = p.be.alloc(bytes).ok()?; }
                 let ptrs = Self::stage_weights_on(p, &sides, &slots, 0)?;
-                (slots.clone(), Self::as_tensors(&sides, ptrs))
+                (slots.clone(), Self::as_tensors(p, &sides, ptrs))
             } else {
                 Self::tensors_on(p, &sides)?
             };
@@ -1953,7 +2178,14 @@ pub(crate) mod dev {
             // Bounded token chunks: GEMV metadata scans scale with slots, so long prompts fall back to the GROUPED
             // GEMM tiles (dedupe across all slots is a win only up to this many token-expert pairs).
             let gemv_max: usize = std::env::var("STRATA_NEMO_PREFILL_GEMV_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-            let use_gemv = gemv_ok && ((nt == 1 && pairs.iter().all(|ps| ps.len() == 1)) || (nt > 1 && nt <= gemv_max));
+            let mat_soa = |m: &Mat| m.gpu.filter(|&t| t != STAGED)
+                .and_then(|t| p.ts.get((t & ((1 << SHIFT) - 1)) as usize))
+                .is_some_and(|gt| gt.soa);
+            let (up_soa, dn_soa) = (mat_soa(&ups[0]), mat_soa(&downs[0]));
+            if ups.iter().any(|m| mat_soa(m) != up_soa) || downs.iter().any(|m| mat_soa(m) != dn_soa) { return None; }
+            let up_sf = if up_soa { crate::backend::SOA_W } else { 0 };
+            let dn_sf = if dn_soa { crate::backend::SOA_W } else { 0 };
+            let use_gemv = gemv_ok && ((nt == 1 && pairs.iter().all(|ps| ps.len() == 1)) || (nt > 1 && nt <= gemv_max && !up_soa && !dn_soa));
             let vectors = if use_gemv { expert_offsets(&ptrs[..n]).zip(expert_offsets(&ptrs[n..])) } else { None };
             let multi = vectors.is_some() && nt > 1;
             // GEMM tiles [weights, first pair | pairs << 32] of the ups, then of the downs.
@@ -2025,14 +2257,14 @@ pub(crate) mod dev {
                     p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
                     p.be.moe_gemv(dt, dr, dc, dn.0, dn.1, ia(np), np, ya(act), nf, 1, ya(down), None, 0).ok()?;
                 } else {
-                    p.be.moe_gemv(ut, ur, uc, up.0, up.1, ia(0), n, xd.addr(), uc, n, ya(act), None, 0).ok()?;
+                    p.be.moe_gemv_unique_soa(ut, ur, uc, up.0, up.1, ia(0), n, xd.addr(), uc, n, ya(act), None, 0, up_soa).ok()?;
                     p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
-                    p.be.moe_gemv(dt, dr, dc, dn.0, dn.1, ia(n), n, ya(act), nf, 1, ya(down), None, 0).ok()?;
+                    p.be.moe_gemv_unique_soa(dt, dr, dc, dn.0, dn.1, ia(n), n, ya(act), nf, 1, ya(down), None, 0, dn_soa).ok()?;
                 }
             } else {
-                p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, tile_flag).ok()?;
+                p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, tile_flag | up_sf).ok()?;
                 p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
-                p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, tile_flag).ok()?;
+                p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, tile_flag | dn_sf).ok()?;
             }
             p.be.moe_combine_seq(b.addr(), ya(down), ia(ids_words + np), ia(ids_words + np + nt * k), k, 0, 0, nl, nt).ok()?;
             let t2 = std::time::Instant::now();
@@ -2196,9 +2428,14 @@ pub(crate) mod dev {
             p.be.htod(&meta, &p.y, 0).ok()?;
             let [(ut, ur, uc), (dt, dr, dc)] = shape;
             let (up, dn) = vectors;
-            p.be.moe_gemv(ut, ur, uc, up.0, up.1, ia(0), n, p.x.addr(), uc, n, ya(act), None, 0).ok()?;
+            let mat_soa = |m: &Mat| m.gpu.filter(|&t| t != STAGED)
+                .and_then(|t| p.ts.get((t & ((1 << SHIFT) - 1)) as usize))
+                .is_some_and(|gt| gt.soa);
+            let (up_soa, dn_soa) = (mat_soa(&ups[0]), mat_soa(&downs[0]));
+            if ups.iter().any(|m| mat_soa(m) != up_soa) || downs.iter().any(|m| mat_soa(m) != dn_soa) { return None; }
+            p.be.moe_gemv_unique_soa(ut, ur, uc, up.0, up.1, ia(0), n, p.x.addr(), uc, n, ya(act), None, 0, up_soa).ok()?;
             p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
-            p.be.moe_gemv(dt, dr, dc, dn.0, dn.1, ia(n), n, ya(act), nf, 1, ya(down), None, 0).ok()?;
+            p.be.moe_gemv_unique_soa(dt, dr, dc, dn.0, dn.1, ia(n), n, ya(act), nf, 1, ya(down), None, 0, dn_soa).ok()?;
             p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + k), k, 0, 0, nl, 1).ok()?;
             // Latent RMS norm (into the now-free x scratch), lat_up, then add the shared down rows.
             let lat_addr = p.x.addr();
@@ -2211,11 +2448,12 @@ pub(crate) mod dev {
             Some(upd)
         }
         /// NemoChonk decode MoE fully on the device: router projections, biased top-k selection, grouped resident-expert
-        /// GEMVs from the bulk buffers, routed RMS norm, `lat_up` and the shared expert add. No host readback.
+        /// GEMVs from the bulk buffers, fused combine+RMSNorm, and `lat_up`. Returns `(out, shared_down)` so
+        /// `nemo_write_add` fuses the final residual add into the stream write with zero extra dispatch.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_moe_dev(&self, up: &Mat, down: &Mat, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, lat_up: &Mat,
                             xr: u64, xc: u64, rnorm: u64, bias: u64, n_expert: usize, k: usize,
-                            weights_norm: bool, weights_scale: f32, lim: f32, eps: f32) -> Option<u64> {
+                            weights_norm: bool, weights_scale: f32, lim: f32, eps: f32) -> Option<(u64, u64)> {
             if !crate::nemochonk::forward::fast() || self.parts.len() != 1 { return None; }
             let p = &self.parts[0];
             let all = [*gate, *lat, *up_sh, *down_sh, *lat_up];
@@ -2226,8 +2464,8 @@ pub(crate) mod dev {
             let (upr, dnr, nf) = (up.rows / n_expert, down.rows / n_expert, down.cols);
             if ng != n_expert || up.cols != nl || lat.cols != gate.cols || up_sh.cols != gate.cols || down_sh.cols != nu
                 || upr != nf || dnr != nl || lat_up.rows != nd { return None; }
-            let (up_base, up_stride) = { let (_, a, s) = self.nemo_bulk.get(&(up.data.as_ptr() as usize))?; (*a, *s) };
-            let (down_base, down_stride) = { let (_, a, s) = self.nemo_bulk.get(&(down.data.as_ptr() as usize))?; (*a, *s) };
+            let (up_base, up_stride, up_soa) = { let (_, a, s, soa) = self.nemo_bulk.get(&(up.data.as_ptr() as usize))?; (*a, *s, *soa) };
+            let (down_base, down_stride, dn_soa) = { let (_, a, s, soa) = self.nemo_bulk.get(&(down.data.as_ptr() as usize))?; (*a, *s, *soa) };
             // lg, lat, shup, shdown, upact, down, comb, normed, out, ids, wts, inv
             let words = [ng, nl, nu, nd, k * nf, k * nl, nl, nl, lat_up.rows, k, k, k];
             let sizes: Vec<usize> = words.iter().map(|n| n * 4).collect();
@@ -2236,38 +2474,63 @@ pub(crate) mod dev {
             let (lg, latb, shup, shd, upact, downb, comb, normed, outb, ids, wts, inv) =
                 (at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7), at(8), at(9), at(10), at(11));
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
-            if let Some(xq) = p.be.xq_buf() {
+            let need_xq = [gate, lat].iter().any(|m| !m.ty.float_x() && !p.be.fast_float_gemv(m.ty));
+            let shup_no_xq = up_sh.ty.float_x() || p.be.fast_float_gemv(up_sh.ty);
+            let shd_no_xq = down_sh.ty.float_x() || p.be.fast_float_gemv(down_sh.ty);
+            let up_no_xq = up.ty.float_x() || p.be.fast_float_gemv(up.ty);
+            if need_xq && let Some(xq) = p.be.xq_buf() {
                 p.be.quantize_xq(xr, 0, gate.cols, 1, xq).ok()?;
                 p.be.batch(&mut || {
                     p.be.gemv_xq(&ts[0], xr, xq, lg)?;
                     p.be.gemv_xq(&ts[1], xr, xq, latb)?;
+                    if shup_no_xq { p.be.gemv_relu(&ts[2], xc, shup, lim)?; }
                     Ok(())
                 }).ok()?;
+                if !shup_no_xq { p.be.gemv_relu(&ts[2], xc, shup, lim).ok()?; }
             } else {
                 p.be.batch(&mut || {
                     p.be.gemv(&ts[0], xr, lg)?;
                     p.be.gemv(&ts[1], xr, latb)?;
+                    if shup_no_xq { p.be.gemv_relu(&ts[2], xc, shup, lim)?; }
                     Ok(())
                 }).ok()?;
+                if !shup_no_xq { p.be.gemv_relu(&ts[2], xc, shup, lim).ok()?; }
             }
-            p.be.batch(&mut || {
-                p.be.nemo_route(lg, bias, ids, wts, inv, ng, k, weights_norm, weights_scale, 1)?;
-                p.be.gemv(&ts[2], xc, shup)?;
-                Ok(())
-            }).ok()?;
-            p.be.relu_sqr(shup, nu, lim).ok()?;
-            p.be.gemv(&ts[3], shup, shd).ok()?;
-            p.be.moe_gemv(up.ty, upr, nl, up_base, up_stride, ids, k, latb, nl, k, upact, None, 0).ok()?;
-            p.be.relu_sqr(upact, k * nf, lim).ok()?;
-            p.be.moe_gemv(down.ty, dnr, nf, down_base, down_stride, ids, k, upact, nf, 1, downb, None, 0).ok()?;
-            p.be.memset(&Buf::new(comb, 4 * nl, scr.clone())).ok()?;
-            p.be.moe_combine(comb, downb, wts, k, 0, 0, 0, 0, 0, 0, nl, 1).ok()?;
-            p.be.rms_norm(comb, nl, rnorm, normed, nl, nl, 1, eps).ok()?;
+            p.be.nemo_route(lg, bias, ids, wts, inv, ng, k, weights_norm, weights_scale, 1).ok()?;
+            if shd_no_xq && up_no_xq {
+                p.be.batch(&mut || {
+                    p.be.gemv(&ts[3], shup, shd)?;
+                    p.be.moe_gemv_unique_relu_soa(up.ty, upr, nl, up_base, up_stride, ids, k, latb, nl, k, upact, lim, up_soa)?;
+                    Ok(())
+                }).ok()?;
+            } else {
+                p.be.gemv(&ts[3], shup, shd).ok()?;
+                p.be.moe_gemv_unique_relu_soa(up.ty, upr, nl, up_base, up_stride, ids, k, latb, nl, k, upact, lim, up_soa).ok()?;
+            }
+            p.be.moe_gemv_unique_soa(down.ty, dnr, nf, down_base, down_stride, ids, k, upact, nf, 1, downb, None, 0, dn_soa).ok()?;
+            if nl <= 1024 && p.be.nemo_moe_combine_norm(downb, wts, rnorm, normed, nl, k, eps).is_ok() {
+                // Fused memset + combine + rms_norm succeeded.
+            } else {
+                p.be.memset(&Buf::new(comb, 4 * nl, scr.clone())).ok()?;
+                p.be.moe_combine(comb, downb, wts, k, 0, 0, 0, 0, 0, 0, nl, 1).ok()?;
+                p.be.rms_norm(comb, nl, rnorm, normed, nl, nl, 1, eps).ok()?;
+            }
             p.be.gemv(&ts[4], normed, outb).ok()?;
-            p.be.add(outb, shd, lat_up.rows).ok()?;
             trip();
             drop(owned);
-            Some(outb)
+            Some((outb, shd))
+        }
+        /// Single-token dense FFN fully on device (`y = down(relu^2(up(x)))`), zero host readbacks.
+        pub fn nemo_dense_dev(&self, up: &Mat, down: &Mat, x: u64, lim: f32) -> Option<u64> {
+            let p = self.parts.first()?;
+            if [*up, *down].iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (owned, ts) = self.tensors(p, &[&[*up, *down][..]])?;
+            let (b, off) = sections(p, &[4 * up.rows, 4 * down.rows])?;
+            let (hid, out) = (b.addr() + off[0] as u64, b.addr() + off[1] as u64);
+            p.be.gemv_relu(&ts[0], x, hid, lim).ok()?;
+            p.be.gemv(&ts[1], hid, out).ok()?;
+            drop(owned);
+            Some(out)
         }
         /// NemoChonk's MoE projections of a prompt chunk of `nt` tokens in one round trip: the router `gate` and the
         /// latent `lat` on the routed rows `xr`, the shared expert (`up_sh`, the clamped squared ReLU, `down_sh`) on
@@ -2388,8 +2651,8 @@ pub(crate) mod dev {
             if offs[5] + h * dv > g.work.len() / 4 { return None; }
             let (qkv, mixed, al, be, gt, rd) = (at(0), at(1), at(2), at(3), at(4), at(5));
             let outs = [qkv, qkv + 4 * (h * dk) as u64, qkv + 4 * (h * dk * (1 + r)) as u64, al, be, gt];
-            if ms.iter().all(|m| m.cols == n_in) && let Some(xq) = p.be.xq_buf() {
-                if ms.iter().any(|m| !m.ty.float_x()) { p.be.quantize_xq(x, 0, n_in, 1, xq).ok()?; }
+            if ms.iter().all(|m| m.cols == n_in) && ms.iter().any(|m| !m.ty.float_x() && !p.be.fast_float_gemv(m.ty)) && let Some(xq) = p.be.xq_buf() {
+                p.be.quantize_xq(x, 0, n_in, 1, xq).ok()?;
                 p.be.batch(&mut || {
                     for i in 0..6 { p.be.gemv_xq(&ts[i], x, xq, outs[i])?; }
                     Ok(())
@@ -2400,8 +2663,10 @@ pub(crate) mod dev {
                     Ok(())
                 }).ok()?;
             }
-            p.be.conv_silu(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 4, 0, conv_eps).ok()?;
-            p.be.nemo_gdp(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            if p.be.nemo_gdp_conv(qkv, g.conv.addr(), g.conv_w.addr(), al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).is_err() {
+                p.be.conv_silu(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, 4, 0, conv_eps).ok()?;
+                p.be.nemo_gdp(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            }
             p.be.gemv(&ts[6], rd, y).ok()?;
             drop(owned);
             Some(())
@@ -2427,12 +2692,18 @@ pub(crate) mod dev {
             for (i, w) in words.iter().enumerate() { at[i] = base + 4 * off; off += *w as u64; }
             let [lg, latent, upact, shared, ids, wts, inv, combined, act_exp, down_exp] = at;
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
-            p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0).ok()?;
-            p.be.gemm_dense(&ts[1], nt, xr, lat.cols, latent, nl, 0).ok()?;
-            p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, upact, nu, 0).ok()?;
-            p.be.relu_sqr(upact, nt * nu, lim).ok()?;
+            p.be.batch(&mut || {
+                p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0)?;
+                p.be.gemm_dense(&ts[1], nt, xr, lat.cols, latent, nl, 0)?;
+                p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, upact, nu, 0)?;
+                Ok(())
+            }).ok()?;
+            p.be.batch(&mut || {
+                p.be.relu_sqr(upact, nt * nu, lim)?;
+                p.be.nemo_route(lg, bias, ids, wts, inv, ne, k, norm, scale, nt)?;
+                Ok(())
+            }).ok()?;
             p.be.gemm_dense(&ts[3], nt, upact, nu, shared, nd, 0).ok()?;
-            p.be.nemo_route(lg, bias, ids, wts, inv, ne, k, norm, scale, nt).ok()?;
             let v = p.be.get::<u32>(sc.as_ref()?, (ids - base) as usize / 4, 2 * np).ok()?;
             drop(owned);
             let ids_out: Vec<i32> = v[..np].iter().map(|&x| x as i32).collect();
@@ -2455,31 +2726,66 @@ pub(crate) mod dev {
             if nt == 0 || n == 0 || np == 0 || ups.iter().zip(downs).any(|(u, dn)| u.cols != nl || u.rows != nf || dn.rows != nl || dn.cols != nf) { return None; }
             let sides = [ups, downs];
             let ptrs = self.stage_weights(p, &sides, &p.x, 0)?;
-            let small_bm = p.be.small_tile_bm(nt);
-            let bm = small_bm.unwrap_or(GEMM_BM);
-            let tile_flag = if small_bm == Some(8) { crate::backend::TILES8 } else if small_bm == Some(16) { crate::backend::TILES16 } else if small_bm == Some(32) { crate::backend::TILES32 } else { 0 };
-            let (mut tiles, mut xrow) = (vec![], vec![]);
+            // Adaptive expert tile buckets on Apple coop8:
+            //   MXFP4: u=1 -> TILES1, u=2 -> TILES2, u=3..8 -> XM8, <=16 -> XM16, <=32 -> XM32, >32 -> XM64
+            //   IQ3_S/IQ3_XXS: <=4 -> u4 float-x GEMM, <=8 -> XM8, <=16 -> XM16, <=32 -> XM32, >32 -> XM64
+            let adaptive = p.be.small_tile_bm(nt).is_some() && std::env::var_os("STRATA_NEMO_NOADAPT").is_none();
+            let bms: &[usize] = if adaptive { &[1, 2, 4, 8, 16, 32, 64] } else { &[p.be.small_tile_bm(nt).unwrap_or(GEMM_BM)] };
+            let flag_of = |bm: usize| match bm {
+                1 => crate::backend::TILES1, 2 => crate::backend::TILES2, 4 => crate::backend::TILES4,
+                8 => crate::backend::TILES8, 16 => crate::backend::TILES16, 32 => crate::backend::TILES32,
+                64 => crate::backend::TILES64, _ => 0,
+            };
+            let mat_soa = |m: &Mat| m.gpu.filter(|&t| t != STAGED)
+                .and_then(|t| p.ts.get((t & ((1 << SHIFT) - 1)) as usize))
+                .is_some_and(|gt| gt.soa);
+            let up_soa = mat_soa(&ups[0]);
+            let dn_soa = mat_soa(&downs[0]);
+            let bucket_of = |ty: GgmlType, len: usize, is_down: bool| if adaptive {
+                if len == 1 && (ty == GgmlType::MXFP4 || matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS)) { 0 }
+                else if len == 2 && (ty == GgmlType::MXFP4 || matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS)) { 1 }
+                else if len <= 4 && (matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) || (ty == GgmlType::MXFP4 && if is_down { dn_soa } else { up_soa })) { 2 }
+                else if len <= 8 { 3 }
+                else if len <= 16 { 4 }
+                else if len <= 32 || !matches!(ty, GgmlType::MXFP4 | GgmlType::IQ3S | GgmlType::IQ3XXS) { 5 }
+                else { 6 }
+            } else { 0 };
+            let mut tiles: Vec<u64> = vec![];
+            let mut xrow: Vec<i32> = vec![];
             let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
             let mut shape = [(GgmlType::F32, 0, 0); 2];
+            // ranges[side][bucket] = (u64 offset in tiles, n_tiles)
+            let mut ranges = [[(0usize, 0usize); 7]; 2];
             for (side, mats) in sides.iter().enumerate() {
-                let mut m0 = 0;
+                let mut m_starts = vec![0usize; mats.len()];
+                let mut cur = 0usize;
                 for (i, (m, ps)) in mats.iter().zip(pairs).enumerate() {
-                    if m0 > 0 && shape[side] != (m.ty, m.rows, m.cols) { return None; }
+                    if i > 0 && shape[side] != (m.ty, m.rows, m.cols) { return None; }
                     shape[side] = (m.ty, m.rows, m.cols);
-                    for at in (0..ps.len()).step_by(bm) {
-                        tiles.extend([ptrs[side * n + i], (m0 + at) as u64 | (bm.min(ps.len() - at) as u64) << 32]);
+                    m_starts[i] = cur;
+                    cur += ps.len();
+                }
+                let sty = shape[side].0;
+                for b in 0..bms.len() {
+                    let bm = bms[b];
+                    let off = tiles.len();
+                    for (i, ps) in pairs.iter().enumerate() {
+                        if bucket_of(sty, ps.len(), side == 1) != b { continue; }
+                        let m0 = m_starts[i];
+                        for at in (0..ps.len()).step_by(bm) {
+                            tiles.extend([ptrs[side * n + i], (m0 + at) as u64 | (bm.min(ps.len() - at) as u64) << 32]);
+                        }
                     }
-                    m0 += ps.len();
+                    ranges[side][b] = (off, (tiles.len() - off) / 2);
                 }
             }
-            for (i, ps) in pairs.iter().enumerate() {
+            for ps in pairs {
                 for &(t, j, w) in ps {
                     let slot = xrow.len();
                     (wts[t * k + j], inv[t * k + j]) = (w, slot as i32);
                     xrow.push(t as i32);
                 }
             }
-            let n_tiles = tiles.len() / 4;
             let ints = 2 * tiles.len();
             if ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
             let mut meta = Vec::with_capacity(4 * (ints + np + 2 * nt * k));
@@ -2491,9 +2797,24 @@ pub(crate) mod dev {
             p.be.memset(&Buf::new(combined_addr, 4 * nt * nl, p.x.clone())).ok()?;
             let (ia, xrow_a) = (|i: usize| p.y.addr() + 4 * i as u64, p.y.addr() + 4 * ints as u64);
             let [(ut, ur, uc), (dt, dr, dc)] = shape;
-            p.be.gemm(ut, ur, uc, ia(0), n_tiles, x, uc, nt, xrow_a, act_exp, nf, tile_flag).ok()?;
+            if ups.iter().any(|m| mat_soa(m) != up_soa) || downs.iter().any(|m| mat_soa(m) != dn_soa) { return None; }
+            let up_sf = if up_soa { crate::backend::SOA_W } else { 0 };
+            let dn_sf = if dn_soa { crate::backend::SOA_W } else { 0 };
+            p.be.batch(&mut || {
+                for (b, &bm) in bms.iter().enumerate() {
+                    let (off, n_t) = ranges[0][b];
+                    if n_t > 0 { p.be.gemm(ut, ur, uc, ia(2 * off), n_t, x, uc, nt, xrow_a, act_exp, nf, flag_of(bm) | up_sf)?; }
+                }
+                Ok(())
+            }).ok()?;
             p.be.relu_sqr(act_exp, np * nf, lim).ok()?;
-            p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, act_exp, nf, np, 0, down_exp, nl, tile_flag).ok()?;
+            p.be.batch(&mut || {
+                for (b, &bm) in bms.iter().enumerate() {
+                    let (off, n_t) = ranges[1][b];
+                    if n_t > 0 { p.be.gemm(dt, dr, dc, ia(2 * off), n_t, act_exp, nf, np, 0, down_exp, nl, flag_of(bm) | dn_sf)?; }
+                }
+                Ok(())
+            }).ok()?;
             p.be.moe_combine_seq(combined_addr, down_exp, ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
             // The latent buffer is free now; reuse it for the normalized latent.
             p.be.rms_norm(combined_addr, nl, rnorm, x, nl, nl, nt, eps).ok()?;
@@ -2535,14 +2856,63 @@ pub(crate) mod dev {
             for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
             let [qkv, mixed, al, be, gt, rd] = at;
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
-            for (i, (yo, st)) in outs.iter().enumerate() {
-                let rr = if nt <= 4 { p.be.gemvn(&ts[i], x, ms[i].cols, *yo, *st, nt) } else { p.be.gemm_dense(&ts[i], nt, x, ms[i].cols, *yo, *st, 0) };
-                rr.ok()?;
-            }
+            p.be.batch(&mut || {
+                for (i, (yo, st)) in outs.iter().enumerate() {
+                    if nt <= 4 { p.be.gemvn(&ts[i], x, ms[i].cols, *yo, *st, nt)?; }
+                    else { p.be.gemm_dense(&ts[i], nt, x, ms[i].cols, *yo, *st, 0)?; }
+                }
+                Ok(())
+            }).ok()?;
             p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
             p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
             p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             let rr = if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt) } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0) };
+            rr.ok()?;
+            drop(owned);
+            drop(sc);
+            Some(())
+        }
+        /// NemoChonk attention layer on a chunk of `nt` tokens, all on device: q/k/v/idx_k projections from `x`,
+        /// batched KV cache write into `(kc, vc, ic)` at rows `p0..p0+nt`, causal attention over `0..p0+nt`, and
+        /// output projection `o` into `y`. Zero host copies.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_attn_chunk_dev(&self, ms: [&Mat; 5], nw: u64, nb: u64, kc: u64, vc: u64, ic: u64,
+                                   x: u64, y: u64, p0: usize, nt: usize, nh: usize, hd: usize, id: usize, norm_eps: f32) -> Option<()> {
+            let p = self.parts.first()?;
+            let [q, k, v, o, idx_k] = ms;
+            let all = [*q, *k, *v, *idx_k, *o];
+            if nt == 0 || p0 + nt > 2048 || hd > 256 || id > 256 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            let (owned, ts) = self.tensors(p, &[&all[..]])?;
+            let sizes = [nt * nh * hd, nt * hd, nt * hd, nt * id, nt * nh * hd];
+            let total: usize = sizes.iter().sum();
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
+            let base = sc.as_ref()?.addr();
+            let mut at = [0u64; 5];
+            let mut off = 0u64;
+            for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += *s as u64; }
+            let [qa, ka, va, ika, atta] = at;
+            let be = &*p.be;
+            if nt <= 4 {
+                be.batch(&mut || {
+                    be.gemvn(&ts[0], x, q.cols, qa, q.rows, nt)?;
+                    be.gemvn(&ts[1], x, k.cols, ka, k.rows, nt)?;
+                    be.gemvn(&ts[2], x, v.cols, va, v.rows, nt)?;
+                    be.gemvn(&ts[3], x, idx_k.cols, ika, idx_k.rows, nt)?;
+                    Ok(())
+                }).ok()?;
+            } else {
+                be.batch(&mut || {
+                    be.gemm_dense(&ts[0], nt, x, q.cols, qa, q.rows, 0)?;
+                    be.gemm_dense(&ts[1], nt, x, k.cols, ka, k.rows, 0)?;
+                    be.gemm_dense(&ts[2], nt, x, v.cols, va, v.rows, 0)?;
+                    be.gemm_dense(&ts[3], nt, x, idx_k.cols, ika, idx_k.rows, 0)?;
+                    Ok(())
+                }).ok()?;
+            }
+            be.nemo_kv_batch(ka, va, ika, nw, nb, kc, vc, ic, p0, nt, hd, id, norm_eps).ok()?;
+            be.nemo_attn_chunk(qa, kc, vc, atta, p0, nt, nh, hd, 1.0 / (hd as f32).sqrt()).ok()?;
+            let rr = if nt <= 4 { be.gemvn(&ts[4], atta, o.cols, y, o.rows, nt) } else { be.gemm_dense(&ts[4], nt, atta, o.cols, y, o.rows, 0) };
             rr.ok()?;
             drop(owned);
             drop(sc);

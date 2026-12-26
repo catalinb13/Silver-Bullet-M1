@@ -1,0 +1,92 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+// Zero-barrier 128-bit uvec4 Q5_K GEMV directly over GGUF AoS (176 B/block is 16-byte aligned).
+// 4 lanes per 256-value super-block (v_im = j>>1, h16 = j&1); zero shared memory, zero barriers.
+// Hits ~250 GB/s on Apple M1 Max output head (262144x3072, 553.6 MB) without repacking.
+#ifndef FAST_WG
+#define FAST_WG 128
+#endif
+#ifndef LPR
+#define LPR 4
+#endif
+layout(local_size_x = FAST_WG) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(push_constant) uniform P { uint64_t w; V4 x; F32 y; uint rows; uint cols; float sc; float lim; } p;
+
+float finish_val(float s) {
+    s *= p.sc;
+    if (p.lim > 0.0) { s = max(0.0, p.lim * tanh(s / p.lim)); s *= s; }
+    return s;
+}
+
+float dot4_q5(uint q0, uint h, uint xv, float sc0, float sc1, float m0, float m1, inout float smin) {
+    vec4 x0 = p.x.v[xv];
+    vec4 x1 = p.x.v[xv + 8u];
+    smin = fma((x0.x + x0.y) + (x0.z + x0.w), m0, fma((x1.x + x1.y) + (x1.z + x1.w), m1, smin));
+    float d0 = dot(x0, vec4(unpack8((q0 & 0x0F0F0F0Fu) | ((h & 0x01010101u) << 4u))));
+    float d1 = dot(x1, vec4(unpack8(((q0 >> 4u) & 0x0F0F0F0Fu) | ((h & 0x02020202u) << 3u))));
+    return fma(d0, sc0, d1 * sc1);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    const uint RPW = FAST_WG / uint(LPR);
+    uint r_in_wg = tid / uint(LPR);
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint row = gl_WorkGroupID.x * RPW + r_in_wg;
+    uint nb = p.cols >> 8u;
+    uint64_t rb = uint64_t(nb) * 176ul;
+
+    uint j = l_in_row & 3u;
+    uint v_im = j >> 1u;
+    uint h16 = j & 1u;
+    uint b_start = l_in_row >> 2u;
+    const uint b_step = uint(LPR) >> 2u;
+    uint y_v4 = 16u * v_im + 4u * h16;
+    uint qs0_u4 = 2u * v_im + h16;
+    uint sc_sh = 16u * v_im;
+    uint qh_sh = 2u * v_im;
+
+    float acc = 0.0;
+    if (row < p.rows) {
+        uint64_t rbase = p.w + uint64_t(row) * rb;
+        for (uint i = b_start; i < nb; i += b_step) {
+            uint64_t b = rbase + uint64_t(i) * 176ul;
+            uvec4 hdr = U4R(b).v[0];
+            uvec4 qhv = U4R(b + 16ul).v[h16];
+            uvec4 qs0v = U4R(b + 48ul).v[qs0_u4];
+            uvec4 qs1v = U4R(b + 48ul).v[4u + qs0_u4];
+
+            vec2 dm = unpackHalf2x16(hdr.x);
+            uint sc0_w = (hdr.y >> sc_sh) & 0xFFFFu;
+            uint sc4_w = (hdr.z >> sc_sh) & 0xFFFFu;
+            uint sc8_w = (hdr.w >> sc_sh) & 0xFFFFu;
+            uint sc04l = (sc4_w << 16u) | sc0_w;
+            uint sc04h = (sc04l & 0xC0C0C0C0u) >> 2u;
+            vec4 sc0123 = vec4(unpack8(sc04l & 0x3F3F3F3Fu));
+            vec4 sc4567 = vec4(unpack8((((sc8_w << 12u) | sc8_w) & 0x0F0F0F0Fu) | sc04h));
+
+            uint xv0 = i * 64u + y_v4;
+            float smax = 0.0, smin = 0.0;
+            smax += dot4_q5(qs0v.x, qhv.x >> qh_sh, xv0 + 0u, sc0123.x, sc0123.y, sc0123.z, sc0123.w, smin);
+            smax += dot4_q5(qs0v.y, qhv.y >> qh_sh, xv0 + 1u, sc0123.x, sc0123.y, sc0123.z, sc0123.w, smin);
+            smax += dot4_q5(qs0v.z, qhv.z >> qh_sh, xv0 + 2u, sc0123.x, sc0123.y, sc0123.z, sc0123.w, smin);
+            smax += dot4_q5(qs0v.w, qhv.w >> qh_sh, xv0 + 3u, sc0123.x, sc0123.y, sc0123.z, sc0123.w, smin);
+            uint xv1 = xv0 + 32u;
+            smax += dot4_q5(qs1v.x, qhv.x >> (qh_sh + 4u), xv1 + 0u, sc4567.x, sc4567.y, sc4567.z, sc4567.w, smin);
+            smax += dot4_q5(qs1v.y, qhv.y >> (qh_sh + 4u), xv1 + 1u, sc4567.x, sc4567.y, sc4567.z, sc4567.w, smin);
+            smax += dot4_q5(qs1v.z, qhv.z >> (qh_sh + 4u), xv1 + 2u, sc4567.x, sc4567.y, sc4567.z, sc4567.w, smin);
+            smax += dot4_q5(qs1v.w, qhv.w >> (qh_sh + 4u), xv1 + 3u, sc4567.x, sc4567.y, sc4567.z, sc4567.w, smin);
+            acc = fma(dm.x, smax, fma(-dm.y, smin, acc));
+        }
+    }
+    if (uint(LPR) >= 32u) acc += subgroupShuffleXor(acc, 16u);
+    if (uint(LPR) >= 16u) acc += subgroupShuffleXor(acc, 8u);
+    if (uint(LPR) >= 8u)  acc += subgroupShuffleXor(acc, 4u);
+    if (uint(LPR) >= 4u)  acc += subgroupShuffleXor(acc, 2u);
+    if (uint(LPR) >= 2u)  acc += subgroupShuffleXor(acc, 1u);
+    if (l_in_row == 0u && row < p.rows) p.y.v[row] = finish_val(acc);
+}

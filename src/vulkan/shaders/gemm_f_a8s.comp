@@ -33,27 +33,41 @@ uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
 // Weight K step kb (32 columns): each invocation decodes 8 values of two rows (tid/4 + 64 q); j=tid%4 picks
 // the 8-column group inside the 32-column step. sub = (kb % 8) * 4 + j indexes 8-value groups in the 256 block.
 #if defined(FIXED_T) && FIXED_T == 39 && !defined(NO_MXLOADER)
-// MXFP4: a 32-column step is exactly one 17-byte block. Two invocations per row each read 8 code bytes once and
-// decode both nibbles: low nibbles are columns j*8..j*8+7, high nibbles columns 16+j*8..23+j*8.
+// MXFP4 (all narrow tiles): branchless E2M1->F16 bitshifts (zero shared LUT, zero init barrier).
+uint e2m1_pair(uint lo2) {
+    return ((lo2 & 0x0007u) << 9u) | ((lo2 & 0x0008u) << 12u) | ((lo2 & 0x0700u) << 17u) | ((lo2 & 0x0800u) << 20u);
+}
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
     uint row = tid >> 1, j = tid & 1, blk = kb & 7;
     if (tid >= 256) { wv = uint[8](0, 0, 0, 0, 0, 0, 0, 0); return; }
-    float lo[8], hi[8];
-    [[unroll]] for (uint i = 0; i < 8; i++) { lo[i] = 0.0; hi[i] = 0.0; }
     if (n0 + row < p.rows) {
+#ifdef SOA_W
+        uint nb = p.nk;
+        uint N = p.rows * nb;
+        uint idx = (n0 + row) * nb + kb;
+        uint64_t wb = uint64_t(wt);
+        uint e = uint(U8(wb + uint64_t(N) * 16ul).v[idx]);
+        float d = uintBitsToFloat((min(e, 240u) + 14u) << 23u);
+        uvec2 bytes = U32x2(wb + uint64_t(idx) * 16ul + uint64_t(j * 8u)).v[0];
+#else
         uint base = (n0 + row) * rowb(p.nk * 32) + (kb >> 3) * SBB + 17 * blk;
         uint e = u8_(wt, base);
-        float d = uintBitsToFloat(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        // E2M1->F16 bitshift scales by 2^-14; multiply by 2^(e-127)*2^14 = 2^(e-113) in f32 (normal for e=0..240).
+        float d = uintBitsToFloat((min(e, 240u) + 14u) << 23u);
         uvec2 bytes = ld8a(wt, base + 1 + j * 8);
-        [[unroll]] for (uint i = 0; i < 8; i++) {
-            uint b = (i < 4 ? bytes.x : bytes.y) >> (8 * (i & 3));
-            lo[i] = d * float(fp4_lut(b & 15));
-            hi[i] = d * float(fp4_lut((b >> 4) & 15));
-        }
-    }
-    [[unroll]] for (uint e = 0; e < 4; e++) {
-        wv[e] = h2(lo[2 * e], lo[2 * e + 1]);
-        wv[4 + e] = h2(hi[2 * e], hi[2 * e + 1]);
+#endif
+        uint l0 = bytes.x & 0x0F0F0F0Fu, h0 = (bytes.x >> 4u) & 0x0F0F0F0Fu;
+        uint l1 = bytes.y & 0x0F0F0F0Fu, h1 = (bytes.y >> 4u) & 0x0F0F0F0Fu;
+        wv[0] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e2m1_pair(l0))) * d));
+        wv[1] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e2m1_pair(l0 >> 16u))) * d));
+        wv[2] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e2m1_pair(l1))) * d));
+        wv[3] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e2m1_pair(l1 >> 16u))) * d));
+        wv[4] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e2m1_pair(h0))) * d));
+        wv[5] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e2m1_pair(h0 >> 16u))) * d));
+        wv[6] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e2m1_pair(h1))) * d));
+        wv[7] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(e2m1_pair(h1 >> 16u))) * d));
+    } else {
+        wv = uint[8](0, 0, 0, 0, 0, 0, 0, 0);
     }
 }
 void stw(uint tid, uint wv[8]) {
@@ -63,6 +77,95 @@ void stw(uint tid, uint wv[8]) {
         ws[row * PW + j * 4 + e] = wv[e];
         ws[row * PW + 8 + j * 4 + e] = wv[4 + e];
     }
+}
+#elif defined(FIXED_T) && (FIXED_T == 21 || FIXED_T == 18)
+// Fast IQ3_S (21) / IQ3_XXS (18) loader: direct unpack8 + IEEE-754 sign-bit XOR into f16vec2.
+void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
+    uint sblk = kb >> 3u, part = kb & 7u, j = tid & 3u, r = tid >> 2u;
+    if (tid >= 256u) { wv = uint[8](0, 0, 0, 0, 0, 0, 0, 0); return; }
+    uint rb = p.nk * 32u * SBB / 256u;
+#ifdef SOA_W
+    uint nb = p.nk >> 3u;
+    uint N = p.rows * nb;
+    uint64_t wb = uint64_t(wt);
+#endif
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = r + 64u * q;
+        if (n0 + row < p.rows) {
+#ifdef SOA_W
+            uint idx = (n0 + row) * nb + sblk;
+            uint qq = uint(U16(wb).v[idx * 32u + 4u * part + j]);
+#if FIXED_T == 21
+            uint hb = uint(U8(wb + uint64_t(N) * 96ul).v[idx * 8u + part]);
+            uint sg = uint(U8(wb + uint64_t(N) * 64ul).v[idx * 32u + 4u * part + j]);
+            uint scb = uint(U8(wb + uint64_t(N) * 104ul).v[idx * 4u + (part >> 1u)]);
+            float d = float(uint16BitsToFloat16(U16(wb + uint64_t(N) * 108ul).v[idx])) * float(1u + 2u * ((scb >> (4u * (part & 1u))) & 15u));
+            uint g0 = s_g3[(qq & 255u) | ((hb << (8u - 2u * j)) & 256u)];
+            uint g1 = s_g3[(qq >> 8u) | ((hb << (7u - 2u * j)) & 256u)];
+#else
+            uint aux = U32(wb + uint64_t(N) * 64ul).v[idx * 8u + part];
+            float d = float(uint16BitsToFloat16(U16(wb + uint64_t(N) * 96ul).v[idx])) * (0.5 + float(aux >> 28u)) * 0.5;
+            uint sg = ksign((aux >> (7u * j)) & 127u);
+            uint g0 = s_g3[qq & 255u];
+            uint g1 = s_g3[qq >> 8u];
+#endif
+#else
+            uint b = (n0 + row) * rb + sblk * SBB;
+            uint qq = ld16(wt, b + 2u + 8u * part + 2u * j);
+#if FIXED_T == 21
+            uint hb = u8_(wt, b + 66u + part);
+            uint sg = u8_(wt, b + 74u + 4u * part + j);
+            float d = ldh(wt, b) * float(1u + 2u * ((u8_(wt, b + 106u + (part >> 1u)) >> (4u * (part & 1u))) & 15u));
+            uint g0 = s_g3[(qq & 255u) | ((hb << (8u - 2u * j)) & 256u)];
+            uint g1 = s_g3[(qq >> 8u) | ((hb << (7u - 2u * j)) & 256u)];
+#else
+            uint aux = ld32(wt, b + 66u + 4u * part);
+            float d = ldh(wt, b) * (0.5 + float(aux >> 28u)) * 0.5;
+            uint sg = ksign((aux >> (7u * j)) & 127u);
+            uint g0 = s_g3[qq & 255u];
+            uint g1 = s_g3[qq >> 8u];
+#endif
+#endif
+            vec4 v0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0))) ^ ((uvec4(sg) << uvec4(31u, 30u, 29u, 28u)) & 0x80000000u)) * d;
+            vec4 v1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1))) ^ ((uvec4(sg) << uvec4(27u, 26u, 25u, 24u)) & 0x80000000u)) * d;
+            wv[4 * q] = h2(v0.x, v0.y); wv[4 * q + 1] = h2(v0.z, v0.w);
+            wv[4 * q + 2] = h2(v1.x, v1.y); wv[4 * q + 3] = h2(v1.z, v1.w);
+        } else {
+            [[unroll]] for (uint e = 0; e < 4; e++) wv[4 * q + e] = 0u;
+        }
+    }
+}
+void stw(uint tid, uint wv[8]) {
+    if (tid >= 256u) return;
+    uint j = tid & 3u, r = tid >> 2u;
+    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(r + 64u * q) * PW + j * 4u + e] = wv[4 * q + e];
+}
+#elif defined(FIXED_T) && FIXED_T == 8 && defined(SOA_W)
+void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
+    uint j = tid & 3u, r = tid >> 2u;
+    if (tid >= 256u) { wv = uint[8](0, 0, 0, 0, 0, 0, 0, 0); return; }
+    uint nb = p.nk;
+    uint N = p.rows * nb;
+    uint64_t wb = uint64_t(wt);
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = r + 64u * q;
+        if (n0 + row < p.rows) {
+            uint idx = (n0 + row) * nb + kb;
+            float d = float(uint16BitsToFloat16(U16(wb + uint64_t(N) * 32ul).v[idx]));
+            uvec2 v = U32x2(wb + uint64_t(idx) * 32ul + uint64_t(j * 8u)).v[0];
+            wv[4 * q]     = h2(float(sb(v.x)) * d, float(sb(v.x >> 8u)) * d);
+            wv[4 * q + 1] = h2(float(sb(v.x >> 16u)) * d, float(sb(v.x >> 24u)) * d);
+            wv[4 * q + 2] = h2(float(sb(v.y)) * d, float(sb(v.y >> 8u)) * d);
+            wv[4 * q + 3] = h2(float(sb(v.y >> 16u)) * d, float(sb(v.y >> 24u)) * d);
+        } else {
+            [[unroll]] for (uint e = 0; e < 4; e++) wv[4 * q + e] = 0u;
+        }
+    }
+}
+void stw(uint tid, uint wv[8]) {
+    if (tid >= 256u) return;
+    uint j = tid & 3u, r = tid >> 2u;
+    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(r + 64u * q) * PW + j * 4u + e] = wv[4 * q + e];
 }
 #else
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {

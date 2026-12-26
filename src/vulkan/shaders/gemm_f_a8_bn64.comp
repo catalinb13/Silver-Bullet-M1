@@ -1,0 +1,169 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+// Apple AGX2 (G13/G14) dense prefill GEMM: XM=64 positions x BN=64 output rows, BK=64 (PW=36, 18.4 KB smem),
+// 256 invocations (8 warps); each warp computes 32 positions x 16 rows (4x2 8x8 accumulators).
+// Doubles row-tile count vs gemm_f_a8 (BN=128) so 1.5-wave (g48) and underfilled (g<32) launches fill all 32 cores.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#define SHARED_TABLES
+#include "deq.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
+const uint XM = 64, BN = 64, BK = 64, PW = (BK + 8) / 2;
+#ifdef F16ACC
+#define ACC coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#else
+#define ACC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#endif
+#define IDX coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define MA  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MB  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+shared uint xs[XM * PW], ws[BN * PW];
+shared float ix[128];
+uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
+void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
+    uint sblk = kb / 4, part = kb % 4, j = tid % 8;
+#if defined(FIXED_T) && FIXED_T == 14
+    uint sub = part * 8u + j;
+    uint e = sub * 8u, n = e >> 7u, r0 = e & 127u, qt = r0 >> 5u, k0 = r0 & 31u, ns = 4u * (qt >> 1u), hs = 2u * qt;
+    uint ql_off = 64u * n + (qt & 1u) * 32u + k0;
+    uint qh_off = 128u + 32u * n + k0;
+    uint sc_off = 192u + 8u * n + (k0 >> 4u) + 2u * qt;
+    uint rb = p.nk * 64u * 210u / 256u;
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 32u * q;
+        if (n0 + row < p.rows) {
+#ifdef SOA_W
+            uint nb = p.nk / 4u;
+            uint N = p.rows * nb;
+            uint idx = (n0 + row) * nb + sblk;
+            uint64_t wb = uint64_t(wt);
+            float d = float(uint16BitsToFloat16(U16(wb + uint64_t(N) * 208ul).v[idx]))
+                * float(sb(uint(U8(wb + uint64_t(N) * 192ul + uint64_t(idx) * 16ul + uint64_t(sc_off - 192u)).v[0])));
+            uvec2 l = U32x2(wb + uint64_t(idx) * 128ul + uint64_t(ql_off)).v[0];
+            uvec2 h = U32x2(wb + uint64_t(N) * 128ul + uint64_t(idx) * 64ul + uint64_t(qh_off - 128u)).v[0];
+#else
+            uint b = (n0 + row) * rb + sblk * 210u;
+            float d = ldh(wt, b + 208u) * float(sb(u8_(wt, b + sc_off)));
+            uvec2 l = ld8(wt, b + ql_off);
+            uvec2 h = ld8(wt, b + qh_off);
+#endif
+            uint lo = ((l.x >> ns) & 0x0F0F0F0Fu) | (((h.x >> hs) & 0x03030303u) << 4u);
+            uint hi = ((l.y >> ns) & 0x0F0F0F0Fu) | (((h.y >> hs) & 0x03030303u) << 4u);
+            vec4 q0 = (vec4(unpack8(lo)) - 32.0) * d;
+            vec4 q1 = (vec4(unpack8(hi)) - 32.0) * d;
+            wv[4 * q] = h2(q0.x, q0.y); wv[4 * q + 1] = h2(q0.z, q0.w);
+            wv[4 * q + 2] = h2(q1.x, q1.y); wv[4 * q + 3] = h2(q1.z, q1.w);
+        } else {
+            [[unroll]] for (uint i = 0; i < 4; i++) wv[4 * q + i] = 0u;
+        }
+    }
+#elif defined(FIXED_T) && FIXED_T == 8
+    uint sub = part * 8u + j;
+    uint blk_off = 34u * (sub >> 2u);
+    uint q_off = blk_off + 2u + (sub & 3u) * 8u;
+    uint rb = p.nk * 64u * 272u / 256u;
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 32u * q;
+        if (n0 + row < p.rows) {
+#ifdef SOA_W
+            uint nb = p.nk * 2u;
+            uint N = p.rows * nb;
+            uint idx = (n0 + row) * nb + sblk * 8u + (sub >> 2u);
+            uint64_t wb = uint64_t(wt);
+            float d = float(uint16BitsToFloat16(U16(wb + uint64_t(N) * 32ul).v[idx]));
+            uvec2 v = U32x2(wb + uint64_t(idx) * 32ul + uint64_t((sub & 3u) * 8u)).v[0];
+#else
+            uint b = (n0 + row) * rb + sblk * 272u;
+            float d = ldh(wt, b + blk_off);
+            uvec2 v = ld8(wt, b + q_off);
+#endif
+            wv[4 * q] = h2(float(sb(v.x)) * d, float(sb(v.x >> 8u)) * d);
+            wv[4 * q + 1] = h2(float(sb(v.x >> 16u)) * d, float(sb(v.x >> 24u)) * d);
+            wv[4 * q + 2] = h2(float(sb(v.y)) * d, float(sb(v.y >> 8u)) * d);
+            wv[4 * q + 3] = h2(float(sb(v.y >> 16u)) * d, float(sb(v.y >> 24u)) * d);
+        } else {
+            [[unroll]] for (uint i = 0; i < 4; i++) wv[4 * q + i] = 0u;
+        }
+    }
+#elif defined(FIXED_T) && FIXED_T == 0
+    uint sub = part * 8u + j;
+    uint rb = p.nk * 64u * 4u;
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 32u * q;
+        if (n0 + row < p.rows) {
+            uint64_t ba = uint64_t(wt) + (n0 + row) * rb + sblk * 1024u + sub * 32u;
+            vec4 a = V4(ba).v[0], b = V4(ba + 16u).v[0];
+            wv[4 * q] = h2(a.x, a.y); wv[4 * q + 1] = h2(a.z, a.w);
+            wv[4 * q + 2] = h2(b.x, b.y); wv[4 * q + 3] = h2(b.z, b.w);
+        } else {
+            [[unroll]] for (uint i = 0; i < 4; i++) wv[4 * q + i] = 0u;
+        }
+    }
+#else
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint r = tid / 8 + 32 * q;
+        float v[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        if (n0 + r < p.rows) deq8(wt, (n0 + r) * rowb(p.nk * 64) + sblk * SBB, part * 8 + j, v);
+        [[unroll]] for (uint e = 0; e < 4; e++) wv[4 * q + e] = h2(v[2 * e], v[2 * e + 1]);
+    }
+#endif
+}
+void stw(uint tid, uint wv[8]) {
+    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(tid / 8 + 32 * q) * PW + (tid % 8) * 4 + e] = wv[4 * q + e];
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x, w = WARP, n0 = gl_WorkGroupID.x * BN;
+    U8 wt = U8(p.wd);
+    uint m0 = gl_WorkGroupID.y * XM, cnt = min(XM, p.nd - m0);
+    uint wm = (w & 1) * 32, wn = (w >> 1) * 16;  // 2 pos groups x 4 row groups = 8 warps
+    if (tid < 64) { ix[tid] = float(tid / 8); ix[64 + tid] = float(tid % 8); }
+    load_tables();
+    ACC acc[4][2];
+    [[unroll]] for (uint a = 0; a < 4; a++) [[unroll]] for (uint b = 0; b < 2; b++) acc[a][b] = ACC(0.0);
+    uint xc = (tid & 15) * 4, xb[4];
+    [[unroll]] for (uint q = 0; q < 4; q++) {
+        uint r = (tid >> 4) + 16 * q;
+        xb[q] = r < cnt ? ((m0 + r) * p.xs + xc) / 4 : ~0u;
+    }
+    uint wv[8];
+    ldw(wt, n0, 0, tid, wv);
+    stw(tid, wv);
+    for (uint kb = 0; kb < p.nk; kb++) {
+        [[unroll]] for (uint q = 0; q < 4; q++) {
+            uint r = (tid >> 4) + 16 * q;
+            vec4 v = xb[q] != ~0u ? p.x.v[xb[q] + kb * BK / 4] : vec4(0.0);
+            v = clamp(v, vec4(-65504.0), vec4(65504.0));
+            xs[r * PW + xc / 2] = h2(v.x, v.y); xs[r * PW + xc / 2 + 1] = h2(v.z, v.w);
+        }
+        barrier();
+        if (kb + 1 < p.nk) ldw(wt, n0, kb + 1, tid, wv);
+        if (wm < cnt)
+        [[unroll]] for (uint kk = 0; kk < BK; kk += 8) {
+            MA a[4]; MB b[2];
+            [[unroll]] for (uint i = 0; i < 4; i++)
+                coopMatLoad(a[i], xs, (wm + 8 * i) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0; j < 2; j++)
+                coopMatLoad(b[j], ws, (wn + 8 * j) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0; i < 4; i++)
+                [[unroll]] for (uint j = 0; j < 2; j++) acc[i][j] = coopMatMulAdd(a[i], b[j], acc[i][j]);
+        }
+        barrier();
+        if (kb + 1 < p.nk) stw(tid, wv);
+    }
+    IDX ri, ci;
+    coopMatLoad(ri, ix, 0, 8, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(ci, ix, 64, 8, gl_CooperativeMatrixLayoutRowMajor);
+    for (uint i = 0; i < 4; i++)
+        for (uint j = 0; j < 2; j++)
+            for (uint e = 0; e < ri.length(); e++) {
+                uint r = wm + 8 * i + uint(ri[e]), n = wn + 8 * j + uint(ci[e]);
+                if (r >= cnt || n0 + n >= p.rows) continue;
+                uint o = (m0 + r) * p.ys + n0 + n;
+                float v = float(acc[i][j][e]) * p.sc;
+                p.y.v[o] = p.act == 0 ? v : p.act == 1 ? silu(p.y.v[o]) * v : p.y.v[o] + v;
+            }
+}

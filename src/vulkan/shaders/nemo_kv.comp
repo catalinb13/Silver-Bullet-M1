@@ -13,11 +13,12 @@ float r16(float x) {
     return uintBitsToFloat(sign | ((a + 0x0fffu + ((a >> 13) & 1u)) & 0xffffe000u));
 }
 void main() {
-    uint t = gl_LocalInvocationID.x, id = p.id;
-    for (uint i = t; i < p.hd; i += 256) { p.kc.v[p.pos * p.hd + i] = r16(p.k.v[i]); p.vc.v[p.pos * p.hd + i] = r16(p.v.v[i]); }
-    float x = t < id ? p.ik.v[t] : 0.0;
+    uint row = gl_WorkGroupID.x, pos = p.pos + row, t = gl_LocalInvocationID.x, id = p.id;
+    uint kb = row * p.hd, ib = row * id;
+    for (uint i = t; i < p.hd; i += 256) { p.kc.v[pos * p.hd + i] = r16(p.k.v[kb + i]); p.vc.v[pos * p.hd + i] = r16(p.v.v[kb + i]); }
+    float x = t < id ? p.ik.v[ib + t] : 0.0;
     float mean = block_sum(x) / float(id);
     float d = t < id ? x - mean : 0.0;
     float inv = fdiv(1.0, sqrt_(block_sum(d * d) / float(id) + p.eps));
-    if (t < id) p.ic.v[p.pos * id + t] = r16(d * inv * p.nw.v[t] + p.nb.v[t]);
+    if (t < id) p.ic.v[pos * id + t] = r16(d * inv * p.nw.v[t] + p.nb.v[t]);
 }

@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X, TILES8, TILES16, TILES32};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X, SOA_W, TILES1, TILES2, TILES4, TILES8, TILES16, TILES32, TILES64};
 use crate::quant::GgmlType;
 use anyhow::{Context, anyhow, ensure};
 use ash::vk;
@@ -67,6 +67,82 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemm_f_a8s8_iq3xxs", include_bytes!("spv/gemm_f_a8s8_iq3xxs.spv")),
     ("gemm_f_a8s8_q6k", include_bytes!("spv/gemm_f_a8s8_q6k.spv")),
     ("gemm_f_a8s8_q8", include_bytes!("spv/gemm_f_a8s8_q8.spv")),
+    ("gemm_f_a8s16", include_bytes!("spv/gemm_f_a8s16.spv")),
+    ("gemm_f_a8s16_mxfp4", include_bytes!("spv/gemm_f_a8s16_mxfp4.spv")),
+    ("gemm_f_a8s16_iq3s", include_bytes!("spv/gemm_f_a8s16_iq3s.spv")),
+    ("gemm_f_a8s16_iq3xxs", include_bytes!("spv/gemm_f_a8s16_iq3xxs.spv")),
+    ("gemm_f_a8s16_q6k", include_bytes!("spv/gemm_f_a8s16_q6k.spv")),
+    ("gemm_f_a8s16_q8", include_bytes!("spv/gemm_f_a8s16_q8.spv")),
+    ("gemv_f_q6k", include_bytes!("spv/gemv_f_q6k.spv")),
+    ("gemv_f_q5k", include_bytes!("spv/gemv_f_q5k.spv")),
+    ("gemv_f_q8", include_bytes!("spv/gemv_f_q8.spv")),
+    ("gemv_f_bf16", include_bytes!("spv/gemv_f_bf16.spv")),
+    ("gemv_f_f32", include_bytes!("spv/gemv_f_f32.spv")),
+    ("gemm_f_a8_bf16", include_bytes!("spv/gemm_f_a8_bf16.spv")),
+    ("gemm_f_a8_mxfp4", include_bytes!("spv/gemm_f_a8_mxfp4.spv")),
+    ("gemm_f_a8_iq3s", include_bytes!("spv/gemm_f_a8_iq3s.spv")),
+    ("gemm_f_a8_iq3xxs", include_bytes!("spv/gemm_f_a8_iq3xxs.spv")),
+    ("gemm_f_a8_bn64_q6k", include_bytes!("spv/gemm_f_a8_bn64_q6k.spv")),
+    ("gemm_f_a8_bn64_q8", include_bytes!("spv/gemm_f_a8_bn64_q8.spv")),
+    ("gemm_f_a8_bn64_f32", include_bytes!("spv/gemm_f_a8_bn64_f32.spv")),
+    ("gemm_f_a8_xm128_q6k", include_bytes!("spv/gemm_f_a8_xm128_q6k.spv")),
+    ("gemm_f_a8_xm128_q8", include_bytes!("spv/gemm_f_a8_xm128_q8.spv")),
+    ("gemm_f_a8s8_f32", include_bytes!("spv/gemm_f_a8s8_f32.spv")),
+    ("gemm_f_tiny_bf16", include_bytes!("spv/gemm_f_tiny_bf16.spv")),
+    ("moe_gemv_f_mxfp4", include_bytes!("spv/moe_gemv_f_mxfp4.spv")),
+    ("moe_gemv_f_mxfp4_dn", include_bytes!("spv/moe_gemv_f_mxfp4_dn.spv")),
+    ("moe_gemv_u1_mxfp4", include_bytes!("spv/moe_gemv_u1_mxfp4.spv")),
+    ("moe_gemv_u1_mxfp4_dn", include_bytes!("spv/moe_gemv_u1_mxfp4_dn.spv")),
+    ("moe_gemv_u2_mxfp4", include_bytes!("spv/moe_gemv_u2_mxfp4.spv")),
+    ("gemv_f_q8_big", include_bytes!("spv/gemv_f_q8_big.spv")),
+    ("moe_gemv_f_iq3s", include_bytes!("spv/moe_gemv_f_iq3s.spv")),
+    ("moe_gemv_f_iq3xxs", include_bytes!("spv/moe_gemv_f_iq3xxs.spv")),
+    ("moe_gemm_u1_iq3s", include_bytes!("spv/moe_gemm_u1_iq3s.spv")),
+    ("moe_gemm_u1_iq3xxs", include_bytes!("spv/moe_gemm_u1_iq3xxs.spv")),
+    ("moe_gemm_u2_iq3s", include_bytes!("spv/moe_gemm_u2_iq3s.spv")),
+    ("moe_gemm_u2_iq3xxs", include_bytes!("spv/moe_gemm_u2_iq3xxs.spv")),
+    ("moe_gemm_u4_iq3s", include_bytes!("spv/moe_gemm_u4_iq3s.spv")),
+    ("moe_gemm_u4_iq3xxs", include_bytes!("spv/moe_gemm_u4_iq3xxs.spv")),
+    ("repack_soa", include_bytes!("spv/repack_soa.spv")),
+    ("gemv_f_q6k_soa", include_bytes!("spv/gemv_f_q6k_soa.spv")),
+    ("gemv_f_q6k_dn_soa", include_bytes!("spv/gemv_f_q6k_dn_soa.spv")),
+    ("gemv_f_q8_soa", include_bytes!("spv/gemv_f_q8_soa.spv")),
+    ("gemv_f_q8_sm_soa", include_bytes!("spv/gemv_f_q8_sm_soa.spv")),
+    ("moe_gemv_f_mxfp4_soa", include_bytes!("spv/moe_gemv_f_mxfp4_soa.spv")),
+    ("moe_gemv_f_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_f_mxfp4_dn_soa.spv")),
+    ("moe_gemv_f_iq3s_soa", include_bytes!("spv/moe_gemv_f_iq3s_soa.spv")),
+    ("moe_gemv_f_iq3xxs_soa", include_bytes!("spv/moe_gemv_f_iq3xxs_soa.spv")),
+    ("moe_gemv_u1_mxfp4_soa", include_bytes!("spv/moe_gemv_u1_mxfp4_soa.spv")),
+    ("moe_gemv_u1_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_u1_mxfp4_dn_soa.spv")),
+    ("moe_gemv_u2_mxfp4_soa", include_bytes!("spv/moe_gemv_u2_mxfp4_soa.spv")),
+    ("moe_gemv_u2_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_u2_mxfp4_dn_soa.spv")),
+    ("moe_gemv_u4_mxfp4_soa", include_bytes!("spv/moe_gemv_u4_mxfp4_soa.spv")),
+    ("moe_gemv_u4_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_u4_mxfp4_dn_soa.spv")),
+    ("gemv_f_q5k_u4", include_bytes!("spv/gemv_f_q5k_u4.spv")),
+    ("nemo_wr", include_bytes!("spv/nemo_wr.spv")),
+    ("moe_gemm_u4_iq3s_soa", include_bytes!("spv/moe_gemm_u4_iq3s_soa.spv")),
+    ("moe_gemm_u4_iq3xxs_soa", include_bytes!("spv/moe_gemm_u4_iq3xxs_soa.spv")),
+    ("gemm_f_a8_q6k_soa", include_bytes!("spv/gemm_f_a8_q6k_soa.spv")),
+    ("gemm_f_a8_q8_soa", include_bytes!("spv/gemm_f_a8_q8_soa.spv")),
+    ("gemm_f_a8_mxfp4_soa", include_bytes!("spv/gemm_f_a8_mxfp4_soa.spv")),
+    ("gemm_f_a8_iq3s_soa", include_bytes!("spv/gemm_f_a8_iq3s_soa.spv")),
+    ("gemm_f_a8_iq3xxs_soa", include_bytes!("spv/gemm_f_a8_iq3xxs_soa.spv")),
+    ("gemm_f_a8_bn64_q6k_soa", include_bytes!("spv/gemm_f_a8_bn64_q6k_soa.spv")),
+    ("gemm_f_a8_bn64_q8_soa", include_bytes!("spv/gemm_f_a8_bn64_q8_soa.spv")),
+    ("gemm_f_a8_xm128_q6k_soa", include_bytes!("spv/gemm_f_a8_xm128_q6k_soa.spv")),
+    ("gemm_f_a8_xm128_q8_soa", include_bytes!("spv/gemm_f_a8_xm128_q8_soa.spv")),
+    ("gemm_f_a8s_mxfp4_soa", include_bytes!("spv/gemm_f_a8s_mxfp4_soa.spv")),
+    ("gemm_f_a8s_iq3s_soa", include_bytes!("spv/gemm_f_a8s_iq3s_soa.spv")),
+    ("gemm_f_a8s_iq3xxs_soa", include_bytes!("spv/gemm_f_a8s_iq3xxs_soa.spv")),
+    ("gemm_f_a8s_q8_soa", include_bytes!("spv/gemm_f_a8s_q8_soa.spv")),
+    ("gemm_f_a8s8_mxfp4_soa", include_bytes!("spv/gemm_f_a8s8_mxfp4_soa.spv")),
+    ("gemm_f_a8s8_iq3s_soa", include_bytes!("spv/gemm_f_a8s8_iq3s_soa.spv")),
+    ("gemm_f_a8s8_iq3xxs_soa", include_bytes!("spv/gemm_f_a8s8_iq3xxs_soa.spv")),
+    ("gemm_f_a8s8_q8_soa", include_bytes!("spv/gemm_f_a8s8_q8_soa.spv")),
+    ("gemm_f_a8s16_mxfp4_soa", include_bytes!("spv/gemm_f_a8s16_mxfp4_soa.spv")),
+    ("gemm_f_a8s16_iq3s_soa", include_bytes!("spv/gemm_f_a8s16_iq3s_soa.spv")),
+    ("gemm_f_a8s16_iq3xxs_soa", include_bytes!("spv/gemm_f_a8s16_iq3xxs_soa.spv")),
+    ("gemm_f_a8s16_q8_soa", include_bytes!("spv/gemm_f_a8s16_q8_soa.spv")),
     ("gemm_f_mm_q6k", include_bytes!("spv/gemm_f_mm_q6k.spv")),
     ("gemm_f_mm_q8", include_bytes!("spv/gemm_f_mm_q8.spv")),
     ("gemm_f_mm_q5k", include_bytes!("spv/gemm_f_mm_q5k.spv")),
@@ -133,11 +209,13 @@ const SPV: &[(&str, &[u8])] = &[
     ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     ("relu_sqr", include_bytes!("spv/relu_sqr.spv")),
     ("nemo_gdp", include_bytes!("spv/nemo_gdp.spv")),
+    ("nemo_gdp_conv", include_bytes!("spv/nemo_gdp_conv.spv")),
     ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
     ("nemo_gdp_norm", include_bytes!("spv/nemo_gdp_norm.spv")),
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
     ("nemo_read_batch", include_bytes!("spv/nemo_read_batch.spv")),
+    ("nemo_moe_combine_norm", include_bytes!("spv/nemo_moe_combine_norm.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_write_batch", include_bytes!("spv/nemo_write_batch.spv")),
     ("nemo_route", include_bytes!("spv/nemo_route.spv")),
@@ -339,6 +417,7 @@ struct Inner {
     ts_period: f32,
     /// STRATA_VK_STATS: print the driver's statistics (registers, ...) of each pipeline as it is created.
     stats: bool,
+    no_robust: bool,
     /// The one pipeline layout: a 128-byte push constant range (the Vulkan minimum), no descriptor sets.
     layout: vk::PipelineLayout,
     /// VK_EXT_external_memory_host on an integrated GPU: host pages imported into the device address space.
@@ -376,6 +455,8 @@ struct State {
     /// Inside `batch`: dispatches get no barrier after them (except quant_xq, read by the GEMV after it). quant_xq
     /// output has one scratch buffer, so at most one GEMV in a batch may quantize its own input.
     batch: bool,
+    /// True when a transfer op ran since the last full barrier (otherwise compute-only barriers suffice).
+    dirty_xfer: bool,
     /// Inside `beside` (with a transfer queue): staged copies go to `tcur` on the transfer queue, after the compute
     /// submit `bwait` (the work before `beside`).
     beside: bool,
@@ -648,7 +729,7 @@ impl Vk {
                 .iter().any(|k| name_up.contains(k)));
         let dp_tile = !coop && limits.max_compute_work_group_invocations >= 1024 && limits.max_compute_shared_memory_size >= 32 << 10
             && std::env::var_os("STRATA_VK_DP_OLD").is_none();
-        if coop { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
+        if coop || coop8 { exts.push(ash::khr::cooperative_matrix::NAME.as_ptr()) }
         let mut fdc = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default();
         let amd_coherent = has(ash::amd::device_coherent_memory::NAME) && {
             unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut fdc)) };
@@ -665,6 +746,13 @@ impl Vk {
         };
         if cond { exts.push(ash::ext::conditional_rendering::NAME.as_ptr()) }
         let mut fcr = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default().conditional_rendering(true);
+        let mut frob = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
+        let no_robust = name.contains("Apple") && has(ash::ext::pipeline_robustness::NAME) && std::env::var_os("STRATA_VK_ROBUST").is_none() && {
+            unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut frob)) };
+            frob.pipeline_robustness == vk::TRUE
+        };
+        if no_robust { exts.push(ash::ext::pipeline_robustness::NAME.as_ptr()) }
+        let mut frob = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default().pipeline_robustness(true);
         let stats = std::env::var_os("STRATA_VK_STATS").is_some() && has(ash::khr::pipeline_executable_properties::NAME);
         if stats { exts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr()) }
         let mut fstats = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
@@ -678,10 +766,11 @@ impl Vk {
         f.features.shader_int16 = vk::TRUE;
         f.features.shader_int64 = vk::TRUE;
         f.features.shader_float64 = if fp64 { vk::TRUE } else { vk::FALSE };
-        if coop { f = f.push_next(&mut fcoop) }
+        if coop || coop8 { f = f.push_next(&mut fcoop) }
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
         if cond { f = f.push_next(&mut fcr) }
+        if no_robust { f = f.push_next(&mut frob) }
         let prio = [1.0];
         let tf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER) && !q.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
@@ -737,7 +826,7 @@ impl Vk {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
-        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, beside: false, tpool, tcur: None,
+        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, dirty_xfer: true, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
@@ -758,7 +847,7 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
+        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -933,7 +1022,7 @@ impl Inner {
                 size >> 20, last.unwrap(), base, align, size, req.size, hs >> 20, hb >> 20, hu >> 20);
             return Ok(None);
         };
-        let idx = idx_ok;
+        let _idx = idx_ok;
         if let Err(err) = unsafe { self.dev.bind_buffer_memory(buf, mem, 0) } {
             unsafe { self.dev.free_memory(mem, None); self.dev.destroy_buffer(buf, None) };
             return Err(err.into());
@@ -1013,6 +1102,24 @@ impl Inner {
         let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(dst_access);
         unsafe { self.dev.cmd_pipeline_barrier(cb, all, dst, vk::DependencyFlags::empty(), &[m], &[], &[]) }
+    }
+
+    /// Compute-to-compute barrier only (no transfer stage stall). Safe when no transfer op ran since the last full barrier.
+    fn barrier_compute(&self, cb: vk::CommandBuffer) {
+        let m = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        unsafe {
+            self.dev.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[m],
+                &[],
+                &[],
+            )
+        }
     }
 
     /// After a MoE combine that may give up waiting for the CPU worker: the dispatches `cb` records next run only
@@ -1226,9 +1333,15 @@ impl Inner {
             let stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
             if self.request_sg { stage.push_next(&mut sub) } else { stage }
         };
-        let r = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(),
-            &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)
-                .flags(if self.stats { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() })], None) };
+        let mut rob = vk::PipelineRobustnessCreateInfoEXT::default()
+            .storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+            .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+            .images(vk::PipelineRobustnessImageBehaviorEXT::DISABLED);
+        let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)
+            .flags(if self.stats { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() });
+        let is_matmul = name.starts_with("gemm_") || name.starts_with("gemv_") || name.starts_with("moe_gemv_") || name.starts_with("moe_gemm_");
+        let ci = if self.no_robust && is_matmul { ci.push_next(&mut rob) } else { ci };
+        let r = unsafe { self.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) };
         unsafe { self.dev.destroy_shader_module(m, None) };
         let p = r.map_err(|e| e.1).with_context(|| format!("create pipeline {name}"))?[0];
         if self.stats {
@@ -1321,12 +1434,17 @@ impl Vk {
         unsafe {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
             d.cmd_push_constants(cb, self.0.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            if st.batch && name == "quant_xq" {
+                if st.dirty_xfer { self.0.barrier(cb, false); st.dirty_xfer = false; } else { self.0.barrier_compute(cb); }
+            }
             if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
                 if names.is_empty() { d.cmd_reset_query_pool(cb, *qp, 0, 65536); }
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
             d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
         }
-        if !st.batch || name == "quant_xq" { self.0.barrier(cb, false); }
+        if !st.batch || name == "quant_xq" {
+            if st.dirty_xfer { self.0.barrier(cb, false); st.dirty_xfer = false; } else { self.0.barrier_compute(cb); }
+        }
         if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
             let label = match (name, spec.get(1).copied()) {
                 ("gemv_q", Some(11)) => "gemv_q:Q3_K",
@@ -1444,15 +1562,16 @@ impl Vk {
         Ok(Some(xq))
     }
 
-    /// `gemm` over a tile list, or (tiles = 0) the dense matrix `wd` over positions 0 .. nd; as `gemm_raw` in
+        // `gemm` over a tile list, or (tiles = 0) the dense matrix `wd` over positions 0 .. nd; as `gemm_raw` in
     /// src/cuda/mod.rs, with the same choice of f16 or int8 products (`Gpu::mmq`).
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
         let raw_act = act;
+        let soa = raw_act & SOA_W != 0;
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         ensure!(cols % 64 == 0, "{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name());
         if n_tiles == 0 { return Ok(()); }
-        let small_bm = if raw_act & TILES8 != 0 { Some(8) } else if raw_act & TILES16 != 0 { Some(16) } else if raw_act & TILES32 != 0 { Some(32) } else { None };
-        let nk = (if small_bm.is_some() && tiles != 0 { cols / 32 } else { cols / 64 }) as u32;
+        let small_bm = if raw_act & TILES1 != 0 { Some(1) } else if raw_act & TILES2 != 0 { Some(2) } else if raw_act & TILES4 != 0 { Some(4) } else if raw_act & TILES8 != 0 { Some(8) } else if raw_act & TILES16 != 0 { Some(16) } else if raw_act & TILES32 != 0 { Some(32) } else if raw_act & TILES64 != 0 { Some(64) } else { None };
+        let nk = (if self.0.coop8 && matches!(small_bm, Some(1 | 2 | 4 | 8 | 16 | 32)) && tiles != 0 { cols / 32 } else { cols / 64 }) as u32;
         let (spec, grid) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1]);
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
@@ -1477,10 +1596,87 @@ impl Vk {
         if f {
             if !same { q8.1 = None; }
             let args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
+            let soa_ok = soa && cols.is_multiple_of(256) && matches!(ty, GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::MXFP4 | GgmlType::IQ3S | GgmlType::IQ3XXS);
+            if self.0.coop8 && tiles != 0 && ty == GgmlType::MXFP4 && (x & 15) == 0 && (x_stride & 3) == 0 && cols.is_multiple_of(256) {
+                match small_bm {
+                    Some(1) => {
+                        let (kname, rpw) = match (soa_ok, cols >= 2048) {
+                            (true, _) => ("moe_gemv_u1_mxfp4_soa", 64),
+                            (false, true) => ("moe_gemv_u1_mxfp4_dn", 4),
+                            (false, false) => ("moe_gemv_u1_mxfp4", 4),
+                        };
+                        return self.run(kname, &[], [rows.div_ceil(rpw), n_tiles, 1], &args);
+                    }
+                    Some(2) => {
+                        let (kname, rpw) = match (soa_ok, cols >= 2048) {
+                            (true, true) => ("moe_gemv_u2_mxfp4_dn_soa", 64),
+                            (true, false) => ("moe_gemv_u2_mxfp4_soa", 32),
+                            (false, _) => ("moe_gemv_u2_mxfp4", 4),
+                        };
+                        return self.run(kname, &[], [rows.div_ceil(rpw), n_tiles, 1], &args);
+                    }
+                    _ => {}
+                }
+            }
+            if self.0.coop8 && tiles != 0 && matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) && (x & 15) == 0 && (x_stride & 3) == 0 && cols.is_multiple_of(256) {
+                let kname = match (small_bm, ty, soa_ok) {
+                    (Some(1), GgmlType::IQ3S, false) => "moe_gemm_u1_iq3s",
+                    (Some(1), GgmlType::IQ3XXS, false) => "moe_gemm_u1_iq3xxs",
+                    (Some(2), GgmlType::IQ3S, false) => "moe_gemm_u2_iq3s",
+                    (Some(2), GgmlType::IQ3XXS, false) => "moe_gemm_u2_iq3xxs",
+                    (Some(4), GgmlType::IQ3S, false) => "moe_gemm_u4_iq3s",
+                    (Some(4), GgmlType::IQ3XXS, false) => "moe_gemm_u4_iq3xxs",
+                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3S, true) => "moe_gemm_u4_iq3s_soa",
+                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3XXS, true) => "moe_gemm_u4_iq3xxs_soa",
+                    _ => "",
+                };
+                if !kname.is_empty() {
+                    return self.run(kname, &spec, [rows.div_ceil(2), n_tiles, 1], &args);
+                }
+            }
+            if self.0.coop8 && tiles != 0 && small_bm == Some(4) && (x & 15) == 0 && (x_stride & 3) == 0 && cols.is_multiple_of(256) {
+                if soa_ok && ty == GgmlType::MXFP4 {
+                    let (kname, rpw) = if cols >= 2048 { ("moe_gemv_u4_mxfp4_dn_soa", 4) } else { ("moe_gemv_u4_mxfp4_soa", 16) };
+                    return self.run(kname, &[], [rows.div_ceil(rpw), n_tiles, 1], &args);
+                }
+            }
+            if self.0.coop8 && tiles == 0 && xrow == 0 && (x & 15) == 0 && (wd & 15) == 0 && (x_stride & 3) == 0
+                && ty == GgmlType::BF16 && rows <= 128 && nd <= 512
+            {
+                return self.run("gemm_f_tiny_bf16", &[], [rows.div_ceil(4), nd.div_ceil(8), 1], &args);
+            }
+            if a8 && tiles == 0 && xrow == 0 && !self.0.wave64 && (x & 15) == 0 && (x_stride & 3) == 0 {
+                let g128 = rows.div_ceil(128) * nd.div_ceil(64);
+                // Tiny-row pp128 launches (g<=8) fill all 32 cores with XM=8 (24-29% faster on idx_q/k and gate_inp).
+                if cols % 32 == 0 && g128 <= 8 && nd <= 128 && matches!(ty, GgmlType::Q8_0 | GgmlType::F32) {
+                    let kname = if ty == GgmlType::Q8_0 { if soa_ok { "gemm_f_a8s8_q8_soa" } else { "gemm_f_a8s8_q8" } } else { "gemm_f_a8s8_f32" };
+                    let a8_args: [&dyn Arg; 12] = [&tiles, &wd, &x, &xrow, &y, &(nd as u32), &(x_stride as u32), &(y_stride as u32), tail[0], &((cols / 32) as u32), tail[2], tail[3]];
+                    return self.run(kname, &spec, [rows.div_ceil(128), nd.div_ceil(8), 1], &a8_args);
+                }
+                // XM=128, BN=64 dense coopmat halves Q6_K/Q8_0 dequant ALU per FLOP (+6-11.5% on pp512 and large pp128).
+                let xm128_k = match ty {
+                    GgmlType::Q6K if cols.is_multiple_of(256) && nd >= 128 && g128 >= 64 && g128 != 72 => if soa_ok { "gemm_f_a8_xm128_q6k_soa" } else { "gemm_f_a8_xm128_q6k" },
+                    GgmlType::Q8_0 if nd >= 256 && cols >= 1536 && g128 >= 64 => if soa_ok { "gemm_f_a8_xm128_q8_soa" } else { "gemm_f_a8_xm128_q8" },
+                    _ => "",
+                };
+                if !xm128_k.is_empty() {
+                    return self.run(xm128_k, &spec, [rows.div_ceil(64), nd.div_ceil(128), 1], &args);
+                }
+                // 1.5-wave (g48), 2.25-wave (Q6_K g72), and underfilled (g<32) launches double row tiles via BN=64.
+                let bn64_k = match ty {
+                    GgmlType::Q6K if cols.is_multiple_of(256) && (g128 < 32 || (g128 > 32 && g128 <= 48) || g128 == 72) => if soa_ok { "gemm_f_a8_bn64_q6k_soa" } else { "gemm_f_a8_bn64_q6k" },
+                    GgmlType::Q8_0 if g128 < 32 || (g128 > 32 && g128 <= 48) => if soa_ok { "gemm_f_a8_bn64_q8_soa" } else { "gemm_f_a8_bn64_q8" },
+                    GgmlType::F32 if g128 <= 48 && (wd & 15) == 0 => "gemm_f_a8_bn64_f32",
+                    _ => "",
+                };
+                if !bn64_k.is_empty() {
+                    return self.run(bn64_k, &spec, [rows.div_ceil(64), nd.div_ceil(64), 1], &args);
+                }
+            }
             let kernel = if self.0.coop {
                 if sm { "gemm_fs" } else { "gemm_f" }
             } else if a8 && tiles != 0 {
-                match small_bm { Some(8) => "gemm_f_a8s8", _ => "gemm_f_a8s" }
+                match small_bm { Some(1) | Some(2) | Some(4) | Some(8) => "gemm_f_a8s8", Some(16) => "gemm_f_a8s16", Some(64) => "gemm_f_a8", _ => "gemm_f_a8s" }
             } else if a8 {
                 "gemm_f_a8"
             } else if small {
@@ -1491,6 +1687,10 @@ impl Vk {
                 "gemm_f_dp"
             };
             let fixed = fixed_gemm_kernel(kernel, ty);
+            let fixed = if fixed == "gemm_f_a8_bf16" && (tiles != 0 || (wd & 15) != 0) { "" }
+                else if matches!(fixed, "gemm_f_a8_q6k" | "gemm_f_a8_mxfp4" | "gemm_f_a8_iq3s" | "gemm_f_a8_iq3xxs" | "gemm_f_a8s_iq3s" | "gemm_f_a8s_iq3xxs" | "gemm_f_a8s8_iq3s" | "gemm_f_a8s8_iq3xxs" | "gemm_f_a8s16_iq3s" | "gemm_f_a8s16_iq3xxs") && !cols.is_multiple_of(256) { "" }
+                else { fixed };
+            let fixed = if soa_ok { fixed_gemm_soa_kernel(fixed) } else { fixed };
             self.run(if fixed.is_empty() { kernel } else { fixed }, &spec, grid, &args)?;
             // Tile lists: gemm_f skips the tiles of at most 32 positions, which gemm_fs takes (as gemms_* on CUDA).
             if self.0.coop && tiles != 0 { self.run("gemm_fs", &spec, grid, &args)?; }
@@ -1541,17 +1741,114 @@ fn fixed_gemm_kernel(base: &str, ty: GgmlType) -> &'static str {
     match (base, ty) {
         ("gemm_f_a8", Q6K) => "gemm_f_a8_q6k", ("gemm_f_a8", Q8_0) => "gemm_f_a8_q8",
         ("gemm_f_a8", Q5K) => "gemm_f_a8_q5k", ("gemm_f_a8", Q4K) => "gemm_f_a8_q4k", ("gemm_f_a8", F32) => "gemm_f_a8_f32",
+        ("gemm_f_a8", BF16) => "gemm_f_a8_bf16", ("gemm_f_a8", MXFP4) => "gemm_f_a8_mxfp4",
+        ("gemm_f_a8", IQ3S) => "gemm_f_a8_iq3s", ("gemm_f_a8", IQ3XXS) => "gemm_f_a8_iq3xxs",
         ("gemm_f_a8s", MXFP4) => "gemm_f_a8s_mxfp4", ("gemm_f_a8s", IQ3S) => "gemm_f_a8s_iq3s",
         ("gemm_f_a8s", Q6K) => "gemm_f_a8s_q6k", ("gemm_f_a8s", Q8_0) => "gemm_f_a8s_q8",
         ("gemm_f_a8s", IQ3XXS) => "gemm_f_a8s_iq3xxs",
         ("gemm_f_a8s8", MXFP4) => "gemm_f_a8s8_mxfp4", ("gemm_f_a8s8", IQ3S) => "gemm_f_a8s8_iq3s",
         ("gemm_f_a8s8", IQ3XXS) => "gemm_f_a8s8_iq3xxs",
         ("gemm_f_a8s8", Q6K) => "gemm_f_a8s8_q6k", ("gemm_f_a8s8", Q8_0) => "gemm_f_a8s8_q8",
+        ("gemm_f_a8s16", MXFP4) => "gemm_f_a8s16_mxfp4", ("gemm_f_a8s16", IQ3S) => "gemm_f_a8s16_iq3s",
+        ("gemm_f_a8s16", IQ3XXS) => "gemm_f_a8s16_iq3xxs",
+        ("gemm_f_a8s16", Q6K) => "gemm_f_a8s16_q6k", ("gemm_f_a8s16", Q8_0) => "gemm_f_a8s16_q8",
         ("gemm_f_mm", Q6K) => "gemm_f_mm_q6k", ("gemm_f_mm", Q8_0) => "gemm_f_mm_q8",
         ("gemm_f_mm", Q5K) => "gemm_f_mm_q5k", ("gemm_f_mm", Q4K) => "gemm_f_mm_q4k", ("gemm_f_mm", F32) => "gemm_f_mm_f32",
         ("gemm_f_mm", MXFP4) => "gemm_f_mm_mxfp4", ("gemm_f_mm", IQ3S) => "gemm_f_mm_iq3s", ("gemm_f_mm", IQ3XXS) => "gemm_f_mm_iq3xxs",
         ("gemm_f_mm32", Q6K) => "gemm_f_mm32_q6k", ("gemm_f_mm32", Q8_0) => "gemm_f_mm32_q8",
         _ => "",
+    }
+}
+
+fn fixed_gemm_soa_kernel(name: &'static str) -> &'static str {
+    match name {
+        "gemm_f_a8_q6k" => "gemm_f_a8_q6k_soa",
+        "gemm_f_a8_q8" => "gemm_f_a8_q8_soa",
+        "gemm_f_a8_mxfp4" => "gemm_f_a8_mxfp4_soa",
+        "gemm_f_a8_iq3s" => "gemm_f_a8_iq3s_soa",
+        "gemm_f_a8_iq3xxs" => "gemm_f_a8_iq3xxs_soa",
+        "gemm_f_a8s_mxfp4" => "gemm_f_a8s_mxfp4_soa",
+        "gemm_f_a8s_iq3s" => "gemm_f_a8s_iq3s_soa",
+        "gemm_f_a8s_iq3xxs" => "gemm_f_a8s_iq3xxs_soa",
+        "gemm_f_a8s_q8" => "gemm_f_a8s_q8_soa",
+        "gemm_f_a8s8_mxfp4" => "gemm_f_a8s8_mxfp4_soa",
+        "gemm_f_a8s8_iq3s" => "gemm_f_a8s8_iq3s_soa",
+        "gemm_f_a8s8_iq3xxs" => "gemm_f_a8s8_iq3xxs_soa",
+        "gemm_f_a8s8_q8" => "gemm_f_a8s8_q8_soa",
+        "gemm_f_a8s16_mxfp4" => "gemm_f_a8s16_mxfp4_soa",
+        "gemm_f_a8s16_iq3s" => "gemm_f_a8s16_iq3s_soa",
+        "gemm_f_a8s16_iq3xxs" => "gemm_f_a8s16_iq3xxs_soa",
+        "gemm_f_a8s16_q8" => "gemm_f_a8s16_q8_soa",
+        _ => name,
+    }
+}
+
+fn fast_gemv_soa_kernel(ty: GgmlType, rows: usize, cols: usize) -> Option<(&'static str, usize)> {
+    use GgmlType::*;
+    match ty {
+        Q6K if rows <= 4096 && cols <= 3072 => Some(("gemv_f_q6k_dn_soa", 64)),
+        Q6K => Some(("gemv_f_q6k_soa", 16)),
+        Q8_0 if rows >= 3072 && cols >= 1536 => Some(("gemv_f_q8_soa", 32)),
+        Q8_0 => Some(("gemv_f_q8_sm_soa", 8)),
+        _ => None,
+    }
+}
+
+fn fast_moe_gemv_soa_kernel(ty: GgmlType, cols: usize) -> Option<(&'static str, usize)> {
+    use GgmlType::*;
+    match ty {
+        MXFP4 if cols >= 2048 => Some(("moe_gemv_f_mxfp4_dn_soa", 32)),
+        MXFP4 => Some(("moe_gemv_f_mxfp4_soa", 16)),
+        IQ3S => Some(("moe_gemv_f_iq3s_soa", 2)),
+        IQ3XXS => Some(("moe_gemv_f_iq3xxs_soa", 4)),
+        _ => None,
+    }
+}
+
+fn fast_gemv_aligned(ty: GgmlType, ptr: u64) -> bool {
+    use GgmlType::*;
+    match ty {
+        F32 => (ptr & 15) == 0,
+        BF16 => (ptr & 7) == 0,
+        Q5K => (ptr & 3) == 0,
+        Q6K | Q8_0 => (ptr & 1) == 0,
+        _ => false,
+    }
+}
+
+fn fast_moe_gemv_aligned(ty: GgmlType, ptr: u64, stride: usize) -> bool {
+    use GgmlType::*;
+    match ty {
+        // With cols % 256 == 0, nb * 17 is a multiple of 8; 4-byte alignment guarantees sh == 0 on the last 4 bytes.
+        MXFP4 => (ptr & 3) == 0 && (stride & 3) == 0,
+        IQ3S | IQ3XXS => (ptr & 1) == 0 && (stride & 1) == 0,
+        _ => false,
+    }
+}
+
+fn fast_gemv_kernel(ty: GgmlType) -> Option<(&'static str, usize)> {
+    use GgmlType::*;
+    match ty {
+        Q6K => Some(("gemv_f_q6k", 4)), Q5K => Some(("gemv_f_q5k", 4)), Q8_0 => Some(("gemv_f_q8", 2)),
+        BF16 => Some(("gemv_f_bf16", 1)), F32 => Some(("gemv_f_f32", 1)),
+        _ => None,
+    }
+}
+
+fn fast_gemv_kernel_shape(ty: GgmlType, rows: usize, cols: usize, ptr: u64) -> Option<(&'static str, usize)> {
+    if ty == GgmlType::Q5K && (ptr & 15) == 0 { return Some(("gemv_f_q5k_u4", 32)); }
+    if ty == GgmlType::Q8_0 && rows >= 3072 && cols >= 3072 { return Some(("gemv_f_q8_big", 4)); }
+    fast_gemv_kernel(ty)
+}
+
+fn fast_moe_gemv_kernel(ty: GgmlType, cols: usize) -> Option<(&'static str, usize)> {
+    use GgmlType::*;
+    match ty {
+        MXFP4 if cols >= 2048 => Some(("moe_gemv_f_mxfp4_dn", 4)),
+        MXFP4 => Some(("moe_gemv_f_mxfp4", 4)),
+        IQ3S => Some(("moe_gemv_f_iq3s", 2)),
+        IQ3XXS => Some(("moe_gemv_f_iq3xxs", 2)),
+        _ => None,
     }
 }
 
@@ -1720,7 +2017,7 @@ impl Backend for Vk {
             let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
             // Inside `batch` the copy may overlap the dispatches after it; the batch ends with a barrier.
-            if !st.batch { self.0.barrier(cb, false); }
+            if !st.batch { self.0.barrier(cb, false); st.dirty_xfer = false; } else { st.dirty_xfer = true; }
             st.staged = (at + c.len()).next_multiple_of(256);
             st.cstaged = true;
             st.copied = (st.ops, st.copied.1 + c.len());
@@ -1753,7 +2050,7 @@ impl Backend for Vk {
         let (d, d_o) = st.find(dst.addr() + dst_off as u64, bytes)?;
         let cb = self.0.cb(&mut st)?;
         unsafe { self.0.dev.cmd_copy_buffer(cb, s, d, &[vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(bytes as u64)]) };
-        if !st.batch { self.0.barrier(cb, false); }
+        if !st.batch { self.0.barrier(cb, false); st.dirty_xfer = false; } else { st.dirty_xfer = true; }
         Ok(())
     }
 
@@ -2000,6 +2297,7 @@ impl Backend for Vk {
     }
     fn small_tile_bm(&self, nt: usize) -> Option<usize> { self.0.coop8.then(|| if nt <= 160 { 8 } else { 32 }) }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        let act = if w.soa { act | SOA_W } else { act };
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
     fn int8_gemm(&self, ty: GgmlType) -> bool { Vk::mmq(self, ty) }
@@ -2020,10 +2318,23 @@ impl Backend for Vk {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         if w.ty.float_x() {
+            if nt == 1 && (y_stride == 0 || y_stride == w.rows) && (x & 15) == 0 && fast_gemv_aligned(w.ty, w.ptr) && w.cols % 128 == 0 && self.fast_float_gemv(w.ty) {
+                if let Some((kname, rpw)) = fast_gemv_kernel(w.ty) {
+                    return self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &(w.rows as u32), &(w.cols as u32), &w.scale, &0.0f32]);
+                }
+            }
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
             let spec = [&spec[..], &[32 * wpb as u32]].concat();
             return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
+        }
+        if nt == 1 && (y_stride == 0 || y_stride == w.rows) && (x & 15) == 0 && fast_gemv_aligned(w.ty, w.ptr) && w.cols % 256 == 0 && self.fast_float_gemv(w.ty) {
+            if w.soa && (w.ptr & 15) == 0 && let Some((kname, rpw)) = fast_gemv_soa_kernel(w.ty, w.rows, w.cols) {
+                return self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &(w.rows as u32), &nc, &w.scale, &0.0f32]);
+            }
+            if let Some((kname, rpw)) = fast_gemv_kernel_shape(w.ty, w.rows, w.cols, w.ptr) {
+                return self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &(w.rows as u32), &nc, &w.scale, &0.0f32]);
+            }
         }
         let xq = if xq != 0 { xq } else {
             ensure!(nt * w.cols * 9 / 8 <= XQ, "gemv: {nt} x {} inputs do not fit the quantized-x buffer", w.cols);
@@ -2066,8 +2377,89 @@ impl Backend for Vk {
         };
         self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
+    fn fast_float_gemv(&self, ty: GgmlType) -> bool {
+        use GgmlType::*;
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var_os("STRATA_VK_NOFAST_GEMV").is_some());
+        self.0.coop8 && !self.0.wave64 && !off && matches!(ty, Q6K | Q5K | Q8_0 | BF16 | F32 | MXFP4 | IQ3S | IQ3XXS)
+    }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
         self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, k / xg.max(1))
+    }
+    fn gemv_relu(&self, w: &GpuTensor, x: u64, y: u64, lim: f32) -> anyhow::Result<()> {
+        let cols_ok = if w.ty.float_x() { w.cols % 128 == 0 } else { w.cols % 256 == 0 };
+        if (x & 15) == 0 && fast_gemv_aligned(w.ty, w.ptr) && cols_ok && self.fast_float_gemv(w.ty) {
+            if w.soa && !w.ty.float_x() && (w.ptr & 15) == 0 && let Some((kname, rpw)) = fast_gemv_soa_kernel(w.ty, w.rows, w.cols) {
+                let nc = gemv_cols(self.0.llama, w.ty, w.cols)?;
+                return self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &(w.rows as u32), &nc, &w.scale, &lim]);
+            }
+            if let Some((kname, rpw)) = fast_gemv_kernel_shape(w.ty, w.rows, w.cols, w.ptr) {
+                let nc = gemv_cols(self.0.llama, w.ty, w.cols)?;
+                return self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &(w.rows as u32), &nc, &w.scale, &lim]);
+            }
+        }
+        self.gemv(w, x, y)?;
+        if lim > 0.0 { self.relu_sqr(y, w.rows, lim)?; }
+        Ok(())
+    }
+    fn moe_gemv_unique(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
+        self.moe_gemv_unique_soa(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, false)
+    }
+    fn moe_gemv_unique_soa(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, soa: bool) -> anyhow::Result<()> {
+        if pair.is_none() && x_stride == cols && cols % 256 == 0 && (x & 15) == 0 && fast_moe_gemv_aligned(ty, w, stride) && xg > 0 && k % xg == 0 && self.fast_float_gemv(ty) {
+            if soa && (w & 15) == 0 && (stride & 15) == 0 && let Some((kname, rpw)) = fast_moe_gemv_soa_kernel(ty, cols) {
+                let ws = self.wspec(ty);
+                return self.run(kname, &ws, [rows.div_ceil(rpw), k, 1],
+                    &[&w, &ids, &x, &y, &(stride as u64), &(rows as u32), &(cols as u32), &(xg as u32), &0.0f32]);
+            }
+            if let Some((kname, rpw)) = fast_moe_gemv_kernel(ty, cols) {
+                let ws = self.wspec(ty);
+                return self.run(kname, &ws, [rows.div_ceil(rpw), k, 1],
+                    &[&w, &ids, &x, &y, &(stride as u64), &(rows as u32), &(cols as u32), &(xg as u32), &0.0f32]);
+            }
+        }
+        ensure!(!soa, "moe_gemv_unique_soa: unsupported SoA fallback for {ty:?} rows={rows} cols={cols}");
+        self.moe_gemv_nm(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, pair, xq, 1)
+    }
+    fn moe_gemv_unique_relu(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, lim: f32) -> anyhow::Result<()> {
+        self.moe_gemv_unique_relu_soa(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, lim, false)
+    }
+    fn moe_gemv_unique_relu_soa(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, lim: f32, soa: bool) -> anyhow::Result<()> {
+        if x_stride == cols && cols % 256 == 0 && (x & 15) == 0 && fast_moe_gemv_aligned(ty, w, stride) && xg > 0 && k % xg == 0 && self.fast_float_gemv(ty) {
+            if soa && (w & 15) == 0 && (stride & 15) == 0 && let Some((kname, rpw)) = fast_moe_gemv_soa_kernel(ty, cols) {
+                let ws = self.wspec(ty);
+                return self.run(kname, &ws, [rows.div_ceil(rpw), k, 1],
+                    &[&w, &ids, &x, &y, &(stride as u64), &(rows as u32), &(cols as u32), &(xg as u32), &lim]);
+            }
+            if let Some((kname, rpw)) = fast_moe_gemv_kernel(ty, cols) {
+                let ws = self.wspec(ty);
+                return self.run(kname, &ws, [rows.div_ceil(rpw), k, 1],
+                    &[&w, &ids, &x, &y, &(stride as u64), &(rows as u32), &(cols as u32), &(xg as u32), &lim]);
+            }
+        }
+        self.moe_gemv_unique_soa(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, None, 0, soa)?;
+        if lim > 0.0 { self.relu_sqr(y, k * rows, lim)?; }
+        Ok(())
+    }
+    fn supports_soa(&self) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var_os("STRATA_VK_NOSOA").is_some() || std::env::var_os("STRATA_VK_NOFAST_GEMV").is_some());
+        self.0.coop8 && !self.0.wave64 && !off
+    }
+    fn repack_soa(&self, ty: GgmlType, rows: usize, cols: usize, n_mats: usize, stride: usize, src: u64, dst: u64) -> anyhow::Result<()> {
+        use GgmlType::*;
+        ensure!(matches!(ty, Q6K | Q8_0 | MXFP4 | IQ3S | IQ3XXS), "repack_soa: unsupported type {ty:?}");
+        ensure!(cols.is_multiple_of(256), "repack_soa: cols {cols} must be a multiple of 256");
+        ensure!((dst & 15) == 0 && (stride & 15) == 0, "repack_soa: dst and stride must be 16-byte aligned");
+        let nb = cols / ty.block_elems();
+        let n_blocks = rows * nb;
+        ensure!(n_blocks * ty.block_bytes() == stride, "repack_soa: stride mismatch");
+        self.run("repack_soa", &self.wspec(ty), [n_blocks.div_ceil(256), n_mats, 1],
+            &[&src, &dst, &(stride as u64), &(n_blocks as u32), &(n_mats as u32)])
+    }
+    fn nemo_moe_combine_norm(&self, down: u64, wts: u64, rnorm: u64, y: u64, nl: usize, k: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(nl <= 1024, "nemo_moe_combine_norm: nl {nl} > 1024");
+        self.run("nemo_moe_combine_norm", &[], [1, 1, 1], &[&down, &wts, &rnorm, &y, &(nl as u32), &(k as u32), &eps])
     }
     fn dequant(&self, w: &GpuTensor, rows: usize, out: u64) -> anyhow::Result<()> {
         self.run("dequant", &self.wspec(w.ty), [rows, 1, 1], &[&w.ptr, &out, &gemv_cols(0, w.ty, w.cols)?, &w.scale])
@@ -2165,7 +2557,22 @@ impl Backend for Vk {
         self.run("nemo_read_batch", &[], [1, nt, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
     }
     fn nemo_write(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize) -> anyhow::Result<()> {
-        self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &(n as u32)])
+        self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &0u64, &(n as u32)])
+    }
+    fn nemo_wr(&self, x: u64, mix: u64, wr: u64, u: u64, u2: u64, rc: u64, nc: u64, oc: u64, rr: u64, nr: u64, or: u64, n: usize, eps: f32) -> anyhow::Result<()> {
+        if n <= 3072 && n.is_multiple_of(4) && (x & 15) == 0 && (u & 15) == 0 && (u2 & 15) == 0 && (oc & 15) == 0 && (or & 15) == 0 {
+            return self.run("nemo_wr", &[], [1, 1, 1], &[&x, &mix, &wr, &u, &u2, &rc, &nc, &oc, &rr, &nr, &or, &(n as u32), &eps]);
+        }
+        if u != 0 {
+            if u2 != 0 { self.nemo_write_add(x, mix, wr, u, u2, n)?; }
+            else { self.nemo_write(x, mix, wr, u, n)?; }
+        }
+        self.nemo_read(x, rc, nc, oc, n, eps)?;
+        if or != 0 { self.nemo_read(x, rr, nr, or, n, eps)?; }
+        Ok(())
+    }
+    fn nemo_write_add(&self, x: u64, mix: u64, wr: u64, u: u64, u2: u64, n: usize) -> anyhow::Result<()> {
+        self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &u2, &(n as u32)])
     }
     fn nemo_write_batch(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, nt: usize) -> anyhow::Result<()> {
         self.run("nemo_write_batch", &[], [n.div_ceil(256), nt, 1], &[&x, &mix, &wr, &u, &(n as u32)])
@@ -2173,6 +2580,11 @@ impl Backend for Vk {
     fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
         self.run("nemo_kv", &[], [1, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
+    }
+    fn nemo_kv_batch(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, nt: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256, "nemo_kv_batch: indexer width {id} is over 256");
+        if nt == 0 { return Ok(()); }
+        self.run("nemo_kv", &[], [nt, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
     }
     fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
@@ -2189,13 +2601,21 @@ impl Backend for Vk {
 
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
-        self.run("nemo_attn_chunk", &[], [nh, nt, 1], &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale])
+        let gx = if nh == 16 && hd == 256 && ((q | kc | vc | o) & 15) == 0 { 1 } else { nh };
+        self.run("nemo_attn_chunk", &[], [gx, nt, 1], &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale])
     }
     fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
                 h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk <= 128 && dv <= 64 && r <= 3, "nemo_gdp: shape {dk} x {dv} x {r} is over the kernel's limits");
         self.run("nemo_gdp", &[], [h, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &norm, &s, &o,
                  &(h as u32), &(dk as u32), &(dv as u32), &(r as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
+    }
+    fn nemo_gdp_conv(&self, qkv: u64, conv: u64, conv_w: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && r == 3 && dv <= 64 && (s & 15) == 0 && ch == h * (dk + r * (dk + dv)),
+            "nemo_gdp_conv: unsupported shape dk={dk} dv={dv} r={r} ch={ch}");
+        self.run("nemo_gdp_conv", &[], [h, 1, 1], &[&qkv, &conv, &conv_w, &al, &be, &gt, &dtb, &a, &norm, &s, &o,
+                 &(h as u32), &(dk as u32), &(dv as u32), &(r as u32), &(ch as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
     }
     fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
         self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), nt, 1], &[&qkv, &st, &w, &y, &(ch as u32), &(nt as u32), &(nn as u32), &0u32])
@@ -2206,7 +2626,7 @@ impl Backend for Vk {
     fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
-        self.run("nemo_gdp_scan", &[], [h, 1, 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
+        self.run("nemo_gdp_scan", &[], [h, dv.div_ceil(32), 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
