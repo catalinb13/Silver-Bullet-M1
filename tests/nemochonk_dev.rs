@@ -1112,3 +1112,111 @@ fn cuda_nemo_iq_matches_host_expert_rows() {
         }
     }
 }
+
+#[test]
+fn gemvn_soa_and_dflash_kernels_match_host() {
+    use rusting_strata::backend::GpuTensor;
+    use rusting_strata::quant::GgmlType;
+    for (_, gpu) in common::backends_except(&["cuda", "hip"]) {
+        let g: &dyn Backend = &*gpu;
+        if !g.supports_soa() { continue; }
+        let mut s = 42u64;
+        // 1. gemvn_f_soa (Q6_K, Q8_0), gemvn_f_q5k_u4 (Q5_K), gemvn_f32, gemvn_bf16
+        let (rows, cols) = (64usize, 512usize);
+        for ty in [GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q5K, GgmlType::F32, GgmlType::BF16] {
+            let raw = make_quant_bytes(ty, rows, cols, &mut s);
+            let wb = common::up(g, &raw);
+            let is_soa = matches!(ty, GgmlType::Q6K | GgmlType::Q8_0);
+            let wb_use = if is_soa {
+                let dst = g.alloc(raw.len()).unwrap();
+                g.repack_soa(ty, rows, cols, 1, raw.len(), wb.addr(), dst.addr()).unwrap();
+                dst
+            } else { wb };
+            let gt = GpuTensor::new(ty, rows, cols, wb_use).with_soa(is_soa);
+            for nt in [2usize, 4, 7, 8, 11] {
+                let x = rand(nt * cols, &mut s, 1.0);
+                let xb = common::up(g, &x);
+                let yb = g.zeros::<f32>(nt * rows).unwrap();
+                g.gemvn(&gt, xb.addr(), cols, yb.addr(), rows, nt).unwrap();
+                let got: Vec<f32> = common::down(g, &yb);
+                let mut want = Vec::with_capacity(nt * rows);
+                for t in 0..nt { want.extend(mat_ref_dot(ty, &raw, rows, cols, &x[t * cols..(t + 1) * cols])); }
+                let err = rel(&got, &want);
+                let tol = if matches!(ty, GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q5K) { 1e-3 } else { 1e-4 };
+                assert!(err < tol, "gemvn {ty:?} nt={nt} rel err {err:e}");
+            }
+        }
+        // 2. dflash_qknorm_rope (with and without RoPE) + dflash_attn (with and without SWA)
+        let (nh, nkv, hd, start, b_len, win, eps, theta) = (4usize, 2usize, 128usize, 6usize, 4usize, 5usize, 1e-6f32, 10000.0f32);
+        let qn = rand(hd, &mut s, 1.0);
+        let kn = rand(hd, &mut s, 1.0);
+        let (qnb, knb) = (common::up(g, &qn), common::up(g, &kn));
+        for do_rope in [true, false] {
+            for swa in [true, false] {
+                let ctx_k = rand(start * nkv * hd, &mut s, 1.0);
+                let ctx_v = rand(start * nkv * hd, &mut s, 1.0);
+                let mut q = rand(b_len * nh * hd, &mut s, 1.0);
+                let mut k = rand(b_len * nkv * hd, &mut s, 1.0);
+                let v = rand(b_len * nkv * hd, &mut s, 1.0);
+                let kcb = g.zeros::<f32>((start + b_len) * nkv * hd).unwrap();
+                let vcb = g.zeros::<f32>((start + b_len) * nkv * hd).unwrap();
+                g.put(&ctx_k, &kcb, 0).unwrap();
+                g.put(&ctx_v, &vcb, 0).unwrap();
+                let (qb, kb, vb) = (common::up(g, &q), common::up(g, &k), common::up(g, &v));
+                let ob = g.zeros::<f32>(b_len * nh * hd).unwrap();
+                g.dflash_qknorm_rope(qb.addr(), kb.addr(), vb.addr(), qnb.addr(), knb.addr(), kcb.addr(), vcb.addr(),
+                                     nh, nkv, hd, start, b_len, do_rope, eps, theta).unwrap();
+                let scale = 1.0 / (hd as f32).sqrt();
+                g.dflash_attn(qb.addr(), kcb.addr(), vcb.addr(), ob.addr(), nh, nkv, hd, start, b_len, win, swa, scale).unwrap();
+                let got_q: Vec<f32> = common::down(g, &qb);
+                let got_k: Vec<f32> = common::down(g, &kcb);
+                let got_o: Vec<f32> = common::down(g, &ob);
+                // CPU ref
+                let norm_rope = |vec: &mut [f32], w: &[f32], pos: usize| {
+                    let inv = 1.0 / (vec.iter().map(|x| x * x).sum::<f32>() / hd as f32 + eps).sqrt();
+                    for i in 0..hd { vec[i] *= inv * w[i]; }
+                    if do_rope {
+                        for i in 0..hd / 2 {
+                            let ang = pos as f32 * theta.powf(-2.0 * i as f32 / hd as f32);
+                            let (sn, cs) = ang.sin_cos();
+                            let (a, b) = (vec[i], vec[i + hd / 2]);
+                            vec[i] = a * cs - b * sn;
+                            vec[i + hd / 2] = a * sn + b * cs;
+                        }
+                    }
+                };
+                for t in 0..b_len {
+                    for h in 0..nh { norm_rope(&mut q[(t * nh + h) * hd..(t * nh + h + 1) * hd], &qn, start + t); }
+                    for h in 0..nkv { norm_rope(&mut k[(t * nkv + h) * hd..(t * nkv + h + 1) * hd], &kn, start + t); }
+                }
+                assert!(rel(&got_q, &q) < 1e-5, "dflash q norm/rope do_rope={do_rope} rel err {:e}", rel(&got_q, &q));
+                let mut full_k = ctx_k.clone(); full_k.extend_from_slice(&k);
+                let mut full_v = ctx_v.clone(); full_v.extend_from_slice(&v);
+                assert!(rel(&got_k, &full_k) < 1e-5, "dflash k norm/rope do_rope={do_rope} rel err {:e}", rel(&got_k, &full_k));
+                let mut want_o = vec![0f32; b_len * nh * hd];
+                let kv_dim = nkv * hd;
+                for t in 0..b_len {
+                    let lo = if swa { (start + t + 1).saturating_sub(win) } else { 0 };
+                    for qh in 0..nh {
+                        let kh = qh / (nh / nkv);
+                        let qv = &q[(t * nh + qh) * hd..(t * nh + qh + 1) * hd];
+                        let mut sc = vec![];
+                        let mut mx = f32::NEG_INFINITY;
+                        for pos in lo..start + b_len {
+                            let kv = &full_k[pos * kv_dim + kh * hd..pos * kv_dim + (kh + 1) * hd];
+                            let d: f32 = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
+                            mx = mx.max(d); sc.push(d);
+                        }
+                        let sum: f32 = sc.iter_mut().map(|x| { *x = (*x - mx).exp(); *x }).sum();
+                        let dst = &mut want_o[(t * nh + qh) * hd..(t * nh + qh + 1) * hd];
+                        for (i, &w) in sc.iter().enumerate() {
+                            let vv = &full_v[(lo + i) * kv_dim + kh * hd..(lo + i) * kv_dim + (kh + 1) * hd];
+                            for j in 0..hd { dst[j] += (w / sum) * vv[j]; }
+                        }
+                    }
+                }
+                assert!(rel(&got_o, &want_o) < 1e-5, "dflash attn swa={swa} do_rope={do_rope} rel err {:e}", rel(&got_o, &want_o));
+            }
+        }
+    }
+}

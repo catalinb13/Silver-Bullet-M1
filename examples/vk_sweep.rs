@@ -390,6 +390,42 @@ fn main() {
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }
             }
         }
+        "gemvn" => {
+            // gemvn <rows> <cols> <blk_bytes> <blk_elems> <scale_off> <nt> <iters> <spv:rpw[:label]>...
+            let rows: usize = args[2].parse().unwrap();
+            let cols: usize = args[3].parse().unwrap();
+            let bb: usize = args[4].parse().unwrap();
+            let be: usize = args[5].parse().unwrap();
+            let so: usize = args[6].parse().unwrap();
+            let nt: usize = args[7].parse().unwrap();
+            let iters: usize = args[8].parse().unwrap();
+            let rb = (cols / be) * bb;
+            let wb = rb * rows;
+            let wdata = make_bytes(wb, 12345, bb, so, false);
+            let xdata: Vec<f32> = (0..nt * cols).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+            let (_, _, wa, _) = ctx.alloc_host(wb, Some(&wdata));
+            let (_, _, xa, _) = ctx.alloc_host(nt * cols * 4, Some(unsafe { std::slice::from_raw_parts(xdata.as_ptr().cast(), nt * cols * 4) }));
+            let (_, _, ya, yp) = ctx.alloc_host(nt * rows * 4, None);
+            let mut pc = vec![];
+            push_u64(&mut pc, wa); push_u64(&mut pc, xa); push_u64(&mut pc, ya);
+            push_u32(&mut pc, rows as u32); push_u32(&mut pc, cols as u32);
+            push_u32(&mut pc, cols as u32); push_u32(&mut pc, rows as u32);
+            push_u32(&mut pc, nt as u32); push_f32(&mut pc, 1.0);
+            for spec in &args[9..] {
+                let mut it = spec.split(':');
+                let spv = it.next().unwrap();
+                let rpw: u32 = it.next().unwrap().parse().unwrap();
+                let label = it.next().unwrap_or(spv);
+                let pipe = ctx.load_pipe(spv, &[]);
+                let dt = ctx.run_timed(pipe, &pc, (rows as u32).div_ceil(rpw), 1, iters, 3);
+                let sum: f64 = if yp.is_null() { 0.0 } else {
+                    let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), nt * rows) };
+                    y.iter().map(|&v| v as f64).sum()
+                };
+                println!("{label:28} nt={nt:<2} {:6.1} us ({:5.1} GB/s w) sum={sum:.3}", dt * 1e6, wb as f64 / dt / 1e9);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
         _ => panic!("unknown mode {mode}"),
     }
 }

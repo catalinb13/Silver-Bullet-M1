@@ -793,7 +793,7 @@ pub fn is_dflash_config(cfg_path: &Path) -> bool {
     let Ok(s) = std::fs::read_to_string(cfg_path) else { return false };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { return false };
     v.get("dflash_config").is_some()
-        || v.get("architectures").and_then(|a| a.as_array()).is_some_and(|a| a.iter().any(|x| x.as_str() == Some("DFlashDraftModel")))
+        || v.get("architectures").and_then(|a| a.as_array()).is_some_and(|a| a.iter().any(|x| matches!(x.as_str(), Some("DFlashDraftModel" | "DFlash2DraftModel"))))
 }
 
 /// Convert a HuggingFace EAGLE3 `.safetensors` checkpoint + `config.json` into a GGUF v3 draft model.
@@ -961,6 +961,14 @@ pub fn convert_safetensors_dflash_to_gguf(
         Some(arr) if arr.len() >= n_layer as usize => arr[..n_layer as usize].iter().map(|v| u32::from(v.as_str() == Some("sliding_attention"))).collect(),
         _ => vec![0; n_layer as usize],
     };
+    let mut no_rope = vec![0u32; n_layer as usize];
+    if let Some(arr) = cfg.get("no_rope_layers").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(i) = v.as_u64() {
+                if (i as usize) < no_rope.len() { no_rope[i as usize] = 1; }
+            }
+        }
+    }
 
     let st_file = std::fs::File::open(st_path).with_context(|| format!("open {}", st_path.display()))?;
     let mmap = unsafe { Mmap::map(&st_file)? };
@@ -1055,12 +1063,20 @@ pub fn convert_safetensors_dflash_to_gguf(
     sw_payload.extend_from_slice(&(layer_swa.len() as u64).to_le_bytes());
     for &v in &layer_swa { sw_payload.extend_from_slice(&v.to_le_bytes()); }
     push_gguf_kv(&mut kvs, &mut nkv, "dflash.attention.sliding_window_pattern", GGUF_TYPE_ARRAY, &sw_payload);
+    if no_rope.iter().any(|&v| v != 0) {
+        let mut nr_payload = Vec::with_capacity(12 + no_rope.len() * 4);
+        nr_payload.extend_from_slice(&GGUF_TYPE_UINT32.to_le_bytes());
+        nr_payload.extend_from_slice(&(no_rope.len() as u64).to_le_bytes());
+        for &v in &no_rope { nr_payload.extend_from_slice(&v.to_le_bytes()); }
+        push_gguf_kv(&mut kvs, &mut nkv, "dflash.attention.no_rope_pattern", GGUF_TYPE_ARRAY, &nr_payload);
+    }
 
     write_gguf_file(out_gguf, &kvs, nkv, &prepared)?;
     crate::say!(
-        "converted DFlash safetensors -> {} ({:.1} MiB, layers={n_layer}, block={block_size}, mask={mask_token_id}, target_layers={target_layers:?}, heads={n_head}x{head_dim}, kv={n_head_kv}, ff={n_ff}, Q8_0)",
+        "converted DFlash safetensors -> {} ({:.1} MiB, layers={n_layer}, block={block_size}, mask={mask_token_id}, target_layers={target_layers:?}, no_rope={no_rope:?}, heads={n_head}x{head_dim}, kv={n_head_kv}, ff={n_ff}, {})",
         out_gguf.display(),
         std::fs::metadata(out_gguf).map(|m| m.len() as f64 / 1048576.0).unwrap_or(0.0),
+        if use_q4 { "Q4_0" } else { "Q8_0" },
     );
     Ok(())
 }

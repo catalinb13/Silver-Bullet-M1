@@ -64,6 +64,24 @@ struct Kv {
     sparse: Option<crate::deepseek::mat::dev::NemoSparse>,
 }
 
+pub struct VerifySnap {
+    cap: usize,
+    ch: usize,
+    state_len: usize,
+    prev_conv: Vec<Option<crate::backend::Buf>>,
+    snap_qkv: Vec<Option<crate::backend::Buf>>,
+    snap_st: Vec<Option<crate::backend::Buf>>,
+    cur_buf: crate::backend::Buf,
+    logits_buf: crate::backend::Buf,
+    taps_dev: crate::backend::Buf,
+    tap_tmp: crate::backend::Buf,
+    ones: crate::backend::Buf,
+}
+
+impl VerifySnap {
+    pub fn taps_addr(&self) -> u64 { self.taps_dev.addr() }
+}
+
 pub struct NemoModel<'a> {
     pub cfg: NemoConfig,
     tok_embd: Mat<'a>,
@@ -666,6 +684,148 @@ impl<'a> NemoModel<'a> {
 
     pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
 
+    pub fn embed_tok(&self, tok: u32, dst: &mut [f32]) { self.tok_embd.row_into(tok as usize, dst); }
+
+    pub fn out_w(&self) -> &Mat<'a> { &self.out_w }
+
+    pub fn has_dev_spec(&mut self) -> bool {
+        self.open_gdev();
+        !self.gdev.is_empty() && self.ndev.is_some()
+    }
+
+    pub fn init_verify_snap(&mut self, max_nt: usize, n_taps: usize) -> anyhow::Result<VerifySnap> {
+        use crate::deepseek::mat::dev;
+        self.open_gdev();
+        anyhow::ensure!(!self.gdev.is_empty() && self.ndev.is_some(), "nemochonk: GPU device path required for speculative verify");
+        let cfg = &self.cfg;
+        let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
+        let ch = h * (dk + r * (dk + dv));
+        let state_len = h * dv * dk;
+        let d_arc = dev::get().unwrap();
+        let d = d_arc.lock().unwrap();
+        let b = &*d.parts[0].be;
+        let mut prev_conv = Vec::with_capacity(cfg.n_layer);
+        let mut snap_qkv = Vec::with_capacity(cfg.n_layer);
+        let mut snap_st = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            if cfg.recurrent(il) {
+                prev_conv.push(Some(b.alloc(4 * 3 * ch)?));
+                snap_qkv.push(Some(b.alloc(4 * max_nt * ch)?));
+                snap_st.push(Some(b.alloc(4 * max_nt * state_len)?));
+            } else {
+                prev_conv.push(None);
+                snap_qkv.push(None);
+                snap_st.push(None);
+            }
+        }
+        let cur_buf = b.alloc(4 * max_nt * cfg.n_embd)?;
+        let logits_buf = b.alloc(4 * max_nt * cfg.n_vocab)?;
+        let taps_dev = b.alloc(4 * max_nt * n_taps * cfg.n_embd)?;
+        let tap_tmp = b.alloc(4 * max_nt * cfg.n_embd)?;
+        let ones = b.alloc(4 * cfg.n_embd)?;
+        b.put(&vec![1.0f32; cfg.n_embd], &ones, 0)?;
+        Ok(VerifySnap { cap: max_nt, ch, state_len, prev_conv, snap_qkv, snap_st, cur_buf, logits_buf, taps_dev, tap_tmp, ones })
+    }
+
+    pub fn prefill_with_taps(
+        &mut self,
+        toks: &[u32],
+        tap_layers: &[usize],
+        mut on_taps: impl FnMut(&crate::deepseek::mat::dev::Dev, u64, usize) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<f32>> {
+        use crate::deepseek::mat::dev;
+        self.open_gdev();
+        let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512).min(512).max(1);
+        let n = self.cfg.n_embd;
+        let n_taps = tap_layers.len();
+        let (taps_dev, tap_tmp, ones) = {
+            let d = dev::get().unwrap().lock().unwrap();
+            let b = &*d.parts[0].be;
+            let ones = b.alloc(4 * n)?;
+            b.put(&vec![1.0f32; n], &ones, 0)?;
+            (b.alloc(4 * chunk * n_taps * n)?, b.alloc(4 * chunk * n)?, ones)
+        };
+        let mut done = 0usize;
+        let mut out = vec![];
+        while done < toks.len() {
+            let nt = (toks.len() - done).min(chunk);
+            let last = done + nt == toks.len();
+            let p0 = self.toks.len();
+            self.toks.extend_from_slice(&toks[done..done + nt]);
+            self.rec_to_device();
+            let mut xs = Vec::with_capacity(nt * 3 * n);
+            for &t in &toks[done..done + nt] {
+                let mut emb = vec![0f32; n];
+                self.tok_embd.row_into(t as usize, &mut emb);
+                for _ in 0..3 { xs.extend_from_slice(&emb); }
+            }
+            let t0 = std::time::Instant::now();
+            out = self.forward_prefill_dev_ex(&xs, nt, p0, last, t0, None, Some((tap_layers, &taps_dev, &tap_tmp, &ones)), None);
+            {
+                let d = dev::get().unwrap().lock().unwrap();
+                on_taps(&d, taps_dev.addr(), nt)?;
+            }
+            done += nt;
+            if !last { crate::term::prefilled(nt); }
+        }
+        self.hold_experts();
+        Ok(out)
+    }
+
+    pub fn verify_block(&mut self, toks: &[u32], snap: &VerifySnap, tap_layers: &[usize]) -> anyhow::Result<usize> {
+        let nt = toks.len();
+        anyhow::ensure!(nt >= 1 && nt <= snap.cap, "verify_block: nt {nt} out of range 1..={}", snap.cap);
+        let p0 = self.toks.len();
+        anyhow::ensure!(p0 + nt <= super::dev::CTX, "verify_block: ctx overflow ({p0} + {nt} > {})", super::dev::CTX);
+        self.open_gdev();
+        self.rec_to_device();
+        self.toks.extend_from_slice(toks);
+        let n = self.cfg.n_embd;
+        let mut xs = Vec::with_capacity(nt * 3 * n);
+        for &t in toks {
+            let mut emb = vec![0f32; n];
+            self.tok_embd.row_into(t as usize, &mut emb);
+            for _ in 0..3 { xs.extend_from_slice(&emb); }
+        }
+        let t0 = std::time::Instant::now();
+        let _ = self.forward_prefill_dev_ex(
+            &xs, nt, p0, false, t0, Some(snap),
+            Some((tap_layers, &snap.taps_dev, &snap.tap_tmp, &snap.ones)),
+            Some((&snap.cur_buf, &snap.logits_buf)),
+        );
+        Ok(p0)
+    }
+
+    pub fn rollback_verify(&mut self, snap: &VerifySnap, p0: usize, accepted: usize) {
+        use crate::deepseek::mat::dev;
+        if let Some(d_arc) = dev::get() {
+            let d = d_arc.lock().unwrap();
+            for il in 0..self.cfg.n_layer {
+                if let (Some(g), Some(pc), Some(sq), Some(ss)) = (
+                    self.gdev.get(il).and_then(|x| x.as_ref()),
+                    snap.prev_conv[il].as_ref(),
+                    snap.snap_qkv[il].as_ref(),
+                    snap.snap_st[il].as_ref(),
+                ) {
+                    d.nemo_gdp_rollback(g, pc, sq, ss, snap.ch, snap.state_len, accepted)
+                        .expect("nemochonk: GDN rollback failed");
+                }
+            }
+        }
+        self.dev_rows = p0 + accepted;
+        self.toks.truncate(p0 + accepted);
+    }
+
+    pub fn read_verify_logits_topk(&self, snap: &VerifySnap, nt: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        d.parts[0].be.topk_rows(snap.logits_buf.addr(), self.cfg.n_vocab, nt, k)
+    }
+
+    pub fn read_verify_logits(&self, snap: &VerifySnap, nt: usize) -> anyhow::Result<Vec<f32>> {
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        d.parts[0].be.get::<f32>(&snap.logits_buf, 0, nt * self.cfg.n_vocab)
+    }
+
     /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
     /// `STRATA_NEMO_CHUNK` tokens (default 1024; a tensor dump takes the prompt whole).
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
@@ -797,6 +957,20 @@ impl<'a> NemoModel<'a> {
     /// (batched stream read/write, GDN chunk and dense FFN; MoE FFN uses the shared GPU writer); attention layers run on
     /// the host from one download/upload of the streams so their host K/V cache stays authoritative.
     fn forward_prefill_dev(&mut self, xs0: &[f32], nt: usize, p0: usize, want: bool, t0: std::time::Instant) -> Vec<f32> {
+        self.forward_prefill_dev_ex(xs0, nt, p0, want, t0, None, None, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prefill_dev_ex(
+        &mut self,
+        xs0: &[f32],
+        nt: usize,
+        p0: usize,
+        want: bool,
+        t0: std::time::Instant,
+        snap: Option<&VerifySnap>,
+        tap_cfg: Option<(&[usize], &crate::backend::Buf, &crate::backend::Buf, &crate::backend::Buf)>,
+        batch_head: Option<(&crate::backend::Buf, &crate::backend::Buf)>,
+    ) -> Vec<f32> {
         use crate::deepseek::mat::dev;
         let lock = || dev::get().unwrap().lock().unwrap();
         let dev_attn = p0 + nt <= super::dev::CTX && std::env::var_os("STRATA_NEMO_NO_DEV_ATTN").is_none()
@@ -845,8 +1019,14 @@ impl<'a> NemoModel<'a> {
                         b.nemo_read_batch(xs_dev.addr(), rw.addr(), rn.addr(), routed_dev.addr(), n, eps, nt).expect("nemochonk: prefill route input");
                     }
                     let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
-                    d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min)
-                        .expect("nemochonk: prefill recurrent chunk");
+                    if let Some(vs) = snap {
+                        d.nemo_gdp_chunk_snap_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min,
+                            vs.prev_conv[il].as_ref().unwrap(), vs.snap_qkv[il].as_ref().unwrap(), vs.snap_st[il].as_ref().unwrap())
+                            .expect("nemochonk: verify recurrent chunk");
+                    } else {
+                        d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min)
+                            .expect("nemochonk: prefill recurrent chunk");
+                    }
                     b.nemo_write_batch(xs_dev.addr(), nl.attn_hc.mix(), nl.attn_hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill mixer write");
                     if let Some((_, _, ffn)) = &self.layers[il].ffn {
                         let fdev = nl.ffn.as_ref().expect("nemochonk: device FFN weights");
@@ -1004,9 +1184,83 @@ impl<'a> NemoModel<'a> {
                     b.nemo_write_batch(xs_dev.addr(), fdev.hc.mix(), fdev.hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill FFN write");
                 }
             }
+            if let Some((tap_layers, taps_dev, tap_tmp, ones_buf)) = tap_cfg {
+                if let Some(ti) = tap_layers.iter().position(|&l| l == il) {
+                    let tap_mode: usize = std::env::var("STRATA_NEMO_TAP_MODE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let d = lock();
+                    let b = &*d.parts[0].be;
+                    let nd = self.ndev.as_ref().unwrap();
+                    let n_taps = tap_layers.len();
+                    if matches!(tap_mode, 2 | 5 | 6 | 7 | 9 | 10 | 11 | 12 | 13 | 15 | 16) {
+                        // Unnormed weighted sum / mean / single-stream (bring-up diagnostic only).
+                        if tap_mode == 13 && il == cfg.n_layer - 1 {
+                            b.nemo_read_batch(xs_dev.addr(), nd.head_read.addr(), nd.out_norm.addr(), tap_tmp.addr(), n, eps, nt).expect("tap read");
+                        } else {
+                            let xsh = b.get::<f32>(&xs_dev, 0, nt * 3 * n).expect("tap readback");
+                            let rw: [f32; 3] = match tap_mode {
+                                5 => [1.0 / 3.0; 3],
+                                9 => [1.0; 3],
+                                10 => [1.0, 0.0, 0.0],
+                                11 => [0.0, 1.0, 0.0],
+                                12 => [0.0, 0.0, 1.0],
+                                6 => { let v = b.get::<f32>(&nd.layers[il].attn_hc.0, 0, 3).expect("rw"); [v[0], v[1], v[2]] }
+                                7 => { let v = b.get::<f32>(&nd.head_read, 0, 3).expect("hr"); [v[0], v[1], v[2]] }
+                                15 => {
+                                    let v = if il + 1 < cfg.n_layer { b.get::<f32>(&nd.layers[il + 1].attn_hc.0, 3, 3).expect("ww") } else { b.get::<f32>(&nd.head_read, 0, 3).expect("hr") };
+                                    [v[0], v[1], v[2]]
+                                }
+                                16 => {
+                                    let v = if let Some(f) = &nd.layers[il].ffn { b.get::<f32>(&f.hc.0, 0, 3).expect("fr") } else { b.get::<f32>(&nd.head_read, 0, 3).expect("hr") };
+                                    [v[0], v[1], v[2]]
+                                }
+                                _ if il + 1 < cfg.n_layer => { let v = b.get::<f32>(&nd.layers[il + 1].attn_hc.0, 0, 3).expect("rw"); [v[0], v[1], v[2]] }
+                                _ => { let v = b.get::<f32>(&nd.head_read, 0, 3).expect("hr"); [v[0], v[1], v[2]] }
+                            };
+                            let mut out_t = vec![0f32; nt * n];
+                            for t in 0..nt {
+                                for c in 0..n {
+                                    out_t[t * n + c] = rw[0] * xsh[(t * 3) * n + c] + rw[1] * xsh[(t * 3 + 1) * n + c] + rw[2] * xsh[(t * 3 + 2) * n + c];
+                                }
+                            }
+                            b.put(&out_t, tap_tmp, 0).expect("tap upload");
+                        }
+                    } else if tap_mode == 4 {
+                        let xsh = b.get::<f32>(&xs_dev, 0, nt * 3 * n).expect("tap readback");
+                        let mut out_t = vec![0f32; nt * n];
+                        for t in 0..nt {
+                            let mut s2 = 0.0f32;
+                            for c in 0..n {
+                                let v = (xsh[(t * 3) * n + c] + xsh[(t * 3 + 1) * n + c] + xsh[(t * 3 + 2) * n + c]) * (1.0 / 3.0);
+                                out_t[t * n + c] = v;
+                                s2 += v * v;
+                            }
+                            let inv = 1.0 / (s2 / n as f32 + eps).sqrt();
+                            for c in 0..n { out_t[t * n + c] *= inv; }
+                        }
+                        b.put(&out_t, tap_tmp, 0).expect("tap upload");
+                    } else {
+                        let (ra, na) = match tap_mode {
+                            1 if il + 1 < cfg.n_layer => (nd.layers[il + 1].attn_hc.read(), ones_buf.addr()),
+                            1 => (nd.head_read.addr(), ones_buf.addr()),
+                            3 => (nd.layers[il].attn_hc.read(), nd.layers[il].attn_norm.addr()),
+                            8 => (nd.head_read.addr(), nd.out_norm.addr()),
+                            14 => (nd.head_read.addr(), ones_buf.addr()),
+                            _ if il + 1 < cfg.n_layer => (nd.layers[il + 1].attn_hc.read(), nd.layers[il + 1].attn_norm.addr()),
+                            _ => (nd.head_read.addr(), nd.out_norm.addr()),
+                        };
+                        b.nemo_read_batch(xs_dev.addr(), ra, na, tap_tmp.addr(), n, eps, nt).expect("nemochonk: dflash tap read");
+                    }
+                    b.dflash_capture(tap_tmp, taps_dev, tap_tmp, tap_tmp, n, 0, nt, ti, n_taps).expect("nemochonk: dflash tap scatter");
+                }
+            }
         }
         if dev_attn {
             self.dev_rows = p0 + nt;
+        }
+        if let Some((cur_buf, logits_buf)) = batch_head {
+            let d = lock();
+            self.ndev.as_ref().unwrap().head_batch_dev(&d, xs_dev.addr(), cur_buf, logits_buf, &self.out_w, nt, eps)
+                .expect("nemochonk: verify batch head");
         }
         let logits = if want {
             let dev_logits = if !self.dumping() {

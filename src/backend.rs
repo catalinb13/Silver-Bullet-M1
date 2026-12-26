@@ -618,6 +618,12 @@ pub trait Backend: Send {
                      _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
     }
+    /// Same as `nemo_gdp_scan`, also writing the post-token state after every token `t` into `snap_st` (`[nt, h*dv*dk]`).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_scan_snap(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _snap_st: u64,
+                          _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp_scan_snap not implemented", self.name())
+    }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
@@ -917,6 +923,18 @@ pub trait Backend: Send {
     }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
+    /// DFlash2 per-head RMSNorm + optional NeoX RoPE, writing K/V straight into the draft cache at `pos0..pos0+b_len`.
+    #[allow(clippy::too_many_arguments)]
+    fn dflash_qknorm_rope(&self, _q: u64, _k: u64, _v: u64, _qn: u64, _kn: u64, _kc: u64, _vc: u64,
+                          _nh: usize, _nkv: usize, _hd: usize, _pos0: usize, _b_len: usize, _do_rope: bool, _eps: f32, _theta: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: dflash_qknorm_rope not implemented", self.name())
+    }
+    /// DFlash2 bidirectional GQA sliding-window attention over `[lo..start+b_len)`.
+    #[allow(clippy::too_many_arguments)]
+    fn dflash_attn(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _nh: usize, _nkv: usize, _hd: usize,
+                   _start: usize, _b_len: usize, _win: usize, _swa: bool, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: dflash_attn not implemented", self.name())
+    }
     /// `qg` 0: no output gate.
     fn attn_prefill(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, 0, 0, 0, 0)

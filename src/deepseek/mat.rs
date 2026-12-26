@@ -128,6 +128,10 @@ pub(crate) mod dev {
 
     /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`).
     pub struct NemoGdp { conv_w: Buf, a: Buf, dtb: Buf, norm: Buf, conv: Buf, state: Buf, work: Buf }
+    impl NemoGdp {
+        pub fn conv_buf(&self) -> &Buf { &self.conv }
+        pub fn state_buf(&self) -> &Buf { &self.state }
+    }
     #[derive(Default)]
     pub struct Dev {
         pub(crate) parts: Vec<Part>,
@@ -2841,6 +2845,17 @@ pub(crate) mod dev {
         /// device: six projections, conv, delta-net scan and output projection, queued with no host copies.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_chunk_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>) -> Option<()> {
+            self.nemo_gdp_chunk_dev_ex(g, ms, o, x, y, nt, h, dk, dv, r, eps, dmin, None)
+        }
+        /// Same as `nemo_gdp_chunk_dev`, also saving pre-step conv state, raw `qkv`, and per-token delta-net state for rollback.
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_gdp_chunk_snap_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>,
+                                       prev_conv: &Buf, snap_qkv: &Buf, snap_st: &Buf) -> Option<()> {
+            self.nemo_gdp_chunk_dev_ex(g, ms, o, x, y, nt, h, dk, dv, r, eps, dmin, Some((prev_conv, snap_qkv, snap_st)))
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn nemo_gdp_chunk_dev_ex(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>,
+                                 snap: Option<(&Buf, &Buf, &Buf)>) -> Option<()> {
             let p = self.parts.first()?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
@@ -2850,7 +2865,8 @@ pub(crate) mod dev {
             let total: usize = sizes.iter().map(|s| s * nt).sum();
             let mut sc = self.nemo_scratch.lock().unwrap();
             if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
-            let base = sc.as_ref()?.addr();
+            let sc_buf = sc.as_ref()?;
+            let base = sc_buf.addr();
             let mut at = [0u64; 6];
             let mut off = 0u64;
             for (i, s) in sizes.iter().enumerate() { at[i] = base + 4 * off; off += (s * nt) as u64; }
@@ -2864,12 +2880,33 @@ pub(crate) mod dev {
                 Ok(())
             }).ok()?;
             p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
+            if let Some((prev_conv, snap_qkv, _)) = snap {
+                p.be.dtod(&g.conv, 0, prev_conv, 0, 4 * 3 * ch).ok()?;
+                p.be.dtod(sc_buf, 0, snap_qkv, 0, 4 * nt * ch).ok()?;
+            }
             p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
-            p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            if let Some((_, _, snap_st)) = snap {
+                p.be.nemo_gdp_scan_snap(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snap_st.addr(),
+                                        h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            } else {
+                p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd,
+                                   h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            }
             let rr = if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt) } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0) };
             rr.ok()?;
             drop(owned);
             drop(sc);
+            Some(())
+        }
+        /// Roll back one recurrent layer's conv and delta-net state to the end of token `accepted - 1` (`1 <= accepted <= nt`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_gdp_rollback(&self, g: &NemoGdp, prev_conv: &Buf, snap_qkv: &Buf, snap_st: &Buf,
+                                 ch: usize, state_len: usize, accepted: usize) -> Option<()> {
+            let p = self.parts.first()?;
+            if accepted == 0 { return None; }
+            p.be.dtod(prev_conv, 0, &g.conv, 0, 4 * 3 * ch).ok()?;
+            p.be.nemo_conv_state(snap_qkv.addr(), g.conv.addr(), ch, accepted).ok()?;
+            p.be.dtod(snap_st, (accepted - 1) * 4 * state_len, &g.state, 0, 4 * state_len).ok()?;
             Some(())
         }
         /// NemoChonk attention layer on a chunk of `nt` tokens, all on device: q/k/v/idx_k projections from `x`,

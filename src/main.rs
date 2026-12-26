@@ -1364,8 +1364,8 @@ impl Engine {
             }
             return;
         }
-        // Muse Glimmer drafts with its bundled DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
-        if arch == rusting_strata::muse_glimmer::ARCH {
+        // Muse Glimmer and NemoChonk draft with a DFlash2 file (`--draft-model`); they have no MTP head or n-grams.
+        if arch == rusting_strata::muse_glimmer::ARCH || arch == rusting_strata::nemochonk::ARCH {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
             if self.spec_type != "none" { say!("warning: '{arch}' models do not support --spec-type: ignored"); }
             return;
@@ -3166,8 +3166,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
+                let draft = open_mtp_gguf(engine.draft_model.as_deref())?;
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler());
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), draft.as_ref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");

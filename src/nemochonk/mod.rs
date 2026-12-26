@@ -7,6 +7,7 @@
 //! one decode token on the GPU with the streams, the recurrent and attention layers resident (`dev.rs`).
 pub mod chat;
 mod dev;
+pub mod dflash;
 pub mod forward;
 
 use crate::gguf::Gguf;

@@ -1,0 +1,64 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// Bidirectional GQA sliding-window attention for DFlash2 (f32 KV cache contiguous over [0..start+b_len)).
+// Grid: [nh, b_len, 1]. Each workgroup handles one (query head, block position).
+layout(push_constant) uniform P {
+    F32 q; F32 kc; F32 vc; F32 o;
+    uint nh; uint nkv; uint hd; uint start; uint b_len; uint win; uint swa; float scale;
+} p;
+shared float sq[256];
+shared float red[4];
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = p.hd;
+    uint kh = qh / (p.nh / p.nkv);
+    uint kv_dim = p.nkv * hd;
+    uint qa = (t * p.nh + qh) * hd;
+    for (uint i = tid; i < hd; i += 128u) sq[i] = p.q.v[qa + i];
+    barrier();
+    uint lo = (p.swa != 0u && p.start + t + 1u > p.win) ? (p.start + t + 1u - p.win) : 0u;
+    uint hi = p.start + p.b_len;
+    float acc = 0.0;
+    float m = -3.0e38, l = 0.0;
+    // Exact online softmax: each thread owns d = tid (for hd == 128, 1 elem/thread!).
+    float d_acc = 0.0;
+    uint warp = tid >> 5u, lane = tid & 31u;
+    for (uint pos = lo; pos < hi; pos++) {
+        uint kbase = pos * kv_dim + kh * hd;
+        float part = 0.0;
+        for (uint i = tid; i < hd; i += 128u) part += sq[i] * p.kc.v[kbase + i];
+        for (uint o = 16u; o > 0u; o >>= 1u) part += subgroupShuffleXor(part, o);
+        if (lane == 0u) red[warp] = part;
+        barrier();
+        float s = (red[0] + red[1] + red[2] + red[3]) * p.scale;
+        float m_new = max(m, s);
+        float alpha = (pos == lo) ? 0.0 : exp2((m - m_new) * 1.4426950408889634);
+        float pr = exp2((s - m_new) * 1.4426950408889634);
+        m = m_new;
+        l = fma(l, alpha, pr);
+        if (tid < hd) d_acc = fma(d_acc, alpha, pr * p.vc.v[kbase + tid]);
+        barrier();
+    }
+    if (tid < hd) p.o.v[qa + tid] = d_acc / l;
+    if (hd > 128u) {
+        // Fallback loop for hd > 128 (unused for NemoChonk DFlash2 hd=128).
+        for (uint d = 128u + tid; d < hd; d += 128u) {
+            float o2 = 0.0, m2 = -3.0e38, l2 = 0.0;
+            for (uint pos = lo; pos < hi; pos++) {
+                uint kbase = pos * kv_dim + kh * hd;
+                float part = 0.0;
+                for (uint i = 0u; i < hd; i++) part += sq[i] * p.kc.v[kbase + i];
+                float s = part * p.scale;
+                float mn = max(m2, s);
+                float a = (pos == lo) ? 0.0 : exp2((m2 - mn) * 1.4426950408889634);
+                float pr = exp2((s - mn) * 1.4426950408889634);
+                m2 = mn; l2 = fma(l2, a, pr);
+                o2 = fma(o2, a, pr * p.vc.v[kbase + d]);
+            }
+            p.o.v[qa + d] = o2 / l2;
+        }
+    }
+}

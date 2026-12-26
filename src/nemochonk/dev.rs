@@ -254,6 +254,23 @@ impl NemoDev {
         self.head_from(d, Self::a(&self.xs), out_w, eps)
     }
 
+    /// Batched head for verify: runs `nemo_read_batch` on `xs_addr` (`nt` tokens) into `cur_buf` and `gemvn`/`gemm_dense`
+    /// on `out_w` into `logits_buf` (`[nt, out_w.rows]`), zero host copies.
+    pub fn head_batch_dev(&self, d: &Dev, xs_addr: u64, cur_buf: &Buf, logits_buf: &Buf, out_w: &Mat, nt: usize, eps: f32) -> Option<()> {
+        if !resident(d, &[out_w]) || nt == 0 { return None; }
+        let p = &d.parts[0];
+        let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
+        p.be.nemo_read_batch(xs_addr, Self::a(&self.head_read), Self::a(&self.out_norm), cur_buf.addr(), self.n, eps, nt).ok()?;
+        let r = if nt <= 16 {
+            p.be.gemvn(&ts[0], cur_buf.addr(), out_w.cols, logits_buf.addr(), out_w.rows, nt)
+        } else {
+            p.be.gemm_dense(&ts[0], nt, cur_buf.addr(), out_w.cols, logits_buf.addr(), out_w.rows, 0)
+        };
+        r.ok()?;
+        drop(owned);
+        Some(())
+    }
+
     /// Rows `0..rows` of layer `il`'s caches: K, V, indexer keys.
     pub fn kv_down(&self, d: &Dev, il: usize, rows: usize, dims: AttnDims) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         let kv = self.layers[il].kv.as_ref()?;

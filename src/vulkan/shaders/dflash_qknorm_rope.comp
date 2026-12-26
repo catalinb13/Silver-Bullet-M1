@@ -1,0 +1,54 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// Per-head RMSNorm + optional NeoX RoPE for DFlash2, writing K/V straight into the draft cache.
+// Grid: [n_head_q + n_head_kv, b_len, 1] (when q == 0, grid [n_head_kv, b_len, 1] commits K/V only).
+layout(push_constant) uniform P {
+    F32 q; F32 k; F32 v; F32 qn; F32 kn; F32 kc; F32 vc;
+    uint nh; uint nkv; uint hd; uint pos0; uint do_rope; float eps; float theta;
+} p;
+shared float red[4];
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = p.hd;
+    uint half_ = hd >> 1u;
+    bool is_q = uint64_t(p.q) != 0ul && h < p.nh;
+    F32 src = is_q ? p.q : p.k;
+    F32 wn  = is_q ? p.qn : p.kn;
+    uint hh = is_q ? h : (uint64_t(p.q) != 0ul ? h - p.nh : h);
+    uint nh_src = is_q ? p.nh : p.nkv;
+    uint sbase = (t * nh_src + hh) * hd;
+    float s = 0.0;
+    for (uint i = tid; i < hd; i += 128u) { float x = src.v[sbase + i]; s += x * x; }
+    for (uint o = 16u; o > 0u; o >>= 1u) s += subgroupShuffleXor(s, o);
+    if ((tid & 31u) == 0u) red[tid >> 5u] = s;
+    barrier();
+    float tot = red[0] + red[1] + red[2] + red[3];
+    float sc = inversesqrt(tot / float(hd) + p.eps);
+    float pos = float(p.pos0 + t);
+    uint dbase = ((p.pos0 + t) * p.nkv + hh) * hd;
+    if (p.do_rope != 0u) {
+        for (uint i = tid; i < half_; i += 128u) {
+            float a = src.v[sbase + i] * sc * wn.v[i];
+            float b = src.v[sbase + i + half_] * sc * wn.v[i + half_];
+            float freq = pow(p.theta, -2.0 * float(i) / float(hd));
+            float ang = pos * freq;
+            float sn = sin(ang), cs = cos(ang);
+            float r0 = a * cs - b * sn;
+            float r1 = a * sn + b * cs;
+            if (is_q) { src.v[sbase + i] = r0; src.v[sbase + i + half_] = r1; }
+            else {
+                p.kc.v[dbase + i] = r0; p.kc.v[dbase + i + half_] = r1;
+                p.vc.v[dbase + i] = p.v.v[sbase + i]; p.vc.v[dbase + i + half_] = p.v.v[sbase + i + half_];
+            }
+        }
+    } else {
+        for (uint i = tid; i < hd; i += 128u) {
+            float r = src.v[sbase + i] * sc * wn.v[i];
+            if (is_q) src.v[sbase + i] = r;
+            else { p.kc.v[dbase + i] = r; p.vc.v[dbase + i] = p.v.v[sbase + i]; }
+        }
+    }
+}

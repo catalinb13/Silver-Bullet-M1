@@ -270,8 +270,166 @@ fn show(s: &str) -> bool {
     std::io::stdout().flush().is_ok()
 }
 
+/// Speculative decode loop using NemoChonk's GPU DFlash2 drafter (`df`).
+/// Preserves exact lossless output: greedy argmax at `temp <= 0`, Leviathan residual rejection sampling at `temp > 0`.
+#[allow(clippy::too_many_arguments)]
+fn spec_decode(
+    m: &mut NemoModel,
+    df: &mut super::dflash::NemoDFlash,
+    snap: &super::forward::VerifySnap,
+    tok: &Tokenizer,
+    smp: &mut Sampler,
+    steer: &mut Steer,
+    mut logits: Vec<f32>,
+    n: usize,
+    mut piece: impl FnMut(Part, &str) -> bool,
+) -> Result<(Vec<u32>, bool)> {
+    use crate::deepseek::mat::dev;
+    let eos = tok.eos_ids();
+    let (mut parts, mut out) = (Parts::new(tok), Vec::new());
+    if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
+    think_or_grammar(smp, tok, steer.think_open);
+    let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
+    let prof = std::env::var_os("STRATA_DFLASH_PROF").is_some();
+    let (mut rounds, mut tot_draft, mut tot_acc) = (0usize, 0usize, 0usize);
+    let (mut t_draft, mut t_verify, mut t_rb, mut t_commit) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+
+    let mut next = match steer.next(0, parts.part, &mut logits) {
+        Some(t) => { smp.note(t as usize); t }
+        None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+    };
+    let mut i = 0usize;
+    let d_arc = dev::get().context("dflash: GPU device missing")?;
+    let pure_greedy = smp.temp <= 0.0 && smp.presence == 0.0 && smp.frequency == 0.0
+        && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
+    let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
+        && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
+
+    let mut eof = false;
+    let mut stopped = false;
+    while i < n {
+        if eos.contains(&next) { eof = true; break; }
+        out.push(next);
+        crate::term::decoded(1);
+        let was = parts.part;
+        if !parts.push(tok, next, &mut piece) { break; }
+        steer.took(next, was, parts.part, smp);
+        i += 1;
+        if i >= n { break; }
+
+        let room = df.kv_cap.min(super::dev::CTX).saturating_sub(m.toks.len() + 1);
+        let k_eff = (blk - 1).min(n - i).min(room);
+        if k_eff == 0 || !can_spec {
+            logits = m.step(next);
+            next = match steer.next(i, parts.part, &mut logits) {
+                Some(t) => { smp.note(t as usize); t }
+                None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+            };
+            continue;
+        }
+
+        let t0 = std::time::Instant::now();
+        let (draft, _qdists) = {
+            let d = d_arc.lock().unwrap();
+            df.draft_block(&d, next, k_eff, |t, dst| m.embed_tok(t, dst), m.out_w(), smp)?
+        };
+        t_draft += t0.elapsed().as_secs_f64();
+
+        let mut vtoks = Vec::with_capacity(k_eff + 1);
+        vtoks.push(next);
+        vtoks.extend_from_slice(&draft);
+        let t1 = std::time::Instant::now();
+        let p0 = m.verify_block(&vtoks, snap, &df.target_layers)?;
+        let (n_match, corr) = if pure_greedy {
+            let top1 = m.read_verify_logits_topk(snap, vtoks.len(), 1)?
+                .context("nemochonk verify: topk_rows returned None")?;
+            let mut matched = 0usize;
+            let mut c = top1[0].0;
+            for j in 0..k_eff {
+                let want = top1[j].0;
+                if want == draft[j] {
+                    matched += 1;
+                    c = top1[j + 1].0;
+                } else {
+                    c = want;
+                    break;
+                }
+            }
+            (matched, c)
+        } else {
+            let full = m.read_verify_logits(snap, vtoks.len())?;
+            let nv = m.cfg.n_vocab;
+            let mut matched = 0usize;
+            let mut c = 0u32;
+            for j in 0..k_eff {
+                let row = &full[j * nv..(j + 1) * nv];
+                let d_tok = draft[j];
+                if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
+                    match smp.accept_dist(row, d_tok as usize, q_row)? {
+                        None => { matched += 1; }
+                        Some(alt) => { c = alt as u32; break; }
+                    }
+                } else {
+                    let pick = smp.pick(row)? as u32;
+                    if pick == d_tok { matched += 1; } else { c = pick; break; }
+                }
+            }
+            if matched == k_eff {
+                c = smp.pick(&full[k_eff * nv..(k_eff + 1) * nv])? as u32;
+            }
+            (matched, c)
+        };
+        t_verify += t1.elapsed().as_secs_f64();
+
+        let accepted = n_match + 1;
+        let t2 = std::time::Instant::now();
+        m.rollback_verify(snap, p0, accepted);
+        t_rb += t2.elapsed().as_secs_f64();
+
+        let t3 = std::time::Instant::now();
+        {
+            let d = d_arc.lock().unwrap();
+            df.commit_ctx_dev(&d, snap.taps_addr(), accepted)?;
+        }
+        t_commit += t3.elapsed().as_secs_f64();
+
+        rounds += 1;
+        tot_draft += k_eff;
+        tot_acc += n_match;
+        if std::env::var_os("STRATA_DFLASH_TRACE").is_some() && rounds <= 8 {
+            crate::say!("  round {rounds}: anchor={next:?} draft={draft:?} matched={n_match}/{k_eff} corr={corr:?}");
+        }
+
+        for &dt in &draft[..n_match] {
+            if eos.contains(&dt) { eof = true; break; }
+            out.push(dt);
+            crate::term::decoded(1);
+            let was = parts.part;
+            if !parts.push(tok, dt, &mut piece) { stopped = true; break; }
+            steer.took(dt, was, parts.part, smp);
+            i += 1;
+        }
+        if eof || stopped { break; }
+        next = corr;
+    }
+    if prof && rounds > 0 {
+        let tot_ms = (t_draft + t_verify + t_rb + t_commit) * 1e3;
+        crate::say!(
+            "dflash2: {} rounds, avg_acc={:.2} tok/rd (accepted {tot_acc}/{tot_draft} drafts, {:.1}%), blk={blk}, draft={:.1}ms ({:.2}ms/rd), verify={:.1}ms ({:.2}ms/rd), rollback={:.1}ms, commit={:.1}ms, total={:.1}ms ({:.2} tok/s)",
+            rounds,
+            (tot_acc + rounds) as f64 / rounds as f64,
+            100.0 * tot_acc as f64 / tot_draft.max(1) as f64,
+            t_draft * 1e3, t_draft * 1e3 / rounds as f64,
+            t_verify * 1e3, t_verify * 1e3 / rounds as f64,
+            t_rb * 1e3, t_commit * 1e3, tot_ms,
+            out.len() as f64 / (tot_ms * 1e-3).max(1e-9),
+        );
+    }
+    Ok((out, eof))
+}
+
 /// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
-pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()> {
+pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Option<&Gguf>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = NemoModel::new(g)?;
@@ -279,9 +437,20 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
-    let logits = m.prefill(&ids);
-    // A raw prompt: the text of every part is printed, the marker tokens ([THINK] first, [/THINK], [TOOL_CALLS]) are not.
-    let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+    let out = if let Some(dg) = draft {
+        let kv_cap = super::dev::CTX.min(max_ctx);
+        let mut df = super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, kv_cap)?;
+        let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
+        let snap = m.init_verify_snap(blk, df.target_layers.len())?;
+        let taps = df.target_layers.clone();
+        let logits = m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_ctx_dev(d, addr, nt))?;
+        let (out, _) = spec_decode(&mut m, &mut df, &snap, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
+        out
+    } else {
+        let logits = m.prefill(&ids);
+        let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+        out
+    };
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
     println!();
     Ok(())
