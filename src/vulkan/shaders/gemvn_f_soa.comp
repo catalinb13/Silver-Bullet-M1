@@ -58,8 +58,12 @@ void main() {
     uint xs4 = p.xs >> 2u;
     int s_sh = int(8u * h16);
 
-    uint b_start = l_in_row >> 2u;
-    const uint b_step = uint(LPR) >> 2u;
+    // Two lanes share a block (sbp selects the low/high nibble pair) so each lane keeps half as many
+    // activation quads live; 127 GPRs at 8 lanes/row is what caps this kernel at ~160 GB/s.
+    uint sbp = (l_in_row >> 2u) & 1u;
+    uint nsh = 4u * sbp;
+    uint b_start = l_in_row >> 3u;
+    const uint b_step = uint(LPR) >> 3u;
     float acc[MAX_M];
     [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = 0.0;
     if (row < p.rows) {
@@ -70,24 +74,18 @@ void main() {
             uvec4 qh  = U4R(qh_base + uint64_t(idx) * 64ul).v[qh_u4_off];
             uvec2 scv = U2R(sc_base + uint64_t(idx) * 16ul + uint64_t(8u * n)).v[0];
             float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
-            int sv0 = int(scv.x), sv1 = int(scv.y);
-            float fs0 = float(bitfieldExtract(sv0, s_sh, 8));
-            float fs1 = float(bitfieldExtract(sv0, s_sh + 16, 8));
-            float fs2 = float(bitfieldExtract(sv1, s_sh, 8));
-            float fs3 = float(bitfieldExtract(sv1, s_sh + 16, 8));
-            uint xv = i * 64u + x_v4_base;
+            int sv = int(sbp == 0u ? scv.x : scv.y);
+            float fsA = float(bitfieldExtract(sv, s_sh, 8));
+            float fsB = float(bitfieldExtract(sv, s_sh + 16, 8));
+            uint xv = i * 64u + x_v4_base + 16u * sbp;
             float sub[MAX_M];
             [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = 0.0;
             [[unroll]] for (uint k = 0u; k < 4u; k++) {
                 uint a = ql0[k], b = ql1[k], h = qh[k];
-                f16vec4 q = f16vec4(unpack8((a & 0x0F0F0F0Fu) | ((h & 0x03030303u) << 4u))) - float16_t(32.0);
-                [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = fma(float(dot(p.x.v[m * xs4 + xv + k], q)), fs0, sub[m]);
-                q = f16vec4(unpack8((b & 0x0F0F0F0Fu) | (((h >> 2u) & 0x03030303u) << 4u))) - float16_t(32.0);
-                [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = fma(float(dot(p.x.v[m * xs4 + xv + 8u + k], q)), fs1, sub[m]);
-                q = f16vec4(unpack8(((a >> 4u) & 0x0F0F0F0Fu) | (((h >> 4u) & 0x03030303u) << 4u))) - float16_t(32.0);
-                [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = fma(float(dot(p.x.v[m * xs4 + xv + 16u + k], q)), fs2, sub[m]);
-                q = f16vec4(unpack8(((b >> 4u) & 0x0F0F0F0Fu) | (((h >> 6u) & 0x03030303u) << 4u))) - float16_t(32.0);
-                [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = fma(float(dot(p.x.v[m * xs4 + xv + 24u + k], q)), fs3, sub[m]);
+                f16vec4 q = f16vec4(unpack8(((a >> nsh) & 0x0F0F0F0Fu) | (((h >> nsh) & 0x03030303u) << 4u))) - float16_t(32.0);
+                [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = fma(float(dot(p.x.v[m * xs4 + xv + k], q)), fsA, sub[m]);
+                q = f16vec4(unpack8(((b >> nsh) & 0x0F0F0F0Fu) | (((h >> (nsh + 2u)) & 0x03030303u) << 4u))) - float16_t(32.0);
+                [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = fma(float(dot(p.x.v[m * xs4 + xv + 8u + k], q)), fsB, sub[m]);
             }
             [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = fma(sub[m], d, acc[m]);
         }
@@ -117,17 +115,20 @@ void main() {
 
     float acc[MAX_M];
     [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = 0.0;
+    // Four lanes share a block (8 bytes each) so each lane keeps a quarter of the activation quads
+    // live: 183 -> 103 GPRs, ~1.15x faster at nt=4..8.
+    uint jq = l_in_row & 3u;
+    uint b_in_row = l_in_row >> 2u;
     if (row < p.rows) {
-        for (uint i = l_in_row; i < nb; i += uint(LPR)) {
+        for (uint i = b_in_row; i < nb; i += uint(LPR) >> 2u) {
             uint idx = row * nb + i;
-            uvec4 q0 = U4R(p.w + uint64_t(idx) * 32ul).v[0];
-            uvec4 q1 = U4R(p.w + uint64_t(idx) * 32ul + 16ul).v[0];
+            uvec2 q0 = U2R(p.w + uint64_t(idx) * 32ul + uint64_t(jq) * 8ul).v[0];
             float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
-            uint xv = i * 8u;
+            uint xv = i * 8u + jq * 2u;
             float sub[MAX_M];
             [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = 0.0;
-            uint qa[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
-            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            uint qa[2] = uint[2](q0.x, q0.y);
+            [[unroll]] for (uint k = 0u; k < 2u; k++) {
                 f16vec4 wv = u32_h4(qa[k]);
                 [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++)
                     sub[m] += float(dot(p.x.v[m * xs4 + xv + k], wv));
@@ -232,15 +233,18 @@ void main() {
 
     float acc[MAX_M];
     [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = 0.0;
+    // Four lanes share a block (8 bytes each) so each lane keeps a quarter of the activation quads
+    // live: 183 -> 103 GPRs, ~1.15x faster at nt=4..8.
+    uint jq = l_in_row & 3u;
+    uint b_in_row = l_in_row >> 2u;
     if (row < p.rows) {
-        for (uint i = l_in_row; i < nb; i += uint(LPR)) {
+        for (uint i = b_in_row; i < nb; i += uint(LPR) >> 2u) {
             uint idx = row * nb + i;
-            uvec4 q0 = U4R(p.w + uint64_t(idx) * 32ul).v[0];
-            uvec4 q1 = U4R(p.w + uint64_t(idx) * 32ul + 16ul).v[0];
+            uvec2 q0 = U2R(p.w + uint64_t(idx) * 32ul + uint64_t(jq) * 8ul).v[0];
             float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
-            uint xv = i * 8u;
-            uint qa[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
-            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            uint xv = i * 8u + jq * 2u;
+            uint qa[2] = uint[2](q0.x, q0.y);
+            [[unroll]] for (uint k = 0u; k < 2u; k++) {
                 vec4 wv = u32_i8(qa[k]) * d;
                 [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++)
                     acc[m] += dot(p.x.v[(m < p.nt ? m : 0u) * xs4 + xv + k], wv);
