@@ -19,9 +19,12 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
 layout(push_constant) uniform P { uint64_t w; H4 x; F32 y; uint rows; uint cols; uint xs; uint ys; uint nt; float sc; } p;
 void dot4_f16(uint q, uint h, f16vec4 ds, f16vec4 dm, uint xv, uint xs4, inout float acc[MAX_M]) {
-    f16vec4 w = fma(f16vec4(unpack8(q | h)), ds, dm);
+    // w stays f16 (the per-block scales are small), but the four-element dot is accumulated in f32:
+    // dot(f16vec4, f16vec4) returns f16 and turns into inf/nan once a product passes 65504, which
+    // happens for |x| * |w| > ~16000 (probed: d = 0.25, |x| <= 256 -> the whole output is NaN).
+    vec4 w = vec4(fma(f16vec4(unpack8(q | h)), ds, dm));
     [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++)
-        acc[m] += float(dot(p.x.v[m * xs4 + xv], w));
+        acc[m] += dot(vec4(p.x.v[m * xs4 + xv]), w);
 }
 void main() {
     uint tid = gl_LocalInvocationID.x;

@@ -1265,3 +1265,41 @@ fn nemo_read_batch_matches_host() {
         }
     }
 }
+
+#[test]
+fn gemvn_q5k_f16_m4_extreme_values_stay_finite() {
+    use rusting_strata::backend::GpuTensor;
+    use rusting_strata::quant::GgmlType;
+    for (_, gpu) in common::backends_except(&["cuda", "hip"]) {
+        let g: &dyn Backend = &*gpu;
+        if !g.supports_soa() { continue; }
+        let mut s = 77u64;
+        let (rows, cols) = (32usize, 512usize);
+        // gemvn_q5k_f16_m4 keeps the weights in f16 but must accumulate each four-element dot in f32:
+        // dot(f16vec4, f16vec4) returns f16 and goes inf once a product passes 65504, and these
+        // (block scale, |x|) pairs put the products there (d=0.25, |x| <= 256 was all-NaN before).
+        for &(dv, xmax) in &[(0.001f32, 1.0f32), (0.25, 64.0), (1.0, 16.0), (1.0, 64.0), (4.0, 4.0), (4.0, 256.0)] {
+            let mut raw = make_quant_bytes(GgmlType::Q5K, rows, cols, &mut s);
+            for blk in raw.chunks_exact_mut(176) {
+                blk[0..2].copy_from_slice(&f16::from_f32(dv).to_le_bytes());
+                blk[2..4].copy_from_slice(&f16::from_f32(-dv * 0.1).to_le_bytes());
+            }
+            let wb = common::up(g, &raw);
+            let gt = GpuTensor::new(GgmlType::Q5K, rows, cols, wb);
+            for nt in [2usize, 4] {
+                let x = rand(nt * cols, &mut s, xmax);
+                let xb = common::up(g, &x);
+                let yb = g.zeros::<f32>(nt * rows).unwrap();
+                g.gemvn(&gt, xb.addr(), cols, yb.addr(), rows, nt).unwrap();
+                let got: Vec<f32> = common::down(g, &yb);
+                let mut want = Vec::with_capacity(nt * rows);
+                for t in 0..nt { want.extend(mat_ref_dot(GgmlType::Q5K, &raw, rows, cols, &x[t * cols..(t + 1) * cols])); }
+                assert!(want.iter().all(|v| v.is_finite()), "Q5_K host reference went non-finite");
+                let bad = got.iter().zip(&want).filter(|(a, _)| !a.is_finite()).count();
+                assert_eq!(bad, 0, "Q5_K d={dv} |x|<={xmax} nt={nt}: {bad} non-finite outputs");
+                let err = rel(&got, &want);
+                assert!(err < 1e-3, "Q5_K d={dv} |x|<={xmax} nt={nt}: rel err {err:e}");
+            }
+        }
+    }
+}
