@@ -114,8 +114,15 @@ void main() {
 }
 
 #elif FAST_T == 21
+// Expand four sign bits to independent byte lanes. Magnitudes are <128,
+// so the biased negative (127 ^ x) + 1 cannot carry across bytes.
+vec4 signed_grid(uint x, uint signs) {
+    uint bits = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    return vec4(unpack8((x ^ (0x80808080u ^ (bits * 255u))) + bits)) - 128.0;
+}
+
 // IQ3_S: 110 bytes per 256-value block. 32 lanes per block, 8 values per lane (2x vec4).
-// Direct L1 table lookup + unpack8 + branchless IEEE-754 sign-bit XOR.
+// Direct L1 table lookup and packed byte sign application.
 #if FAST_WG > 32
 shared float s_red[FAST_WG / 32][FAST_ROWS];
 #endif
@@ -158,8 +165,8 @@ void main() {
             float d = da[r] * float(1u + 2u * ((sba[r] >> (4u * (ib & 1u))) & 15u));
             uint g0 = iq3s_grid[(qq & 255u) | ((hb << (8u - 2u * l)) & 256u)];
             uint g1 = iq3s_grid[(qq >> 8u) | ((hb << (7u - 2u * l)) & 256u)];
-            vec4 v0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0))) ^ ((uvec4(sg) << uvec4(31u, 30u, 29u, 28u)) & 0x80000000u));
-            vec4 v1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1))) ^ ((uvec4(sg) << uvec4(27u, 26u, 25u, 24u)) & 0x80000000u));
+            vec4 v0 = signed_grid(g0, sg);
+            vec4 v1 = signed_grid(g1, sg >> 4u);
             acc[r] = fma(dot(bv0, v0) + dot(bv1, v1), d, acc[r]);
         }
     }

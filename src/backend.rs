@@ -275,6 +275,8 @@ pub trait Backend: Send {
     fn memset(&self, dst: &Buf) -> anyhow::Result<()>;
     /// Free and total device memory in bytes.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)>;
+    /// End a profiling interval without waiting. An empty label starts a new sequence.
+    fn profile_mark(&self, _label: &'static str) -> anyhow::Result<()> { Ok(()) }
     /// Wait for all queued device work.
     fn sync(&self) -> anyhow::Result<()>;
     /// `sync`, and the memory of dropped buffers is free for other programs after it.
@@ -550,6 +552,10 @@ pub trait Backend: Send {
         let _ = soa;
         self.moe_gemv_unique_relu(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, lim)
     }
+    /// Two top-10 lists with distinct IDs within each list. Reuse shared MXFP4 weights.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_pair10(&self, _rows: usize, _cols: usize, _w: u64, _stride: usize, _ids: u64,
+                   _x: u64, _xg: usize, _y: u64, _lim: f32) -> anyhow::Result<bool> { Ok(false) }
     /// Build GPU expert-scheduler descriptor lists for a small verification batch (`np = nt * k` slots, `nt <= 4`).
     /// `desc` is the scheduler scratch buffer: three bucket counts followed by 8-word descriptors.
     fn nemo_sched_build(&self, _ids: u64, _desc: u64, _np: usize, _k: usize, _ne: usize) -> anyhow::Result<()> {
@@ -787,6 +793,9 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv_batch(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _nt: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv_batch not implemented", self.name())
+    }
+    fn nemo_index_norm(&self, _x: u64, _w: u64, _b: u64, _y: u64, _n: usize, _nt: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nano index norm unavailable", self.name())
     }
     /// Nano's four 128-wide index heads. Write the best min(2048, nk-nt+t+1)
     /// causal key positions in ascending order to ids[t][2048]. Scratch is nt*nk words.
@@ -1106,7 +1115,7 @@ pub trait Backend: Send {
     /// DFlash2 per-head RMSNorm + optional NeoX RoPE, writing K/V straight into the draft cache at `pos0..pos0+b_len`.
     #[allow(clippy::too_many_arguments)]
     fn dflash_qknorm_rope(&self, _q: u64, _k: u64, _v: u64, _qn: u64, _kn: u64, _kc: u64, _vc: u64,
-                          _nh: usize, _nkv: usize, _hd: usize, _pos0: usize, _b_len: usize, _do_rope: bool, _eps: f32, _theta: f32) -> anyhow::Result<()> {
+                          _nh: usize, _nkv: usize, _hd: usize, _pos0: usize, _b_len: usize, _do_rope: bool, _eps: f32, _theta: f32, _ring: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: dflash_qknorm_rope not implemented", self.name())
     }
     /// DFlash2 bidirectional GQA sliding-window attention over `[lo..start+b_len)`.
@@ -1404,4 +1413,10 @@ mod tests {
         assert_eq!(device_order(&[None, None], &['A', 'B']), [Some(0), Some(1)]);
         assert_eq!(device_order::<char>(&[Some('A')], &[]), [None]);
     }
+}
+
+/// Read once, like Vulkan query pool creation. Disabled on the normal decode path.
+pub(crate) fn profile_stages() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("STRATA_VK_PROF").as_deref() == Ok("stages"))
 }

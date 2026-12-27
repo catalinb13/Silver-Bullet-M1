@@ -127,7 +127,7 @@ pub(crate) mod dev {
     pub(crate) struct NemoSparse {
         buf: Buf,
         capacity: usize,
-        rows: usize,
+        pub(crate) rows: usize,
     }
 
     /// Buffers of one NemoChonk recurrent layer on the first GPU (see `Dev::nemo_gdp_new`).
@@ -1369,6 +1369,10 @@ pub(crate) mod dev {
         pub fn host_import_align(&self) -> usize {
             self.parts.first().map_or(0, |p| p.be.host_import_align())
         }
+        pub fn nemo_resident_pair(&self, up: &Mat, down: &Mat) -> bool {
+            [up, down].iter().all(|m| self.nemo_bulk.contains_key(&(m.data.as_ptr() as usize)))
+        }
+
         /// Upload two whole stacked expert tensors into device memory and register every expert slice as resident.
         /// Returns the number of experts registered (0 when the budget has no room or the shape is inconsistent).
         pub fn preload_experts(&mut self, up: &Mat, down: &Mat, n_expert: usize) -> usize {
@@ -2781,10 +2785,27 @@ pub(crate) mod dev {
                 scheduled = p.be.nemo_sched_experts(up.ty, nf, nl, *uw, *us, *uso, down.ty, nl, nf, *dw, *ds, *dso,
                     ids, sched, np, k, ne, latent, act, proj, lim).is_ok();
             }
+            let stages = crate::backend::profile_stages();
+            if stages { p.be.profile_mark(if scheduled { "route_scheduled" } else { "route_shared" }).ok()?; }
             if !scheduled {
                 // Each token shares one latent across k slots. Down reads one activation per slot.
-                p.be.moe_gemv_unique_relu_soa(up.ty, nf, nl, *uw, *us, ids, np, latent, nl, k, act, lim, *uso).ok()?;
-                p.be.moe_gemv_unique_soa(down.ty, nl, nf, *dw, *ds, ids, np, act, nf, 1, proj, None, 0, *dso).ok()?;
+                let pair = nt == 2 && k == 10 && std::env::var("STRATA_NEMO_PAIR10").as_deref() == Ok("1");
+                if !(pair && *uso && up.ty == GgmlType::MXFP4
+                    && p.be.nemo_pair10(nf, nl, *uw, *us, ids, latent, k, act, lim).ok()?) {
+                    p.be.moe_gemv_unique_relu_soa(up.ty, nf, nl, *uw, *us, ids, np, latent, nl, k, act, lim, *uso).ok()?;
+                }
+                if stages { p.be.profile_mark("expert_up").ok()?; }
+                if !(pair && *dso && down.ty == GgmlType::MXFP4
+                    && p.be.nemo_pair10(nl, nf, *dw, *ds, ids, act, 1, proj, 0.0).ok()?) {
+                    p.be.moe_gemv_unique_soa(down.ty, nl, nf, *dw, *ds, ids, np, act, nf, 1, proj, None, 0, *dso).ok()?;
+                }
+            }
+            if stages && !scheduled {
+                p.be.profile_mark(match down.ty {
+                    GgmlType::IQ3S => "down_iq3s",
+                    GgmlType::IQ3XXS => "down_iq3xxs",
+                    _ => "down_mxfp4",
+                }).ok()?;
             }
             let (_owned, ts) = self.tensors(p, &[&[*lat_up][..]])?;
             let fuse_on = nl <= 1024 && REPLAY_FUSE.get().unwrap_or_else(|| std::env::var("STRATA_NEMO_FUSE_VERIFY").as_deref() == Ok("1"));
@@ -2984,6 +3005,8 @@ pub(crate) mod dev {
                 }
                 Ok(())
             }).ok()?;
+            let stages = snap.is_some() && crate::backend::profile_stages();
+            if stages { p.be.profile_mark("gdn_inputs").ok()?; }
             let mut scan_fused = false;
             if let Some((prev_conv, snap_qkv, snap_st)) = snap
                 && std::env::var_os("STRATA_NEMO_GDN_FUSE").is_some()
@@ -3027,6 +3050,7 @@ pub(crate) mod dev {
                                        h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
                 }
             }
+            if stages { p.be.profile_mark("gdn_state").ok()?; }
             let rr = if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt) } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0) };
             rr.ok()?;
             drop(owned);
@@ -3037,15 +3061,15 @@ pub(crate) mod dev {
         /// batched KV cache write into `(kc, vc, ic)` at rows `p0..p0+nt`, causal attention over `0..p0+nt`, and
         /// output projection `o` into `y`. Zero host copies.
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_attn_chunk_dev(&self, ms: [&Mat; 5], nw: u64, nb: u64, kc: u64, vc: u64, ic: u64,
+        pub fn nemo_attn_chunk_dev(&self, ms: [&Mat; 5], index: Option<(&Mat, &Mat, u64, u64, u64)>, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64,
                                    x: u64, y: u64, p0: usize, nt: usize, nh: usize, hd: usize, id: usize, norm_eps: f32) -> Option<()> {
             let p = self.parts.first()?;
             let [q, k, v, o, idx_k] = ms;
             let all = [*q, *k, *v, *idx_k, *o];
-            if nt == 0 || p0 + nt > 2048 || hd > 256 || id > 256 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
+            if nt == 0 || (p0 + nt > 2048 && index.is_none()) || hd > 256 || id > 256 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
             let sizes = [nt * nh * hd, nt * hd, nt * hd, nt * id, nt * nh * hd];
-            let total: usize = sizes.iter().sum();
+            let total = sizes.iter().sum::<usize>() + if index.is_some() { nt * (q.cols + 512 + 4) } else { 0 };
             let mut sc = self.nemo_scratch.lock().unwrap();
             if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
             let base = sc.as_ref()?.addr();
@@ -3076,7 +3100,34 @@ pub(crate) mod dev {
                 }).ok()?;
             }
             be.nemo_kv_batch(ka, va, ika, nw, nb, kc, vc, ic, p0, nt, hd, id, norm_eps).ok()?;
-            be.nemo_attn_chunk(qa, kc, vc, atta, p0, nt, nh, hd, 1.0 / (hd as f32).sqrt()).ok()?;
+            if let Some((iq, iw, qw, qb, scores)) = index {
+                let (_keep, mats) = self.tensors(p, &[&[*iq, *iw][..]])?;
+                let norm = base + 4 * off;
+                let query = norm + (4 * nt * q.cols) as u64;
+                let weight = query + (4 * nt * 512) as u64;
+                let ids = scores + (64 << 20);
+                be.nemo_index_norm(x, qw, qb, norm, q.cols, nt, norm_eps).ok()?;
+                be.batch(&mut || {
+                    for (m, src, dst) in [(&mats[0], norm, query), (&mats[1], x, weight)] {
+                        if nt <= 4 { be.gemvn(m, src, m.cols, dst, m.rows, nt)?; }
+                        else { be.gemm_dense(m, nt, src, m.cols, dst, m.rows, 0)?; }
+                    }
+                    Ok(())
+                }).ok()?;
+                // Each slice ends at its own causal frontier. Scratch can be
+                // recycled after attend, independently of total context size.
+                let tile = (16 << 20) / (p0 + nt);
+                for lo in (0..nt).step_by(tile) {
+                    let len = tile.min(nt - lo);
+                    let row = |width: usize| (4 * lo * width) as u64;
+                    be.nemo_select(query + row(512), weight + row(4), ic, scores, ids,
+                        len, p0 + lo + len, 1.0 / 512f32.sqrt()).ok()?;
+                    be.nemo_attend(qa + row(4096), kc, vc, ids, atta + row(4096),
+                        p0 + lo, len, 16, 1.0 / 16.0).ok()?;
+                }
+            } else {
+                be.nemo_attn_chunk(qa, kc, vc, atta, p0, nt, nh, hd, 1.0 / (hd as f32).sqrt()).ok()?;
+            }
             let rr = if nt <= 4 { be.gemvn(&ts[4], atta, o.cols, y, o.rows, nt) } else { be.gemm_dense(&ts[4], nt, atta, o.cols, y, o.rows, 0) };
             rr.ok()?;
             drop(owned);
@@ -3150,15 +3201,27 @@ pub(crate) mod dev {
                                   q: &[f32], iq: &[f32], iw: &[f32], nt: usize, n: usize) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
             let be = &*p.be;
-            // Bound temporary memory and use the CPU path for larger shapes.
-            if !matches!(be.name(), "cuda" | "vulkan") || n > 32768 || nt == 0 || nt > n
-                || nt > 1024 || nt * n > 16 * 1024 * 1024
+            // One score workgroup per eight keys on Vulkan. Keep CUDA's
+            // existing limit and slice long prompt chunks by query rows.
+            let limit = match be.name() { "vulkan" => 262144, "cuda" => 32768, _ => return None };
+            if n > limit || nt == 0 || nt > n || nt > 1024
                 || k.len() != n * 256 || v.len() != k.len() || ik.len() != n * 128
                 || q.len() != nt * 4096 || iq.len() != nt * 512 || iw.len() != nt * 4 { return None; }
+            let tile = (16 * 1024 * 1024) / n;
+            if nt > tile {
+                let mut out = Vec::with_capacity(q.len());
+                for lo in (0..nt).step_by(tile) {
+                    let hi = (lo + tile).min(nt);
+                    let end = n - nt + hi;
+                    out.extend(self.nemo_sparse(cache, &k[..end*256], &v[..end*256], &ik[..end*128],
+                        &q[lo*4096..hi*4096], &iq[lo*512..hi*512], &iw[lo*4..hi*4], hi-lo, end)?);
+                }
+                return Some(out);
+            }
             if cache.as_ref().is_none_or(|c| c.capacity < n || c.rows > n - nt) {
                 *cache = None;
                 // Leave room for decode even at exact prompt chunk boundaries.
-                let capacity = (n + 128).next_multiple_of(2048).min(32768);
+                let capacity = (n + 128).next_multiple_of(if n > 32768 { 16384 } else { 2048 }).min(limit);
                 *cache = Some(NemoSparse { buf: be.alloc(4 * capacity * 640).ok()?, capacity, rows: 0 });
             }
             let c = cache.as_mut()?;

@@ -31,8 +31,8 @@ struct DfLayer<'a> {
     mlp_conv: Option<DfConv<'a>>,
     swa: bool,
     no_rope: bool,
-    kc: Buf, // [kv_cap, n_head_kv, head_dim] f32
-    vc: Buf, // [kv_cap, n_head_kv, head_dim] f32
+    kc: Buf, // [2 * ring, n_head_kv, head_dim] f32
+    vc: Buf, // [2 * ring, n_head_kv, head_dim] f32
 }
 
 struct DfSelector<'a> {
@@ -52,7 +52,8 @@ pub struct NemoDFlash<'a> {
     pub mask_token_id: u32,
     mask_proxy: Option<Vec<f32>>,
     pub target_layers: Vec<usize>,
-    pub kv_cap: usize,
+    pub kv_cap: usize, // logical context limit
+    ring: usize, // mirrored physical cache, including space for uncommitted proposals
     pub pos: usize,
     n_embd: usize,
     n_ff: usize,
@@ -353,6 +354,7 @@ impl<'a> NemoDFlash<'a> {
 
         let kv_dim = n_head_kv * head_dim;
         let max_commit = 512usize;
+        let ring = super::dev::CTX + block_size;
         let mut layers = Vec::with_capacity(n_layer);
         for il in 0..n_layer {
             let attn_norm = up_f32(&d, &vec_f32(g, &format!("dflash.blk.{il}.attn_norm.weight"))?, "attn_norm")?;
@@ -376,8 +378,8 @@ impl<'a> NemoDFlash<'a> {
                 (None, None)
             };
             let b = &*d.parts[0].be;
-            let kc = b.alloc(4 * kv_cap * kv_dim)?;
-            let vc = b.alloc(4 * kv_cap * kv_dim)?;
+            let kc = b.alloc(4 * 2 * ring * kv_dim)?;
+            let vc = b.alloc(4 * 2 * ring * kv_dim)?;
             layers.push(DfLayer {
                 attn_norm, ffn_norm, q_norm, k_norm, wq, wk, wv, wo, gate, up, down,
                 attn_conv, mlp_conv,
@@ -435,7 +437,7 @@ impl<'a> NemoDFlash<'a> {
             n_layer
         );
         Ok(Self {
-            block_size, mask_token_id, mask_proxy: None, target_layers, kv_cap, pos: 0,
+            block_size, mask_token_id, mask_proxy: None, target_layers, kv_cap, ring, pos: 0,
             n_embd, n_ff, n_head, n_head_kv, head_dim, eps, rope_theta,
             conv_k, conv_gs, swa_window, fc, hidden_norm, out_norm, layers, selector,
             x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, tq, f16a, f16b, head_ids, head_short: Vec::new(),
@@ -503,6 +505,14 @@ impl<'a> NemoDFlash<'a> {
         Self::proj(d, m, x, y, nt)
     }
 
+    // Draft context projections are row-local. Skip prompt rows that would
+    // have been evicted before the first proposal, retaining absolute RoPE.
+    pub fn commit_prompt(&mut self, d: &Dev, addr: u64, nt: usize, end: usize) -> Result<()> {
+        let skip = end.saturating_sub(super::dev::CTX + self.pos).min(nt);
+        self.pos += skip;
+        self.commit_ctx_dev(d, addr + (4 * skip * self.fc.cols) as u64, nt - skip)
+    }
+
     /// Commit `nt` rows of concatenated target taps (`taps_addr`, shape `[nt, n_taps * n_embd]`) into DFlash2's KV cache.
     pub fn commit_ctx_dev(&mut self, d: &Dev, taps_addr: u64, nt: usize) -> Result<()> {
         if nt == 0 { return Ok(()); }
@@ -541,7 +551,7 @@ impl<'a> NemoDFlash<'a> {
                 })?;
                 b.dflash_qknorm_rope(
                     0, self.k.addr(), self.v.addr(), 0, dl.k_norm.addr(), dl.kc.addr(), dl.vc.addr(),
-                    self.n_head, self.n_head_kv, self.head_dim, pos0, cnt, !dl.no_rope, self.eps, self.rope_theta,
+                    self.n_head, self.n_head_kv, self.head_dim, pos0, cnt, !dl.no_rope, self.eps, self.rope_theta, self.ring,
                 )?;
             }
             off += cnt;
@@ -575,6 +585,8 @@ impl<'a> NemoDFlash<'a> {
         let (ne, nh, nkv, hd, eps) = (self.n_embd, self.n_head, self.n_head_kv, self.head_dim, self.eps);
         let scale = 1.0 / (hd as f32).sqrt();
         let start = self.pos;
+        let history = start.min(super::dev::CTX);
+        let offset = (4 * ((start - history) % self.ring) * nkv * hd) as u64;
 
         let mut x_host = vec![0f32; pad_b * ne];
         embed_fn(anchor, &mut x_host[..ne]);
@@ -615,11 +627,11 @@ impl<'a> NemoDFlash<'a> {
             b.dflash_qknorm_rope(
                 self.q.addr(), self.k.addr(), self.v.addr(),
                 dl.q_norm.addr(), dl.k_norm.addr(), dl.kc.addr(), dl.vc.addr(),
-                nh, nkv, hd, start, pad_b, !dl.no_rope, eps, self.rope_theta,
+                nh, nkv, hd, start, pad_b, !dl.no_rope, eps, self.rope_theta, self.ring,
             )?;
             let att16 = b.dflash_attn_f16(
-                self.q.addr(), dl.kc.addr(), dl.vc.addr(), self.att.addr(), self.f16a.addr(),
-                nh, nkv, hd, start, pad_b, self.swa_window, dl.swa, scale,
+                self.q.addr(), dl.kc.addr() + offset, dl.vc.addr() + offset, self.att.addr(), self.f16a.addr(),
+                nh, nkv, hd, history, pad_b, self.swa_window, dl.swa, scale,
             )?;
             Self::proj_use(d, &dl.wo, self.att.addr(), if att16 { self.f16a.addr() } else { 0 }, self.tmp.addr(), pad_b)?;
             if let Some(cv) = &dl.attn_conv {

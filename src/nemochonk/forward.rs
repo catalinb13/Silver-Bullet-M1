@@ -614,12 +614,28 @@ impl<'a> NemoModel<'a> {
         let n = cfg.n_embd;
         let ok = |m: &Mat| m.gpu.is_some() && m.gpu != Some(crate::deepseek::mat::dev::STAGED);
         if !ok(&self.out_w) { return None; }
+        // Allocate only one copy of the long cache. No zero fill is needed:
+        // every causal row is written before it can be selected.
+        let long = fast() && cfg.n_ctx > nd::CTX && cfg.n_ctx <= 262144
+            && (cfg.idx_heads, cfg.idx_dim, cfg.idx_top_k, cfg.n_head, cfg.head_dim) == (4,128,2048,16,256)
+            && std::env::var("STRATA_NEMO_DEVICE_SPARSE").as_deref() != Ok("0")
+            && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+            && std::env::var_os("STRATA_NEMO_NO_DEV_ATTN").is_none()
+            && self.layers.iter().all(|l| match &l.mixer {
+                Mixer::Attn { idx_q, idx_w, .. } => [idx_q, idx_w].iter().all(|m| ok(m) && d.part_of(m) == Some(0)),
+                _ => true,
+            });
+        let rows = if long { cfg.n_ctx } else { nd::CTX };
+        let alloc = |width| d.parts[0].be.alloc(4 * rows * width).ok();
+        // One reusable 64 MiB score tile plus selected indices for 1024 rows.
+        let sparse_work = if long { Some(d.parts[0].be.alloc(72 << 20).ok()?) } else { None };
         let mut layers = vec![];
         for l in &self.layers {
             let kv = match &l.mixer {
-                Mixer::Attn { q, k, v, o, idx_k, k_norm, .. } => {
+                Mixer::Attn { q, k, v, o, idx_k, k_norm, q_norm, .. } => {
                     if ![q, k, v, o, idx_k].iter().all(|m| ok(m)) { return None; }
-                    Some(DevKv { kc: nd::zeros(d, nd::CTX * cfg.head_dim)?, vc: nd::zeros(d, nd::CTX * cfg.head_dim)?, ic: nd::zeros(d, nd::CTX * cfg.idx_dim)?,
+                    Some(DevKv { kc: alloc(cfg.head_dim)?, vc: alloc(cfg.head_dim)?, ic: alloc(cfg.idx_dim)?,
+                                 qw: nd::upload(d, &q_norm.0)?, qb: nd::upload(d, &q_norm.1)?,
                                  nw: nd::upload(d, &k_norm.0)?, nb: nd::upload(d, &k_norm.1)? })
                 }
                 Mixer::Gdp { .. } => None,
@@ -635,7 +651,7 @@ impl<'a> NemoModel<'a> {
             };
             layers.push(DevLayer { attn_norm: nd::upload(d, &l.attn_norm)?, attn_hc: nd::hc_buf(d, &l.hc_attn.read, &l.hc_attn.write, &l.hc_attn.mix)?, ffn, kv });
         }
-        Some(nd::NemoDev {
+        Some(nd::NemoDev { sparse_work,
             n, xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: nd::zeros(d, cfg.n_vocab)?,
@@ -899,7 +915,7 @@ impl<'a> NemoModel<'a> {
         let nt = toks.len();
         anyhow::ensure!(nt >= 1 && nt <= snap.cap, "verify_block: nt {nt} out of range 1..={}", snap.cap);
         let p0 = self.toks.len();
-        anyhow::ensure!(p0 + nt <= super::dev::CTX, "verify_block: ctx overflow ({p0} + {nt} > {})", super::dev::CTX);
+        anyhow::ensure!(p0 + nt <= self.cfg.n_ctx, "verify_block: ctx overflow ({p0} + {nt} > {})", self.cfg.n_ctx);
         self.open_gdev();
         self.rec_to_device();
         self.toks.extend_from_slice(toks);
@@ -942,6 +958,17 @@ impl<'a> NemoModel<'a> {
                 }
                 Ok(())
             }).expect("nemochonk: GDN rollback failed");
+        }
+        // Sparse verification appends every candidate to the host cache and GPU
+        // mirror. Retain the accepted prefix in both, even across the dense boundary.
+        if !self.kv_dev && p0 + accepted < self.toks.len() {
+            let rows = p0 + accepted;
+            for kv in &mut self.kv {
+                kv.k.truncate(rows * self.cfg.head_dim);
+                kv.v.truncate(rows * self.cfg.head_dim);
+                kv.idx.truncate(rows * self.cfg.idx_dim);
+                if let Some(c) = &mut kv.sparse { c.rows = c.rows.min(rows); }
+            }
         }
         self.dev_rows = p0 + accepted;
         self.toks.truncate(p0 + accepted);
@@ -1148,7 +1175,9 @@ impl<'a> NemoModel<'a> {
     ) -> Vec<f32> {
         use crate::deepseek::mat::dev;
         let lock = || dev::get().unwrap().lock().unwrap();
-        let dev_attn = p0 + nt <= super::dev::CTX && std::env::var_os("STRATA_NEMO_NO_DEV_ATTN").is_none()
+        let sparse = p0 + nt > super::dev::CTX;
+        let dev_attn = (!sparse || (nt <= 1024 && p0 + nt <= self.cfg.n_ctx
+            && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()))) && std::env::var_os("STRATA_NEMO_NO_DEV_ATTN").is_none()
             && self.cfg.head_dim <= 256 && self.cfg.idx_dim <= 256
             && self.ndev.as_ref().is_some_and(|nd| {
                 let d = lock();
@@ -1187,13 +1216,24 @@ impl<'a> NemoModel<'a> {
             b.put(xs0, &xs_dev, 0).expect("nemochonk: prefill stream upload");
             (xs_dev, curs_dev, routed_dev, upd_dev)
         };
-        let graph_env_ok = snap.is_some() && dev_moe && direct_moe && reuse_scratch.is_some()
+        let stages = snap.is_some() && crate::backend::profile_stages();
+        let mark = |label| {
+            if stages { lock().parts[0].be.profile_mark(label).expect("verify timestamp"); }
+        };
+        mark("");
+        let graph_env_ok = !stages && snap.is_some() && dev_moe && direct_moe && reuse_scratch.is_some()
             && !self.dumping()
             && std::env::var_os("STRATA_NEMO_NO_VERIFY_GRAPH").is_none()
             && std::env::var_os("STRATA_NEMO_VERIFY_REPLAY").is_none();
         let graph_ready = graph_env_ok && lock().reserve_nemo_scratch(1 << 20).is_some();
         let mut prefetched = false;
         for il in 0..cfg.n_layer {
+            // Host expert fallback reads activations. Such a layer cannot be
+            // captured in a replayable GPU command buffer.
+            let graph_ready = graph_ready && match &self.layers[il].ffn {
+                Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => lock().nemo_resident_pair(up_exps, down_exps),
+                _ => true,
+            };
             let have_prefetch = prefetched;
             prefetched = false;
             let is_gdp = matches!(self.layers[il].mixer, Mixer::Gdp { .. });
@@ -1230,6 +1270,7 @@ impl<'a> NemoModel<'a> {
                             d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min)
                                 .expect("nemochonk: prefill recurrent chunk");
                         }
+                        if stages { b.profile_mark("gdn_output")?; }
                         if let Some((_, _, ffn)) = &self.layers[il].ffn {
                             let fdev = nl.ffn.as_ref().expect("nemochonk: device FFN weights");
                             b.nemo_write_read(xs_dev.addr(), nl.attn_hc.mix(), nl.attn_hc.write(), upd_dev.addr(),
@@ -1312,10 +1353,13 @@ impl<'a> NemoModel<'a> {
                         };
                         r.expect("nemochonk: prefill attention input");
                     }
-                    let Mixer::Attn { q, k, v, o, idx_k, .. } = &self.layers[il].mixer else { unreachable!() };
+                    let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } = &self.layers[il].mixer else { unreachable!() };
                     let kv = nl.kv.as_ref().unwrap();
                     let dims = self.attn_dims();
-                    if d.nemo_attn_chunk_dev([q, k, v, o, idx_k], kv.nw.addr(), kv.nb.addr(), kv.kc.addr(), kv.vc.addr(), kv.ic.addr(),
+                    let index = if sparse {
+                        Some((idx_q, idx_w, kv.qw.addr(), kv.qb.addr(), nd.sparse_work.as_ref().unwrap().addr()))
+                    } else { None };
+                    if d.nemo_attn_chunk_dev([q, k, v, o, idx_k], index, kv.nw.addr(), kv.nb.addr(), kv.kc.addr(), kv.vc.addr(), kv.ic.addr(),
                         curs_dev.addr(), upd_dev.addr(), p0, nt, dims.nh, dims.hd, dims.id, cfg.norm_eps).is_some()
                     {
                         attn_on_dev = true;
@@ -1352,6 +1396,7 @@ impl<'a> NemoModel<'a> {
                         ^ s.graph_tag.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27)
                         ^ ((il as u64) << 40) ^ ((nt as u64) << 32)
                 }).unwrap_or(0);
+                mark("attention");
                 let run_ffn = || -> anyhow::Result<bool> {
                     let mut moe_job: Option<crate::deepseek::mat::dev::NemoJob> = None;
                     let mut moe_host: Option<(Vec<f32>, Vec<f32>)> = None;
@@ -1425,6 +1470,13 @@ impl<'a> NemoModel<'a> {
                     run_ffn().expect("nemochonk: prefill attention FFN")
                 };
                 prefetched = next_prefetched;
+            }
+            if stages {
+                mark(match self.layers[il].ffn {
+                    Some((_, _, Ffn::Dense { .. })) => "dense_ffn",
+                    Some((_, _, Ffn::Moe { .. })) => "moe_finish",
+                    None => "no_ffn",
+                });
             }
             if let Some((tap_layers, taps_dev, tap_tmp, ones_buf)) = tap_cfg {
                 if let Some(ti) = tap_layers.iter().position(|&l| l == il) {
@@ -1501,6 +1553,7 @@ impl<'a> NemoModel<'a> {
                     }
                     let tap_src = if tap_mode == 0 && il + 1 < cfg.n_layer { &curs_dev } else { &tap_tmp };
                     b.dflash_capture(tap_src, taps_dev, tap_tmp, tap_tmp, n, 0, nt, ti, n_taps).expect("nemochonk: dflash tap scatter");
+                    if stages { b.profile_mark("capture").expect("tap timestamp"); }
                 }
             }
         }
@@ -1522,6 +1575,7 @@ impl<'a> NemoModel<'a> {
                     .expect("nemochonk: verify batch head");
             }
         }
+        mark("head");
         let logits = if want {
             let dev_logits = if !self.dumping() {
                 let d = lock();
@@ -1554,9 +1608,19 @@ impl<'a> NemoModel<'a> {
         // A prompt chunk: the recurrent layers run on the GPU too, their state staying there.
         if nt > 1 && !dump && !self.force_host && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() { self.open_gdev(); }
         let gpu_chunk = nt > 1 && !dump && !self.force_host && !self.gdev.is_empty() && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none();
-        if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX {
+        // Past the dense KV window only attention needs the sparse indexer.
+        // Keep the recurrent layers, experts and residual streams on device.
+        if gpu_gdp && p0 >= super::dev::CTX && p0 < self.cfg.n_ctx
+            && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()) {
             self.rec_to_device();
-            self.kv_to_device(p0);
+            let mut emb = vec![0f32; n];
+            self.embed_tok(toks[0], &mut emb);
+            return self.forward_prefill_dev(&emb.repeat(3), 1, p0, want, t0);
+        }
+        if gpu_gdp && self.ndev.is_some() && (p0 < super::dev::CTX
+            || (fast() && std::env::var("STRATA_NEMO_SPARSE_STREAMS").as_deref() == Ok("1"))) {
+            self.rec_to_device();
+            if p0 < super::dev::CTX { self.kv_to_device(p0); } else { self.kv_to_host(); }
             return self.forward_dev(toks[0], want, p0, t0);
         }
         if gpu_chunk && self.ndev.is_some() && std::env::var_os("STRATA_NEMO_NODEV_PREFILL").is_none() {
@@ -1645,8 +1709,8 @@ impl<'a> NemoModel<'a> {
         logits
     }
 
-    /// One token with the streams on the GPU (`dev.rs`): the mixers queue without a readback; each layer's FFN runs on the host
-    /// from one readback of its block input and router input.
+    /// One token with GPU streams. Sparse attention reads its mixer input back
+    /// while the recurrent layers and resident experts stay on device.
     fn forward_dev(&mut self, tok: u32, want: bool, p0: usize, t0: std::time::Instant) -> Vec<f32> {
         use crate::deepseek::mat::dev;
         enum Fin { Host(Vec<f32>, Option<Vec<f32>>), Dev(u64, u64, u64), DenseDev(u64) }
@@ -1665,7 +1729,7 @@ impl<'a> NemoModel<'a> {
             let l = &self.layers[il];
             // The device lock is held for the queued ops and the readback only: the host FFN takes it for its own GPU work.
             let fin = {
-                let d = lock();
+                let mut d = lock();
                 let want_route = matches!(&l.ffn, Some((_, _, Ffn::Moe { .. })));
                 if let Some((prev_il, u, u2, is_ffn)) = pending_ffn.take() {
                     nd.write_and_read_mixer(&d, prev_il, u, u2, is_ffn, il, want_route, cfg.eps).expect("nemochonk: fused write + mixer read");
@@ -1676,6 +1740,23 @@ impl<'a> NemoModel<'a> {
                 match &l.mixer {
                     Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
                         nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, (h, dk, dv, r), cfg.eps, cfg.decay_min, true, defer_write),
+                    Mixer::Attn { .. } if p0 >= super::dev::CTX => {
+                        // attention() takes the device lock for projections and sparse
+                        // selection. Only transfer this mixer's input and update.
+                        let cur = d.parts[0].be.get::<f32>(&nd.cur, 0, nd.n).expect("sparse mixer input");
+                        drop(d);
+                        let mut kv = std::mem::take(&mut self.kv[il]);
+                        let upd = self.attention(il, &cur, p0, &mut kv);
+                        self.kv[il] = kv;
+                        d = lock();
+                        let b = &*d.parts[0].be;
+                        b.put(&upd, &nd.upd, 0).expect("sparse mixer output");
+                        if !defer_write {
+                            let hc = &nd.layers[il].attn_hc;
+                            b.nemo_write(nd.xs.addr(), hc.mix(), hc.write(), nd.upd.addr(), nd.n).expect("sparse mixer write");
+                        }
+                        Some(())
+                    }
                     Mixer::Attn { q, k, v, o, idx_k, .. } =>
                         nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps, true, defer_write),
                 }.expect("nemochonk: mixer on the GPU");
@@ -1822,7 +1903,7 @@ impl<'a> NemoModel<'a> {
                 d.parts[0].be.nemo_write(nd.xs.addr(), pl.attn_hc.mix(), pl.attn_hc.write(), u, nd.n).expect("nemochonk: final mixer output");
             }
         }
-        self.dev_rows = p0 + 1;
+        if self.kv_dev { self.dev_rows = p0 + 1; }
         let logits = if want { nd.head(&lock(), &self.out_w, cfg.eps).expect("nemochonk: head") } else { vec![] };
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;

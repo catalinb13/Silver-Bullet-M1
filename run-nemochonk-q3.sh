@@ -9,13 +9,32 @@ export STRATA_PRELOAD=0
 export STRATA_NEMO_FAST=1
 export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
-# 48 GB leaves one MoE layer (512 of 14,336 expert pairs) on the host and about 1.4 GiB more system RAM for Firefox
-# and the desktop than 54 GB, which keeps all experts resident. Override with 54 for maximum decode speed, or 47/46
-# for more browser headroom.
-if [ -z "${STRATA_DS_GPU_EXPERTS:-}" ]; then export STRATA_DS_GPU_EXPERTS=48; fi
+# On UMA an absolute weight budget can exceed available desktop memory.
+# Leave room for cache, draft and working buffers. An omitted context can
+# use the full trained length, so treat it like a long-context request.
+ctx=
+prev=
+for arg in "$@"; do
+    if [[ $prev == --ctx ]]; then ctx=$arg; fi
+    case "$arg" in --ctx=*) ctx=${arg#--ctx=};; esac
+    prev=$arg
+done
+if [[ $ctx =~ ^[1-9][0-9]*$ ]] && (( ctx <= 32768 )); then
+    export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.90}"
+else
+    export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.78}"
+fi
 # Default sampling comes from the GGUF (temp=1, top_p=1, min_p=0.005); pass --temp 0 for greedy.
 # DFlash verifies fewer rows per round at block 2, which also wins with sampled decoding.
 if [[ ${1:-} == generate ]]; then
+    export STRATA_NEMO_FUSE_VERIFY="${STRATA_NEMO_FUSE_VERIFY:-1}"
+    # Requantize only the Q8 draft matrices. The engine checks presence, so
+    # translate an explicit 0 to an absent variable for the original draft.
+    if [[ ${STRATA_DFLASH_Q6:-1} == 0 ]]; then
+        unset STRATA_DFLASH_Q6
+    else
+        export STRATA_DFLASH_Q6=1
+    fi
     export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-2}"
     # The Q3 target's Q6_K mask row has signed zero scales. The draft-only
     # direction estimate repairs it for greedy and sampled proposals alike.

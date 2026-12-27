@@ -212,6 +212,156 @@ fn main() {
     let ctx = VkCtx::new(stats);
     let mode = args[1].as_str();
     match mode {
+        "nemo-ring" => {
+            // Compare a mirrored draft cache to linear storage at the same
+            // absolute RoPE positions. The linear oracle uses a single KV head.
+            let end = 180000usize;
+            let ring = 2048 + 16;
+            let hd = 128;
+            let input = |len: usize| {
+                let (_, _, addr, ptr) = ctx.alloc_host(4 * len, None);
+                assert!(!ptr.is_null());
+                for (i, v) in unsafe { std::slice::from_raw_parts_mut(ptr.cast::<f32>(), len) }.iter_mut().enumerate() {
+                    *v = 0.125 + (i % 59) as f32 * 0.03;
+                }
+                addr
+            };
+            let (k, v, norm) = (input(512 * hd), input(512 * hd), input(hd));
+            let caches = |cap: usize| [ctx.alloc_host(8 * cap * hd, None), ctx.alloc_host(8 * cap * hd, None)];
+            let small = caches(ring);
+            let linear = caches(end);
+            let pipe = ctx.load_pipe("src/vulkan/spv/dflash_qknorm_rope.spv", &[]);
+            for pos in [2047, 2063, 4097, end - 16] {
+                for (cap, cache) in [(ring, &small), (end, &linear)] {
+                    for (start, count) in [(pos.saturating_sub(2048), pos.min(2048)), (pos, 16)] {
+                        for i in (0..count).step_by(512) {
+                            let mut pc = Vec::new();
+                            for a in [0,k,v,0,norm,cache[0].2,cache[1].2] { push_u64(&mut pc, a); }
+                            for n in [1,1,hd,start+i,1] { push_u32(&mut pc, n as u32); }
+                            push_f32(&mut pc, 1e-5);
+                            push_f32(&mut pc, 10000.0);
+                            push_u32(&mut pc, cap as u32);
+                            ctx.run_timed(pipe, &pc, 1, (count-i).min(512) as u32, 1, 1);
+                        }
+                    }
+                }
+                let base = pos.saturating_sub(2048);
+                let bytes = (pos + 16 - base) * hd * 4;
+                for j in 0..2 {
+                    let got = unsafe { std::slice::from_raw_parts(small[j].3.add((base % ring)*hd*4), bytes) };
+                    let want = unsafe { std::slice::from_raw_parts(linear[j].3.add(base*hd*4), bytes) };
+                    assert!(got == want, "draft cache {j} mismatch at {pos}");
+                }
+                println!("draft cache exact at {pos} + 16");
+            }
+            unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+        }
+        "nemo-sparse" => {
+            // Time the three Vulkan dispatches separately, then check causal
+            // selection (including ties) against the actual GPU score bits.
+            let n: usize = args[2].parse().unwrap();
+            let nt: usize = args[3].parse().unwrap();
+            assert!((2048..=262144).contains(&n) && nt > 0 && nt <= 16 && n >= 2048 + nt);
+            let mut seed = 41u32;
+            let mut input = |len: usize| {
+                let (_, _, addr, ptr) = ctx.alloc_host(4 * len, None);
+                assert!(!ptr.is_null());
+                for v in unsafe { std::slice::from_raw_parts_mut(ptr.cast::<f32>(), len) } {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = seed as i32 as f32 / 2.15e9;
+                }
+                addr
+            };
+            let (_, _, scores, sp) = ctx.alloc_host(4 * nt * n, None);
+            let (_, _, ids, ip) = ctx.alloc_host(4 * nt * 2048, None);
+            assert!(!sp.is_null() && !ip.is_null());
+            let run = |name: &str, addrs: &[u64], dims: &[usize], scale: Option<f32>, x: usize, y: usize| {
+                let mut pc = Vec::new();
+                for &a in addrs { push_u64(&mut pc, a); }
+                for &d in dims { push_u32(&mut pc, d as u32); }
+                if let Some(f) = scale { push_f32(&mut pc, f); }
+                let pipe = ctx.load_pipe(&format!("src/vulkan/spv/{name}.spv"), &[]);
+                let dt = ctx.run_timed(pipe, &pc, x as u32, y as u32, 6, 3);
+                println!("{name}: {:.1} us", dt * 1e6);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            };
+            run("nemo_scores", &[input(nt*512), input(nt*4), input(n*128), scores],
+                &[nt,n], Some(512f32.sqrt().recip()), n.div_ceil(8), nt);
+            run("nemo_select", &[scores, ids], &[nt,n], None, nt, 1);
+            for t in 0..nt {
+                let row = unsafe { std::slice::from_raw_parts(sp.cast::<u32>().add(t*n), n-nt+t+1) };
+                let got = unsafe { std::slice::from_raw_parts(ip.cast::<u32>().add(t*2048), 2048) };
+                let mut order: Vec<_> = (0..row.len() as u32).collect();
+                order.select_nth_unstable_by_key(2047, |&j| (!row[j as usize], j));
+                order[..2048].sort_unstable();
+                assert_eq!(got, &order[..2048]);
+            }
+            run("nemo_attend", &[input(nt*4096), input(n*256), input(n*256), ids, input(nt*4096)],
+                &[n-nt,16], Some(1.0/16.0), 16, nt);
+        }
+        "nemo-attn" => {
+            // nemo-attn target|draft start nt window(0=full) iters spv:groups_x ...
+            assert!(matches!(args[2].as_str(), "draft" | "target"));
+            let draft = args[2] == "draft";
+            let start: usize = args[3].parse().unwrap();
+            let nt: usize = args[4].parse().unwrap();
+            let win: usize = args[5].parse().unwrap();
+            let iters: usize = args[6].parse().unwrap();
+            let (nh, nkv, hd) = if draft { (24, 8, 128) } else { (16, 1, 256) };
+            assert!(nt > 0 && start + nt <= 2048);
+            let len = nt * nh * hd;
+            let mut seed = 41u32;
+            let mut input = |n: usize, kv: bool| {
+                let mut bytes = Vec::with_capacity(n * 4);
+                for _ in 0..n {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let x = (seed as i32 as f32) / 1e9;
+                    // nemo_kv.comp rounds target K/V to half before storing them as f32.
+                    let x = if kv && !draft { half::f16::from_f32(x).to_f32() } else { x };
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+                ctx.alloc_host(bytes.len(), Some(&bytes)).2
+            };
+            let mut pc = Vec::new();
+            for n in [len, (start + nt) * nkv * hd, (start + nt) * nkv * hd] {
+                let kv = !pc.is_empty();
+                push_u64(&mut pc, input(n, kv));
+            }
+            let (_, _, out, ptr) = ctx.alloc_host(len * 4, None);
+            let (_, _, half, hp) = ctx.alloc_host(len * 2, None);
+            assert!(!ptr.is_null() && !hp.is_null());
+            push_u64(&mut pc, out);
+            if draft {
+                for n in [nh, nkv, hd, start, nt, win, usize::from(win > 0)] { push_u32(&mut pc, n as u32); }
+            } else {
+                for n in [start, nh, hd] { push_u32(&mut pc, n as u32); }
+            }
+            push_f32(&mut pc, (hd as f32).sqrt().recip());
+            if draft { push_u64(&mut pc, half); }
+            let mut reference = Vec::new();
+            for spec in &args[7..] {
+                let (path, gx) = spec.rsplit_once(':').unwrap();
+                unsafe {
+                    std::ptr::write_bytes(ptr, 0xff, len * 4);
+                    std::ptr::write_bytes(hp, 0xff, len * 2);
+                }
+                let pipe = ctx.load_pipe(path, &[]);
+                let dt = ctx.run_timed(pipe, &pc, gx.parse().unwrap(), nt as u32, iters, 3);
+                let out = unsafe { std::slice::from_raw_parts(ptr.cast::<f32>(), len) };
+                assert!(out.iter().all(|v| v.is_finite()));
+                let mut bits: Vec<u32> = out.iter().map(|x| x.to_bits()).collect();
+                if draft {
+                    let h = unsafe { std::slice::from_raw_parts(hp.cast::<u16>(), len) };
+                    assert!(h.iter().all(|&x| half::f16::from_bits(x).is_finite()));
+                    bits.extend(h.iter().map(|&v| u32::from(v)));
+                }
+                if reference.is_empty() { reference = bits.clone(); }
+                let errors = bits.iter().zip(&reference).filter(|(x,y)| x != y).count();
+                println!("{spec} {:.1} us, {errors} mismatches", dt * 1e6);
+                assert_eq!(errors, 0);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
         "gemv" => {
             // gemv <rows> <cols> <blk_bytes> <blk_elems> <scale_off> <iters> <spv:rpw>...
             let rows: usize = args[2].parse().unwrap();
@@ -440,6 +590,11 @@ fn main() {
             let ebytes = (cols / be) * bb * rows;
             let total = ebytes * n_exp;
             let mut wdata = make_bytes(total, 54321, bb, 0, bb == 17);
+            if bb == 17 && std::env::var_os("STRATA_SWEEP_SOA").is_some() {
+                for expert in wdata.chunks_exact_mut(ebytes) {
+                    expert[ebytes / 17 * 16..].fill(124);
+                }
+            }
             if matches!((bb, be), (110, 256) | (98, 256)) {
                 let nb = (cols / be) * rows;
                 for e in 0..n_exp {
@@ -469,6 +624,7 @@ fn main() {
                 let spv = it.next().unwrap();
                 let rpw: u32 = it.next().unwrap().parse().unwrap();
                 let label = it.next().unwrap_or(spv);
+                if check { unsafe { std::ptr::write_bytes(yp, 0xff, k * rows * 4); } }
                 let pipe = ctx.load_pipe(spv, &[0, 0, 0, tab_lo, tab_hi]);
                 let dt = ctx.run_timed(pipe, &pc, (rows as u32).div_ceil(rpw), k as u32, iters, 3);
                 let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), k * rows) };

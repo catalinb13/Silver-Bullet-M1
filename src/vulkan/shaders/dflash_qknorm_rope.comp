@@ -5,7 +5,7 @@ layout(local_size_x = 128) in;
 // Grid: [n_head_q + n_head_kv, b_len, 1] (when q == 0, grid [n_head_kv, b_len, 1] commits K/V only).
 layout(push_constant) uniform P {
     F32 q; F32 k; F32 v; F32 qn; F32 kn; F32 kc; F32 vc;
-    uint nh; uint nkv; uint hd; uint pos0; uint do_rope; float eps; float theta;
+    uint nh; uint nkv; uint hd; uint pos0; uint do_rope; float eps; float theta; uint ring;
 } p;
 shared float red[4];
 void main() {
@@ -28,7 +28,8 @@ void main() {
     float tot = red[0] + red[1] + red[2] + red[3];
     float sc = inversesqrt(tot / float(hd) + p.eps);
     float pos = float(p.pos0 + t);
-    uint dbase = ((p.pos0 + t) * p.nkv + hh) * hd;
+    uint dbase = (((p.pos0 + t) % p.ring) * p.nkv + hh) * hd;
+    uint mirror = p.ring * p.nkv * hd;
     if (p.do_rope != 0u) {
         for (uint i = tid; i < half_; i += 128u) {
             float a = src.v[sbase + i] * sc * wn.v[i];
@@ -40,15 +41,15 @@ void main() {
             float r1 = a * sn + b * cs;
             if (is_q) { src.v[sbase + i] = r0; src.v[sbase + i + half_] = r1; }
             else {
-                p.kc.v[dbase + i] = r0; p.kc.v[dbase + i + half_] = r1;
-                p.vc.v[dbase + i] = p.v.v[sbase + i]; p.vc.v[dbase + i + half_] = p.v.v[sbase + i + half_];
+                p.kc.v[mirror + dbase + i] = p.kc.v[dbase + i] = r0; p.kc.v[mirror + dbase + i + half_] = p.kc.v[dbase + i + half_] = r1;
+                p.vc.v[mirror + dbase + i] = p.vc.v[dbase + i] = p.v.v[sbase + i]; p.vc.v[mirror + dbase + i + half_] = p.vc.v[dbase + i + half_] = p.v.v[sbase + i + half_];
             }
         }
     } else {
         for (uint i = tid; i < hd; i += 128u) {
             float r = src.v[sbase + i] * sc * wn.v[i];
             if (is_q) src.v[sbase + i] = r;
-            else { p.kc.v[dbase + i] = r; p.vc.v[dbase + i] = p.v.v[sbase + i]; }
+            else { p.kc.v[mirror + dbase + i] = p.kc.v[dbase + i] = r; p.vc.v[mirror + dbase + i] = p.vc.v[dbase + i] = p.v.v[sbase + i]; }
         }
     }
 }

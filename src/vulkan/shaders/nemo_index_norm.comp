@@ -1,0 +1,20 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// The index query projection uses layer norm (including mean and bias).
+layout(push_constant) uniform P { F32 x; F32 w; F32 b; F32 y; uint n; float eps; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x, base = gl_WorkGroupID.x * p.n;
+    float sum = 0.0;
+    for (uint j = t; j < p.n; j += 256) sum += p.x.v[base+j];
+    float mean = block_sum(sum) / float(p.n);
+    barrier();
+    sum = 0.0;
+    for (uint j = t; j < p.n; j += 256) {
+        float d = p.x.v[base+j] - mean;
+        sum += d*d;
+    }
+    float inv = fdiv(1.0, sqrt_(block_sum(sum) / float(p.n) + p.eps));
+    for (uint j = t; j < p.n; j += 256)
+        p.y.v[base+j] = (p.x.v[base+j] - mean) * inv * p.w.v[j] + p.b.v[j];
+}

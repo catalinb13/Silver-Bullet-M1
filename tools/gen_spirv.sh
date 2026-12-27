@@ -10,6 +10,7 @@ mkdir -p "$out"
 "$glslc" --target-env=vulkan1.3 -O -DPAIRED=1 -o "$out/nemo_read_pair.spv" nemo_read_batch.comp
 "$glslc" --target-env=vulkan1.3 -O -DPAIRED=1 -o "$out/nemo_write_read_pair.spv" nemo_write_read.comp
 for f in *.comp; do "$glslc" --target-env=vulkan1.3 -O -o "$out/${f%.comp}.spv" "$f"; done
+"$glslc" --target-env=vulkan1.3 -O -DDRAFT=1 -o "$out/dflash_attn_rows.spv" nemo_attn_rows.comp
 for f in rms_norm dflash2_conv dflash_attn swiglu dflash_fp8_qdq; do
     "$glslc" --target-env=vulkan1.3 -O -DOUT16=1 -o "$out/${f}_f16.spv" "$f.comp"
 done
@@ -88,6 +89,9 @@ done
 for spec in "q6k 14 128 8" "q6k_dn 14 256 4" "q8 8 256 8" "q8_sm 8 128 16"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DLPR=$4 -o "$out/gemv_f_${1}_soa.spv" gemv_f_soa.comp
+done
+for w in 128 256; do
+    "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=$w -DLPR=4 -DPAIR10=1 -o "$out/nemo_pair$w.spv" moe_gemv_f_soa.comp
 done
 for spec in "mxfp4 39 128 4" "mxfp4_dn 39 256 4"; do
     set -- $spec

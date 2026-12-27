@@ -8,19 +8,20 @@ use crate::backend::Buf;
 use crate::deepseek::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
-/// Rows of the device K/V and indexer caches of an attention layer.
+/// Dense causal limit. Longer sequences require sparse index selection.
 pub(super) const CTX: usize = 2048;
 
 /// A stream block's weights: read (3), write (3), mix (3 x 3, row-major), as one buffer.
 pub(super) struct DevHc(pub(super) Buf);
 
-pub(super) struct DevKv { pub kc: Buf, pub vc: Buf, pub ic: Buf, pub nw: Buf, pub nb: Buf }
+pub(super) struct DevKv { pub kc: Buf, pub vc: Buf, pub ic: Buf, pub nw: Buf, pub nb: Buf, pub qw: Buf, pub qb: Buf }
 
 pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf, Buf)>, pub rnorm: Option<Buf>, pub bias: Option<Buf> }
 
 pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Option<DevFfn>, pub kv: Option<DevKv> }
 
 pub(super) struct NemoDev {
+    pub sparse_work: Option<Buf>,
     pub n: usize,
     pub xs: Buf,
     pub cur: Buf,

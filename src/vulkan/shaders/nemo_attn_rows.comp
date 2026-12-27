@@ -1,0 +1,91 @@
+#version 460
+#pragma use_vulkan_memory_model
+// Short query batches have too few workgroups for the tiled prefill kernel.
+// Give each head a workgroup, scoring independent keys in parallel. Keep the
+// online softmax recurrence in key order, one output dimension per thread.
+#ifdef DRAFT
+layout(local_size_x = 128) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+#include "common.glsl"
+layout(push_constant) uniform P {
+    F32 q; F32 kc; F32 vc; F32 o;
+#ifdef DRAFT
+    uint nh; uint nkv; uint hd; uint start; uint nt; uint win; uint swa; float scale;
+    U16 o16;
+#else
+    uint start; uint nh; uint hd; float scale;
+#endif
+} p;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+#ifdef DRAFT
+shared float red[512];
+#else
+shared float scores[128];
+#endif
+float attention_exp(float x) {
+#ifndef DRAFT
+    if (x < -88.0) return 0.0;
+#endif
+    return exp2(x * 1.4426950408889634);
+}
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x, lane = LANE;
+    uint qa = (t * p.nh + h) * p.hd;
+#ifdef DRAFT
+    uint stride = p.nkv * 128u, base = (h / (p.nh / p.nkv)) * 128u;
+    uint end = p.start + (p.swa != 0u ? t + 1u : p.nt);
+    uint first = p.swa != 0u && end > p.win ? end - p.win : 0u;
+    float q = p.q.v[qa + tid];
+#else
+    uint stride = 256u, base = 0u, first = 0u, end = p.start + t + 1u;
+    V4 qv = V4(uint64_t(p.q)), kv = V4(uint64_t(p.kc));
+    vec4 q0 = qv.v[qa / 4u + lane], q1 = qv.v[qa / 4u + lane + 32u];
+#endif
+    float m = -3.0e38, l = 0.0, acc = 0.0;
+    for (uint tile = first; tile < end; tile += 128u) {
+        uint count = min(128u, end - tile);
+#ifdef DRAFT
+        for (uint j = 0u; j < count; j++) {
+            float part = q * p.kc.v[(tile + j) * stride + base + tid];
+            part = warp_sum(part);
+            if (lane == 0u) red[j * 4u + WARP] = part;
+        }
+#else
+        for (uint j = WARP; j < count; j += NWARPS) {
+            uint k = (tile + j) * 64u + lane;
+            vec4 k0 = kv.v[k], k1 = kv.v[k + 32u];
+            // nemo_kv already stored both caches as f16-rounded floats.
+            float s = warp_sum(dot(q0, k0) + dot(q1, k1));
+            if (lane == 0u) scores[j] = s;
+        }
+#endif
+        barrier();
+        for (uint j = 0u; j < count; j++) {
+#ifdef DRAFT
+            uint r = j * 4u;
+            float s = (red[r] + red[r+1u] + red[r+2u] + red[r+3u]) * p.scale;
+#else
+            float s = scores[j] * p.scale;
+#endif
+            float next_m = max(m, s);
+            float a = attention_exp(m - next_m), pr = attention_exp(s - next_m);
+            float v = p.vc.v[(tile + j) * stride + base + tid];
+
+            acc = fma(acc, a, v * pr);
+            l = fma(l, a, pr);
+            m = next_m;
+        }
+        barrier();
+    }
+#ifdef DRAFT
+    float v = acc / l;
+    p.o.v[qa + tid] = v;
+    if (uint64_t(p.o16) != 0ul)
+        p.o16.v[qa + tid] = uint16_t(packFloat2x16(f16vec2(clamp(v, -65504.0, 65504.0), 0.0)));
+#else
+    p.o.v[qa + tid] = acc * fdiv(1.0, l);
+#endif
+}

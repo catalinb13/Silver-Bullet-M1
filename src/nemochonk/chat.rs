@@ -353,6 +353,9 @@ fn spec_decode(
         .and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
     let mut fallback = false;
     let mut plain_steps = 0usize;
+    if prof {
+        crate::say!("dflash2: initial context {} tokens, draft KV limit {}", m.toks.len(), df.kv_cap);
+    }
     let decode_start = std::time::Instant::now();
     let (mut rounds, mut tot_draft, mut tot_acc) = (0usize, 0usize, 0usize);
     let (mut t_draft, mut t_verify, mut t_rb, mut t_commit) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -400,7 +403,7 @@ fn spec_decode(
         i += 1;
         if i >= n { break; }
 
-        let room = df.kv_cap.min(super::dev::CTX).saturating_sub(m.toks.len() + 1);
+        let room = df.kv_cap.saturating_sub(m.toks.len() + 1);
         let k_eff = (blk - 1).min(n - i).min(room);
         // Compare complete rounds only. Require a 5% deficit to avoid switching
         // on timing noise. The next anchor already belongs to the target.
@@ -677,12 +680,12 @@ fn spec_decode(
         if eof || stopped { break; }
         next = corr;
     }
+    let wall = decode_start.elapsed().as_secs_f64();
     if prof && rounds > 0 {
         let blk = if copies > 0 { 4 } else { blk };
         if copy_threshold.is_some() {
             crate::say!("dflash2: {copies} copy rounds, accepted {hits}/{} copy drafts", copies * 3);
         }
-        let wall = decode_start.elapsed().as_secs_f64();
         let tot_ms = (t_draft + t_verify + t_rb + t_commit) * 1e3;
         crate::say!(
             "dflash2: {} rounds, avg_acc={:.2} tok/rd (accepted {tot_acc}/{tot_draft} drafts, {:.1}%), blk={blk}, draft={:.1}ms ({:.2}ms/rd), verify={:.1}ms ({:.2}ms/rd), rollback={:.1}ms, commit={:.1}ms, total={:.1}ms ({:.2} tok/s)",
@@ -698,6 +701,8 @@ fn spec_decode(
             crate::say!("dflash2 host prof: submit={:.1}ms read={:.1}ms sample={:.1}ms bonus={:.1}ms (rounds={rounds})",
                 v_submit * 1e3, v_read * 1e3, v_sample * 1e3, v_bonus * 1e3);
         }
+    }
+    if prof {
         crate::say!("dflash2: {plain_steps} plain steps, decode wall {:.2} tok/s (excluding initial token)",
             out.len().saturating_sub(1) as f64 / wall.max(1e-9));
     }
@@ -714,7 +719,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
     let out = if let Some(dg) = draft {
-        let kv_cap = super::dev::CTX.min(max_ctx);
+        let kv_cap = max_ctx;
         let mut df = super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, kv_cap)?;
         // Teacher-forced draft diagnostic. Only the reference suffix is scored.
         // Drafting overwrites temporary KV rows, so inject each real row before
@@ -848,13 +853,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
         let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
         let snap = m.init_verify_snap(snap_width(blk), df.target_layers.len())?;
         let taps = df.target_layers.clone();
-        // DFlash's f32 draft cache is capped to the device decode window; a longer prompt still runs plain with the
-        // drafter resident and loaded, and speculative drafting starts again when the context fits.
-        let logits = if ids.len() <= df.kv_cap {
-            m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_ctx_dev(d, addr, nt))?
-        } else {
-            m.prefill(&ids)
-        };
+        let logits = m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_prompt(d, addr, nt, ids.len()))?;
         let (out, _, _) = spec_decode(&mut m, &mut df, &snap, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
         out
     } else {
@@ -959,7 +958,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     // The drafter is loaded here with the target and lives as long as it: the target keeps advancing its context.
     let mut df = match draft {
         Some(dg) => {
-            let mut df = super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, super::dev::CTX.min(max_ctx))?;
+            let mut df = super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, max_ctx)?;
             df.configure_mask_env(g)?;
             Some(df)
         }
@@ -992,13 +991,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let logits = match df.as_mut() {
             Some(d) => {
                 let taps = d.target_layers.clone();
-                let with_taps = ids.len() <= d.kv_cap;
                 crate::serve::alive(c, q.stream, || -> Result<Vec<f32>> {
-                    if with_taps {
-                        Ok(m.prefill_with_taps(&ids[keep..], &taps, |dev, addr, nt| d.commit_ctx_dev(dev, addr, nt))?)
-                    } else {
-                        Ok(m.prefill(&ids[keep..]))
-                    }
+                    m.prefill_with_taps(&ids[keep..], &taps, |dev, addr, nt| d.commit_prompt(dev, addr, nt, ids.len()))
                 })?
             }
             None => crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..])),

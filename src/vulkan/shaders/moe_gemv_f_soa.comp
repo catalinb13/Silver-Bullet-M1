@@ -49,6 +49,48 @@ void main() {
     uint t = k / p.xg;
     uint xbase = (t * p.cols) >> 2u;
 
+#ifdef PAIR10
+    // Exactly two top-10 lists. Each list has distinct IDs. A match
+    // belongs to the first token and writes both slots in one pass.
+    uint peer = 20u;
+    [[unroll]] for (uint j = 0u; j < 10u; j++) {
+        uint slot = (k < 10u ? 10u : 0u) + j;
+        if (p.ids.v[slot] == e) peer = slot;
+    }
+    if (peer < 10u) return;
+    if (peer < 20u) {
+        uint other = ((peer / p.xg) * p.cols) >> 2u;
+        float a = 0.0, b = 0.0;
+        if (row < p.rows) {
+            for (uint i = l_in_row; i < nb; i += uint(LPR)) {
+                uint idx = row * nb + i;
+                uvec4 q = U4R(wbase + uint64_t(idx) * 16ul).v[0];
+                float d = uintBitsToFloat((min(uint(U8(ebase).v[idx]), 240u) + 14u) << 23u);
+                float s = 0.0, t2 = 0.0;
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    uint lo = q[c] & 0x0F0F0F0Fu, hi = (q[c] >> 4u) & 0x0F0F0F0Fu;
+                    vec4 l = vec4(unpackFloat2x16(e2m1_pair_f16(lo)), unpackFloat2x16(e2m1_pair_f16(lo >> 8u))).xzyw;
+                    vec4 h = vec4(unpackFloat2x16(e2m1_pair_f16(hi)), unpackFloat2x16(e2m1_pair_f16(hi >> 8u))).xzyw;
+                    uint x0 = xbase + i*8u + c, x1 = other + i*8u + c;
+                    s += dot(p.x.v[x0], l) + dot(p.x.v[x0+4u], h);
+                    t2 += dot(p.x.v[x1], l) + dot(p.x.v[x1+4u], h);
+                }
+                a = fma(s, d, a);
+                b = fma(t2, d, b);
+            }
+        }
+        // PAIR10 is compiled only with four lanes per row.
+        a += subgroupShuffleXor(a, 2u);
+        b += subgroupShuffleXor(b, 2u);
+        a += subgroupShuffleXor(a, 1u);
+        b += subgroupShuffleXor(b, 1u);
+        if (l_in_row == 0u && row < p.rows) {
+            p.y.v[k * p.rows + row] = finish_val(a);
+            p.y.v[peer * p.rows + row] = finish_val(b);
+        }
+        return;
+    }
+#endif
     float acc = 0.0;
     if (row < p.rows) {
         for (uint i = l_in_row; i < nb; i += uint(LPR)) {
@@ -80,6 +122,12 @@ void main() {
 }
 
 #elif FAST_T == 21
+// Expand four sign bits to independent byte lanes. Magnitudes are <128,
+// so the biased negative (127 ^ x) + 1 cannot carry across bytes.
+vec4 signed_grid(uint x, uint signs) {
+    uint bits = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    return vec4(unpack8((x ^ (0x80808080u ^ (bits * 255u))) + bits)) - 128.0;
+}
 #if FAST_WG > 32
 shared float s_red[FAST_WG / 32][FAST_ROWS];
 #endif
@@ -126,8 +174,8 @@ void main() {
             float d = float(uint16BitsToFloat16(da[r])) * float(1u + 2u * ((sb >> (4u * (ib & 1u))) & 15u));
             uint g0 = iq3s_grid[(qq & 255u) | ((hb << (8u - 2u * l)) & 256u)];
             uint g1 = iq3s_grid[(qq >> 8u) | ((hb << (7u - 2u * l)) & 256u)];
-            vec4 v0 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g0))) ^ ((uvec4(sg) << uvec4(31u, 30u, 29u, 28u)) & 0x80000000u));
-            vec4 v1 = uintBitsToFloat(floatBitsToUint(vec4(unpack8(g1))) ^ ((uvec4(sg) << uvec4(27u, 26u, 25u, 24u)) & 0x80000000u));
+            vec4 v0 = signed_grid(g0, sg);
+            vec4 v1 = signed_grid(g1, sg >> 4u);
             acc[r] = fma(dot(bv0, v0) + dot(bv1, v1), d, acc[r]);
         }
     }

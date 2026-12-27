@@ -297,11 +297,16 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_route", include_bytes!("spv/nemo_route.spv")),
     ("nemo_moe_sched", include_bytes!("spv/nemo_moe_sched.spv")),
     ("nemo_sched_cmds", include_bytes!("spv/nemo_sched_cmds.spv")),
+    ("nemo_pair128", include_bytes!("spv/nemo_pair128.spv")),
+    ("nemo_pair256", include_bytes!("spv/nemo_pair256.spv")),
+    ("nemo_index_norm", include_bytes!("spv/nemo_index_norm.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
+    ("nemo_attn_rows", include_bytes!("spv/nemo_attn_rows.spv")),
+    ("dflash_attn_rows", include_bytes!("spv/dflash_attn_rows.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
@@ -470,6 +475,8 @@ struct Inner {
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
     mm: bool,
+    nemo_rows: bool,
+    check_nemo_rows: bool,
     /// Subgroup size of gemmi_mm / gemm_f_mm (they use no subgroup operation).
     mm_sg: u32,
     /// deltanet subgroup size (32, or 16 on Intel; the kernel needs dk / (4 NC) lanes at most).
@@ -604,6 +611,7 @@ struct State {
     /// STRATA_VK_PROF: timestamps before and after each dispatch outside graphs (its own time, without the copies and
     /// waits before it), names in order, and per-name totals (ns, calls)
     /// printed on drop.
+    stage_prof: bool,
     prof: Option<(vk::QueryPool, Vec<String>, HashMap<String, (u64, usize)>)>,
     /// The prefill position last read from a `step` buffer, and that buffer's address. A host copy into the buffer
     /// clears it, so a chunk reads it once, not once per layer.
@@ -632,10 +640,21 @@ impl Drop for Inner {
             let scale = self.ts_period as f64;
             let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
             let all: f64 = v.iter().filter(|(k, _)| k.as_str() != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
-            eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", self.ts_period, all / 1e6);
-            for (n, (ticks, c)) in v {
-                let ns = *ticks as f64 * scale;
-                eprintln!("prof {n:24} {:9.2} ms {:5.1}% {c:7} calls {:8.2} us", ns / 1e6, ns * 100.0 / all.max(1.0), ns / 1e3 / (*c).max(1) as f64);
+            if st.stage_prof {
+                let rounds = tot.get("head").map_or(0, |v| v.1);
+                if rounds > 0 {
+                    eprintln!("verify stages: {rounds} head passes, {:.3} ms/pass between GPU markers", all / 1e6 / rounds as f64);
+                    for (n, (ticks, c)) in v {
+                        let ns = *ticks as f64 * scale;
+                        eprintln!("stage {n:20} {:7.3} ms/pass {:5.1}% {c:7} calls", ns / 1e6 / rounds as f64, ns * 100.0 / all.max(1.0));
+                    }
+                }
+            } else {
+                eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", self.ts_period, all / 1e6);
+                for (n, (ticks, c)) in v {
+                    let ns = *ticks as f64 * scale;
+                    eprintln!("prof {n:24} {:9.2} ms {:5.1}% {c:7} calls {:8.2} us", ns / 1e6, ns * 100.0 / all.max(1.0), ns / 1e3 / (*c).max(1) as f64);
+                }
             }
         }
         unsafe {
@@ -931,6 +950,7 @@ impl Vk {
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, packed_x: None, dirty_xfer: true, beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
+            stage_prof: crate::backend::profile_stages(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
@@ -949,7 +969,9 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
-        let inner = Inner { timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
+        let nemo_rows = tune_flag("STRATA_VK_NEMO_ROWS", dev_props.vendor_id == 0x106b);
+        let check_nemo_rows = std::env::var("STRATA_VK_NEMO_ROWS").as_deref() == Ok("check");
+        let inner = Inner { nemo_rows, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1349,9 +1371,18 @@ impl Inner {
                 st.cwait = 0;
             }
             if let Some((qp, names, tot)) = &mut st.prof { if !names.is_empty() {
-                let mut t = vec![0u64; 2 * names.len()];
+                let mut t = vec![0u64; if st.stage_prof { names.len() } else { 2 * names.len() }];
                 unsafe { self.dev.get_query_pool_results(*qp, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }?;
                 for (i, n) in names.drain(..).enumerate() {
+                    if st.stage_prof {
+                        // Never bridge a sync or the gap between verify rounds.
+                        if i > 0 && !n.is_empty() {
+                            let e = tot.entry(n).or_default();
+                            e.0 += t[i].saturating_sub(t[i - 1]);
+                            e.1 += 1;
+                        }
+                        continue;
+                    }
                     let e = tot.entry(n).or_default();
                     e.0 += t[2 * i + 1].saturating_sub(t[2 * i]);
                     e.1 += 1;
@@ -1544,6 +1575,24 @@ impl Vk {
         let has_kv = kc != 0 || (kvt != 0 && v != 0);
         self.run("rms_norm", &[self.0.llama, 0, 1, has_kv as u32], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &Ts(ts, self.0.fp64), &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt])
     }
+    /// Optional synchronous comparison on the same live KV, before the next projection.
+    fn check_attention(&self, label: &str, o: u64, o16: u64, n: usize,
+                       reference: impl FnOnce() -> anyhow::Result<()>, rows: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let read = || -> anyhow::Result<Vec<u8>> {
+            let mut v = vec![0; n * if o16 == 0 { 4 } else { 6 }];
+            self.dtoh(&Buf::new(o, 4 * n, ()), 0, &mut v[..4 * n])?;
+            if o16 != 0 { self.dtoh(&Buf::new(o16, 2 * n, ()), 0, &mut v[4 * n..])?; }
+            Ok(v)
+        };
+        reference()?;
+        let expected = read()?;
+        rows()?;
+        let got = read()?;
+        let errors = expected.iter().zip(&got).filter(|(a,b)| a != b).count();
+        assert_eq!(errors, 0, "{label} attention differs in {errors} bytes");
+        Ok(())
+    }
+
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
         let mut pc = Vec::with_capacity(128);
@@ -1559,7 +1608,7 @@ impl Vk {
             if st.batch && (name == "quant_xq" || name == "f32_to_f16") {
                 if st.dirty_xfer { self.0.barrier(cb, false); st.dirty_xfer = false; } else { self.0.barrier_compute(cb); }
             }
-            if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
+            if !st.stage_prof && st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
                 if names.is_empty() { d.cmd_reset_query_pool(cb, *qp, 0, 65536); }
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
             d.cmd_dispatch(cb, groups[0] as u32, groups[1] as u32, groups[2] as u32);
@@ -1567,7 +1616,7 @@ impl Vk {
         if !st.batch || name == "quant_xq" || name == "f32_to_f16" {
             if st.dirty_xfer { self.0.barrier(cb, false); st.dirty_xfer = false; } else { self.0.barrier_compute(cb); }
         }
-        if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
+        if !st.stage_prof && st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
             let label = match (name, spec.get(1).copied()) {
                 ("gemv_q", Some(11)) => "gemv_q:Q3_K",
                 ("gemv_q", Some(13)) => "gemv_q:Q5_K",
@@ -1609,7 +1658,7 @@ impl Vk {
         unsafe {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
             d.cmd_push_constants(cb, self.0.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-            if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
+            if !st.stage_prof && st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
                 if names.is_empty() { d.cmd_reset_query_pool(cb, *qp, 0, 65536); }
                 d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32); } } }
             d.cmd_dispatch_indirect(cb, buf, off);
@@ -1617,7 +1666,7 @@ impl Vk {
         if !st.batch {
             if st.dirty_xfer { self.0.barrier(cb, false); st.dirty_xfer = false; } else { self.0.barrier_compute(cb); }
         }
-        if st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
+        if !st.stage_prof && st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
             let label = format!("{name} indirect");
             unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
         Ok(())
@@ -2427,6 +2476,20 @@ impl Backend for Vk {
         Ok((free, total))
     }
 
+    fn profile_mark(&self, label: &'static str) -> anyhow::Result<()> {
+        let mut st = self.0.st();
+        if !st.stage_prof || st.rec.is_some() { return Ok(()); }
+        let cb = self.0.cb(&mut st)?;
+        if let Some((pool, names, _)) = &mut st.prof {
+            ensure!(names.len() < 65536, "too many stage timestamps before sync");
+            unsafe {
+                if names.is_empty() { self.0.dev.cmd_reset_query_pool(cb, *pool, 0, 65536); }
+                self.0.dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *pool, names.len() as u32);
+            }
+            names.push(label.to_owned());
+        }
+        Ok(())
+    }
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
 
     fn batch_overlaps(&self) -> bool { true }
@@ -3242,6 +3305,21 @@ impl Backend for Vk {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
         self.run("nemo_attn", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
     }
+    fn nemo_pair10(&self, rows: usize, cols: usize, w: u64, stride: usize, ids: u64,
+                   x: u64, xg: usize, y: u64, lim: f32) -> anyhow::Result<bool> {
+        let (name, rpw) = match (rows, cols, xg) {
+            (4096, 768, 10) => ("nemo_pair128", 32),
+            (768, 4096, 1) => ("nemo_pair256", 64),
+            _ => return Ok(false),
+        };
+        if (w | x | stride as u64) & 15 != 0 { return Ok(false); }
+        self.run(name, &self.wspec(GgmlType::MXFP4), [rows / rpw, 20, 1],
+            &[&w, &ids, &x, &y, &(stride as u64), &(rows as u32), &(cols as u32), &(xg as u32), &lim])?;
+        Ok(true)
+    }
+    fn nemo_index_norm(&self, x: u64, w: u64, b: u64, y: u64, n: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
+        self.run("nemo_index_norm", &[], [nt, 1, 1], &[&x, &w, &b, &y, &(n as u32), &eps])
+    }
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
         self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
@@ -3254,7 +3332,17 @@ impl Backend for Vk {
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
         let gx = if nh == 16 && hd == 256 && ((q | kc | vc | o) & 15) == 0 { 1 } else { nh };
-        self.run("nemo_attn_chunk", &[], [gx, nt, 1], &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale])
+        // The prefill tile shares K/V across heads, but leaves only two groups
+        // for block-2 verification. Both cache producers already round to f16.
+        let rows = self.0.nemo_rows && gx == 1 && nh == 16 && hd == 256 && nt <= 4 && p0 >= 32;
+        let dispatch = |kernel, gx| self.run(kernel, &[], [gx, nt, 1],
+            &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale]);
+        if !rows { return dispatch("nemo_attn_chunk", gx); }
+        if self.0.check_nemo_rows {
+            return self.check_attention("target", o, 0, nh * nt * hd,
+                || dispatch("nemo_attn_chunk", gx), || dispatch("nemo_attn_rows", nh));
+        }
+        dispatch("nemo_attn_rows", nh)
     }
     fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
                 h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
@@ -3544,10 +3632,10 @@ impl Backend for Vk {
         Ok(true)
     }
     fn dflash_qknorm_rope(&self, q: u64, k: u64, v: u64, qn: u64, kn: u64, kc: u64, vc: u64,
-                          nh: usize, nkv: usize, hd: usize, pos0: usize, b_len: usize, do_rope: bool, eps: f32, theta: f32) -> anyhow::Result<()> {
+                          nh: usize, nkv: usize, hd: usize, pos0: usize, b_len: usize, do_rope: bool, eps: f32, theta: f32, ring: usize) -> anyhow::Result<()> {
         let gx = if q != 0 { nh + nkv } else { nkv };
         self.run("dflash_qknorm_rope", &[], [gx, b_len, 1], &[&q, &k, &v, &qn, &kn, &kc, &vc,
-                 &(nh as u32), &(nkv as u32), &(hd as u32), &(pos0 as u32), &(do_rope as u32), &eps, &theta])
+                 &(nh as u32), &(nkv as u32), &(hd as u32), &(pos0 as u32), &(do_rope as u32), &eps, &theta, &(ring as u32)])
     }
     fn dflash_attn(&self, q: u64, kc: u64, vc: u64, o: u64, nh: usize, nkv: usize, hd: usize,
                    start: usize, b_len: usize, win: usize, swa: bool, scale: f32) -> anyhow::Result<()> {
@@ -3556,8 +3644,15 @@ impl Backend for Vk {
     }
     fn dflash_attn_f16(&self, q: u64, kc: u64, vc: u64, o: u64, o16: u64, nh: usize, nkv: usize, hd: usize,
                        start: usize, b_len: usize, win: usize, swa: bool, scale: f32) -> anyhow::Result<bool> {
-        self.run("dflash_attn_f16", &[], [nh, b_len, 1], &[&q, &kc, &vc, &o,
-                 &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(b_len as u32), &(win as u32), &(swa as u32), &scale, &o16])?;
+        let rows = self.0.nemo_rows && hd == 128 && b_len <= 4 && start >= 32;
+        let dispatch = |kernel| self.run(kernel, &[], [nh, b_len, 1], &[&q, &kc, &vc, &o,
+                 &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(b_len as u32), &(win as u32), &(swa as u32), &scale, &o16]);
+        if rows && self.0.check_nemo_rows {
+            self.check_attention("draft", o, o16, nh * b_len * hd,
+                || dispatch("dflash_attn_f16"), || dispatch("dflash_attn_rows"))?;
+        } else {
+            dispatch(if rows { "dflash_attn_rows" } else { "dflash_attn_f16" })?;
+        }
         Ok(true)
     }
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
