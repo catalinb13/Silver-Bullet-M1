@@ -280,13 +280,21 @@ fn main() {
                 for &a in addrs { push_u64(&mut pc, a); }
                 for &d in dims { push_u32(&mut pc, d as u32); }
                 if let Some(f) = scale { push_f32(&mut pc, f); }
-                let pipe = ctx.load_pipe(&format!("src/vulkan/spv/{name}.spv"), &[]);
+                let path = if name.ends_with(".spv") { name.to_owned() } else { format!("src/vulkan/spv/{name}.spv") };
+                let pipe = ctx.load_pipe(&path, &[]);
                 let dt = ctx.run_timed(pipe, &pc, x as u32, y as u32, 6, 3);
                 println!("{name}: {:.1} us", dt * 1e6);
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }
             };
-            run("nemo_scores", &[input(nt*512), input(nt*4), input(n*128), scores],
-                &[nt,n], Some(512f32.sqrt().recip()), n.div_ceil(8), nt);
+            let inputs = [input(nt*512), input(nt*4), input(n*128), scores];
+            let mut reference = Vec::new();
+            for name in args[4..].iter().map(String::as_str).chain(["nemo_scores"]) {
+                unsafe { std::ptr::write_bytes(sp, 0xff, nt*n*4); }
+                run(name, &inputs, &[nt,n], Some(512f32.sqrt().recip()), n.div_ceil(8), nt);
+                let current = unsafe { std::slice::from_raw_parts(sp.cast::<u32>(), nt*n) };
+                if reference.is_empty() { reference.extend_from_slice(current); }
+                else { assert!(reference == current, "different score bits for {name}"); }
+            }
             run("nemo_select", &[scores, ids], &[nt,n], None, nt, 1);
             for t in 0..nt {
                 let row = unsafe { std::slice::from_raw_parts(sp.cast::<u32>().add(t*n), n-nt+t+1) };
