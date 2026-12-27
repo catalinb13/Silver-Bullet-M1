@@ -6,6 +6,9 @@ layout(local_size_x = 128) in;
 layout(push_constant) uniform P {
     F32 q; F32 kc; F32 vc; F32 o;
     uint nh; uint nkv; uint hd; uint start; uint b_len; uint win; uint swa; float scale;
+#ifdef OUT16
+    U16 o16;
+#endif
 } p;
 shared float sq[256];
 shared float red[4];
@@ -20,7 +23,8 @@ void main() {
     for (uint i = tid; i < hd; i += 128u) sq[i] = p.q.v[qa + i];
     barrier();
     uint lo = (p.swa != 0u && p.start + t + 1u > p.win) ? (p.start + t + 1u - p.win) : 0u;
-    uint hi = p.start + p.b_len;
+    // Sliding-window draft layers are causal; the full-attention layer sees the whole draft block.
+    uint hi = (p.swa != 0u) ? (p.start + t + 1u) : (p.start + p.b_len);
     float acc = 0.0;
     float m = -3.0e38, l = 0.0;
     // Exact online softmax: each thread owns d = tid (for hd == 128, 1 elem/thread!).
@@ -42,7 +46,14 @@ void main() {
         if (tid < hd) d_acc = fma(d_acc, alpha, pr * p.vc.v[kbase + tid]);
         barrier();
     }
-    if (tid < hd) p.o.v[qa + tid] = d_acc / l;
+    if (tid < hd) {
+        float v = d_acc / l;
+        p.o.v[qa + tid] = v;
+#ifdef OUT16
+        if (uint64_t(p.o16) != 0ul)
+            p.o16.v[qa + tid] = uint16_t(packFloat2x16(f16vec2(clamp(v, -65504.0, 65504.0), 0.0)));
+#endif
+    }
     if (hd > 128u) {
         // Fallback loop for hd > 128 (unused for NemoChonk DFlash2 hd=128).
         for (uint d = 128u + tid; d < hd; d += 128u) {
@@ -58,7 +69,14 @@ void main() {
                 m2 = mn; l2 = fma(l2, a, pr);
                 o2 = fma(o2, a, pr * p.vc.v[kbase + d]);
             }
-            p.o.v[qa + d] = o2 / l2;
+            {
+                float v = o2 / l2;
+                p.o.v[qa + d] = v;
+#ifdef OUT16
+                if (uint64_t(p.o16) != 0ul)
+                    p.o16.v[qa + d] = uint16_t(packFloat2x16(f16vec2(clamp(v, -65504.0, 65504.0), 0.0)));
+#endif
+            }
         }
     }
 }

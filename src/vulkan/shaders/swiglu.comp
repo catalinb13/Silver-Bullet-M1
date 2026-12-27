@@ -1,10 +1,21 @@
 #version 460
 layout(local_size_x = 256) in;
 #include "common.glsl"
-layout(push_constant) uniform P { F32 g; F32 u; uint n; } p;
+layout(push_constant) uniform P { F32 g; F32 u; uint n;
+#ifdef OUT16
+    U16 o16;
+#endif
+} p;
 
 // g = silu(g) * u.
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i < p.n) p.g.v[i] = silu(p.g.v[i]) * p.u.v[i];
+    if (i < p.n) {
+        float v = silu(p.g.v[i]) * p.u.v[i];
+        p.g.v[i] = v;
+#ifdef OUT16
+        if (uint64_t(p.o16) != 0ul)
+            p.o16.v[i] = uint16_t(packFloat2x16(f16vec2(clamp(v, -65504.0, 65504.0), 0.0)));
+#endif
+    }
 }

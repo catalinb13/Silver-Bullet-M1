@@ -1,0 +1,74 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// NemoChonk MoE finish for nt=2: weighted expert down combine + RMS norm + latent_up Q8_0 GEMV + shared add
+// in one workgroup grid. Matches nemo_moe_combine_norm (VERIFY=1) and gemvn_q8_m2_add_soa bitwise.
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U2R { uvec2 v[]; };
+layout(push_constant) uniform P {
+    F32 down; F32 wts; F32 rnorm; F32 shp; F32 y;
+    uint64_t w;
+    uint rows; uint cols; uint ys; uint nl; uint k; uint nt; float eps;
+} p;
+int sb_(uint x) { return int(x << 24u) >> 24; }
+vec4 u32_i8(uint q) { return vec4(unpack8(q ^ 0x80808080u)) - 128.0; }
+shared float sx[2048];
+shared float inv_s[2];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint nl = p.nl, k = p.k;
+    for (uint t = 0u; t < 2u; t++) {
+        float ss = 0.0;
+        for (uint i = tid; i < nl; i += 256u) {
+            precise float acc = 0.0;
+            for (uint j = 0u; j < k; j++) {
+                float w = p.wts.v[t * k + j];
+                acc = fma(w, p.down.v[(t * k + j) * nl + i], acc);
+            }
+            float x = 0.0 + acc;
+            sx[t * 1024u + i] = x;
+            ss = fma(x, x, ss);
+        }
+        float total = block_sum(ss);
+        if (tid == 0u) inv_s[t] = fdiv(1.0, sqrt_(fdiv(total, float(nl)) + p.eps));
+        barrier();
+    }
+    barrier();
+    for (uint idx = tid; idx < 2u * nl; idx += 256u) {
+        uint t = idx / nl, i = idx - t * nl;
+        sx[t * 1024u + i] = sx[t * 1024u + i] * inv_s[t] * p.rnorm.v[i];
+    }
+    barrier();
+    uint r_in_wg = tid >> 3u, l_in_row = tid & 7u;
+    uint row = gl_WorkGroupID.x * 32u + r_in_wg;
+    uint nb = nl >> 5u;
+    uint64_t d_base = p.w + uint64_t(p.rows) * uint64_t(nb) * 32ul;
+    float acc0 = 0.0, acc1 = 0.0;
+    uint jq = l_in_row & 3u, b_in_row = l_in_row >> 2u;
+    if (row < p.rows) {
+        for (uint i = b_in_row; i < nb; i += 2u) {
+            uint idx = row * nb + i;
+            uvec2 q0 = U2R(p.w + uint64_t(idx) * 32ul + uint64_t(jq) * 8ul).v[0];
+            float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            uint xf = i * 32u + jq * 8u;
+            uint qa[2] = uint[2](q0.x, q0.y);
+            [[unroll]] for (uint kk = 0u; kk < 2u; kk++) {
+                vec4 wv = u32_i8(qa[kk]) * d;
+                uint b = xf + kk * 4u;
+                acc0 += dot(vec4(sx[b], sx[b + 1u], sx[b + 2u], sx[b + 3u]), wv);
+                acc1 += dot(vec4(sx[1024u + b], sx[1025u + b], sx[1026u + b], sx[1027u + b]), wv);
+            }
+        }
+    }
+    acc0 += subgroupShuffleXor(acc0, 4u);
+    acc0 += subgroupShuffleXor(acc0, 2u);
+    acc0 += subgroupShuffleXor(acc0, 1u);
+    acc1 += subgroupShuffleXor(acc1, 4u);
+    acc1 += subgroupShuffleXor(acc1, 2u);
+    acc1 += subgroupShuffleXor(acc1, 1u);
+    if (l_in_row == 0u && row < p.rows) {
+        p.y.v[row] = acc0 + p.shp.v[row];
+        p.y.v[p.ys + row] = acc1 + p.shp.v[p.ys + row];
+    }
+}

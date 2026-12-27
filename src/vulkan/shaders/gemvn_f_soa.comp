@@ -26,12 +26,20 @@ layout(local_size_x = FAST_WG) in;
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U2R { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
 layout(push_constant) uniform P { uint64_t w; H4 x; F32 y; uint rows; uint cols; uint xs; uint ys; uint nt; float sc; } p;
 #else
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U2R { uvec2 v[]; };
-layout(push_constant) uniform P { uint64_t w; V4 x; F32 y; uint rows; uint cols; uint xs; uint ys; uint nt; float sc; } p;
+layout(push_constant) uniform P { uint64_t w; V4 x; F32 y; uint rows; uint cols; uint xs; uint ys; uint nt; float sc;
+#ifdef ACT_LIM
+    float lim;
+#endif
+#ifdef ADD_EPILOGUE
+    F32 add;
+#endif
+} p;
 #endif
 int sb_(uint x) { return int(x << 24u) >> 24; }
 
@@ -101,8 +109,101 @@ void main() {
     }
 }
 
+#elif FAST_T == 4 && defined(F16_X)
+// Q4_0 SoA draft layout: [packed nibbles: N*16 B][f16 scales: N*2 B]. Four lanes share a 32-value block;
+// each lane holds one packed word (4 low + 4 high nibbles) and dots against two activation quads.
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    const uint RPW = FAST_WG / uint(LPR);
+    uint r_in_wg = tid / uint(LPR);
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint row = gl_WorkGroupID.x * RPW + r_in_wg;
+    uint nb = p.cols >> 5u;
+    uint xs4 = p.xs >> 2u;
+    uint64_t d_base = p.w + uint64_t(p.rows) * uint64_t(nb) * 16ul;
+
+    float acc[MAX_M];
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = 0.0;
+    uint jq = l_in_row & 3u;
+    uint b_in_row = l_in_row >> 2u;
+    if (row < p.rows) {
+        for (uint i = b_in_row; i < nb; i += uint(LPR) >> 2u) {
+            uint idx = row * nb + i;
+            uint q = U32R(p.w + uint64_t(idx) * 16ul + uint64_t(jq) * 4ul).v[0];
+            float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            uint xv = i * 8u + jq;
+            vec4 wlo = vec4(unpack8(q & 0x0F0F0F0Fu)) - 8.0;
+            vec4 whi = vec4(unpack8((q >> 4u) & 0x0F0F0F0Fu)) - 8.0;
+            float sub[MAX_M];
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = 0.0;
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+                sub[m] = dot(vec4(p.x.v[m * xs4 + xv]), wlo) + dot(vec4(p.x.v[m * xs4 + xv + 4u]), whi);
+            }
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = fma(sub[m], d, acc[m]);
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+        float v = acc[m];
+        if (uint(LPR) >= 32u) v += subgroupShuffleXor(v, 16u);
+        if (uint(LPR) >= 16u) v += subgroupShuffleXor(v, 8u);
+        if (uint(LPR) >= 8u)  v += subgroupShuffleXor(v, 4u);
+        if (uint(LPR) >= 4u)  v += subgroupShuffleXor(v, 2u);
+        if (uint(LPR) >= 2u)  v += subgroupShuffleXor(v, 1u);
+        if (l_in_row == 0u && row < p.rows && m < p.nt) p.y.v[m * p.ys + row] = v * p.sc;
+    }
+}
+
+#elif FAST_T == 5 && defined(F16_X)
+// Q5_0 SoA draft layout: [low nibbles: N*16 B][high bits: N*4 B][f16 scales: N*2 B].
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    const uint RPW = FAST_WG / uint(LPR);
+    uint r_in_wg = tid / uint(LPR);
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint row = gl_WorkGroupID.x * RPW + r_in_wg;
+    uint nb = p.cols >> 5u;
+    uint xs4 = p.xs >> 2u;
+    uint64_t N = uint64_t(p.rows) * uint64_t(nb);
+    uint64_t qh_base = p.w + N * 16ul;
+    uint64_t d_base = qh_base + N * 4ul;
+    float acc[MAX_M];
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = 0.0;
+    uint jq = l_in_row & 3u;
+    uint b_in_row = l_in_row >> 2u;
+    if (row < p.rows) {
+        for (uint i = b_in_row; i < nb; i += uint(LPR) >> 2u) {
+            uint idx = row * nb + i;
+            uint q = U32R(p.w + uint64_t(idx) * 16ul + uint64_t(jq) * 4ul).v[0];
+            uint qh = U32R(qh_base + uint64_t(idx) * 4ul).v[0];
+            uint hlo = (qh >> (4u * jq)) & 15u;
+            uint hhi = (qh >> (16u + 4u * jq)) & 15u;
+            uint blo = ((hlo & 1u) << 4u) | ((hlo & 2u) << 11u) | ((hlo & 4u) << 18u) | ((hlo & 8u) << 25u);
+            uint bhi = ((hhi & 1u) << 4u) | ((hhi & 2u) << 11u) | ((hhi & 4u) << 18u) | ((hhi & 8u) << 25u);
+            vec4 wlo = vec4(unpack8((q & 0x0F0F0F0Fu) | blo)) - 16.0;
+            vec4 whi = vec4(unpack8(((q >> 4u) & 0x0F0F0F0Fu) | bhi)) - 16.0;
+            float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            uint xv = i * 8u + jq;
+            float sub[MAX_M];
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = 0.0;
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+                sub[m] = dot(vec4(p.x.v[m * xs4 + xv]), wlo) + dot(vec4(p.x.v[m * xs4 + xv + 4u]), whi);
+            }
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = fma(sub[m], d, acc[m]);
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+        float v = acc[m];
+        if (uint(LPR) >= 32u) v += subgroupShuffleXor(v, 16u);
+        if (uint(LPR) >= 16u) v += subgroupShuffleXor(v, 8u);
+        if (uint(LPR) >= 8u)  v += subgroupShuffleXor(v, 4u);
+        if (uint(LPR) >= 4u)  v += subgroupShuffleXor(v, 2u);
+        if (uint(LPR) >= 2u)  v += subgroupShuffleXor(v, 1u);
+        if (l_in_row == 0u && row < p.rows && m < p.nt) p.y.v[m * p.ys + row] = v * p.sc;
+    }
+}
+
 #elif FAST_T == 8 && defined(F16_X)
-f16vec4 u32_h4(uint q) { return f16vec4(float(sb_(q)), float(sb_(q >> 8u)), float(sb_(q >> 16u)), float(sb_(q >> 24u))); }
+f16vec4 u32_h4(uint q) { return f16vec4(vec4(unpack8(q ^ 0x80808080u)) - 128.0); }
 void main() {
     uint tid = gl_LocalInvocationID.x;
     const uint RPW = FAST_WG / uint(LPR);
@@ -129,9 +230,9 @@ void main() {
             [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) sub[m] = 0.0;
             uint qa[2] = uint[2](q0.x, q0.y);
             [[unroll]] for (uint k = 0u; k < 2u; k++) {
-                f16vec4 wv = u32_h4(qa[k]);
+                vec4 wv = vec4(u32_h4(qa[k]));
                 [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++)
-                    sub[m] += float(dot(p.x.v[m * xs4 + xv + k], wv));
+                    sub[m] += dot(vec4(p.x.v[m * xs4 + xv + k]), wv);
             }
             [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = fma(sub[m], d, acc[m]);
         }
@@ -215,12 +316,20 @@ void main() {
         if (uint(LPR) >= 8u)  v += subgroupShuffleXor(v, 4u);
         if (uint(LPR) >= 4u)  v += subgroupShuffleXor(v, 2u);
         if (uint(LPR) >= 2u)  v += subgroupShuffleXor(v, 1u);
-        if (l_in_row == 0u && row < p.rows && m < p.nt) p.y.v[m * p.ys + row] = v * p.sc;
+        if (l_in_row == 0u && row < p.rows && m < p.nt) {
+            v *= p.sc;
+#ifdef ACT_LIM
+            if (p.lim > 0.0) v = p.lim * tanh(v / p.lim);
+            v = max(v, 0.0);
+            v *= v;
+#endif
+            p.y.v[m * p.ys + row] = v;
+        }
     }
 }
 
 #elif FAST_T == 8
-vec4 u32_i8(uint q) { return vec4(float(sb_(q)), float(sb_(q >> 8u)), float(sb_(q >> 16u)), float(sb_(q >> 24u))); }
+vec4 u32_i8(uint q) { return vec4(unpack8(q ^ 0x80808080u)) - 128.0; }
 void main() {
     uint tid = gl_LocalInvocationID.x;
     const uint RPW = FAST_WG / uint(LPR);
@@ -258,7 +367,18 @@ void main() {
         if (uint(LPR) >= 8u)  v += subgroupShuffleXor(v, 4u);
         if (uint(LPR) >= 4u)  v += subgroupShuffleXor(v, 2u);
         if (uint(LPR) >= 2u)  v += subgroupShuffleXor(v, 1u);
-        if (l_in_row == 0u && row < p.rows && m < p.nt) p.y.v[m * p.ys + row] = v * p.sc;
+        if (l_in_row == 0u && row < p.rows && m < p.nt) {
+            v *= p.sc;
+#ifdef ACT_LIM
+            if (p.lim > 0.0) v = p.lim * tanh(v / p.lim);
+            v = max(v, 0.0);
+            v *= v;
+#endif
+#ifdef ADD_EPILOGUE
+            v += p.add.v[m * p.ys + row];
+#endif
+            p.y.v[m * p.ys + row] = v;
+        }
     }
 }
 

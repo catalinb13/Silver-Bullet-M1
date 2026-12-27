@@ -8,7 +8,11 @@ layout(local_size_x = 256) in;
 // at kvt[2 (r / per)] and kvt[2 (r / per) + 1].
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(push_constant) uniform P { F32 x; F32 w; F32 o; U32 q; uint xs; uint os; uint n; float eps; I32 step; TS_T ts; uint per; uint n_rot; F32 res;
-                                   F32 v; U16 kc; U16 vc; U64 kvt; } p;
+                                   F32 v; U16 kc; U16 vc; U64 kvt;
+#ifdef OUT16
+                                   U16 o16;
+#endif
+                                   } p;
 // The host compiles only the parts a call uses (all on by default): a plain norm then carries no rope, kv store or residual code.
 layout(constant_id = 1) const bool HAS_RES = true;
 layout(constant_id = 2) const bool HAS_ROPE = true;
@@ -66,9 +70,22 @@ void main() {
         for (i = h + gl_LocalInvocationID.x; i + 768 < p.n; i += 1024) {
             float v[4];  // loaded before any store, which may alias x
             [[unroll]] for (uint j = 0; j < 4; j++) v[j] = p.x.v[xo + i + 256 * j] * sc * p.w.v[i + 256 * j];
-            [[unroll]] for (uint j = 0; j < 4; j++) p.o.v[oo + i + 256 * j] = v[j];
+            [[unroll]] for (uint j = 0; j < 4; j++) {
+                p.o.v[oo + i + 256 * j] = v[j];
+#ifdef OUT16
+                if (uint64_t(p.o16) != 0ul)
+                    p.o16.v[r * p.n + i + 256 * j] = uint16_t(packFloat2x16(f16vec2(clamp(v[j], -65504.0, 65504.0), 0.0)));
+#endif
+            }
         }
-        for (; i < p.n; i += 256) p.o.v[oo + i] = p.x.v[xo + i] * sc * p.w.v[i];
+        for (; i < p.n; i += 256) {
+            float v = p.x.v[xo + i] * sc * p.w.v[i];
+            p.o.v[oo + i] = v;
+#ifdef OUT16
+            if (uint64_t(p.o16) != 0ul)
+                p.o16.v[r * p.n + i] = uint16_t(packFloat2x16(f16vec2(clamp(v, -65504.0, 65504.0), 0.0)));
+#endif
+        }
     }
     bool rows = uint64_t(p.kvt) != 0;
     if (HAS_KV && (uint64_t(p.kc) != 0 || (rows && uint64_t(p.v) != 0))) {

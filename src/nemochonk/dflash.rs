@@ -1,12 +1,14 @@
 //! GPU-accelerated DFlash2 parallel block-diffusion drafter for NemoChonk (`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`).
 //! Runs directly on NemoChonk's Vulkan device, reusing target `tok_embd` and `out_w` (`output.weight`) with zero duplication.
 //! Supports `no_rope_layers`, per-layer sliding-window bidirectional attention, `GroupedDynamicCausalConv`, and `CandidateSelector`.
-use crate::backend::Buf;
+use crate::backend::{Backend, Buf, GpuTensor};
 use crate::deepseek::mat::{Mat, dev::{self, Dev}};
 use crate::gguf::Gguf;
 use crate::ops::Sampler;
 use crate::quant::GgmlType;
 use anyhow::{Context, Result, ensure};
+use half::f16;
+use rayon::prelude::*;
 
 struct DfConv<'a> {
     base: Buf,    // [2, K, H] f32 on device
@@ -83,6 +85,15 @@ pub struct NemoDFlash<'a> {
     logits: Buf,
     h_proj: Buf,
     tq: Buf,
+    /// Dual f16 activation copies consumed directly by the draft's f16 GEMV inputs.
+    f16a: Buf,
+    f16b: Buf,
+    /// Gather-row device ids and host shortlist for the sampled draft head.
+    head_ids: Buf,
+    head_short: Vec<u32>,
+    /// Contiguous cached rows of the target head for the dynamic shortlist.
+    head_cache: Option<Buf>,
+    head_cached: Vec<u32>,
     max_commit: usize,
     no_selector: bool,
     qdq: bool,
@@ -102,6 +113,158 @@ fn load_dev<'a>(g: &'a Gguf, d: &mut Dev, name: &str) -> Result<Mat<'a>> {
     m.gpu = d.upload(m.data, m.ty, m.rows, m.cols, m.scale);
     ensure!(m.gpu.is_some(), "dflash: failed to upload {name} ({} {}x{}) to GPU", m.ty.name(), m.rows, m.cols);
     Ok(m)
+}
+
+/// Draft-layer matrices may be repacked to Q4_0 SoA when `STRATA_DFLASH_Q4` is set. The target verifier and
+/// rejection sampler keep the decoded distribution exact; only the proposal weights are approximated.
+fn load_dev_draft_q4<'a>(g: &'a Gguf, d: &mut Dev, name: &str) -> Result<Mat<'a>> {
+    let mut m = Mat::load_host(g, name)?;
+    if m.ty == GgmlType::Q8_0 && m.cols % 32 == 0 {
+        if std::env::var_os("STRATA_DFLASH_Q4").is_some() {
+            let q4 = q8_to_q4_0_soa(m.data);
+            m.gpu = d.upload_heap(m.data, &q4, GgmlType::Q4_0, m.rows, m.cols, m.scale);
+            m.ty = GgmlType::Q4_0;
+            ensure!(m.gpu.is_some(), "dflash: failed to upload Q4_0 {name} ({}x{}) to GPU", m.rows, m.cols);
+            return Ok(m);
+        }
+        if std::env::var_os("STRATA_DFLASH_Q5").is_some() {
+            let q5 = q8_to_q5_0_soa(m.data);
+            m.gpu = d.upload_heap(m.data, &q5, GgmlType::Q5_0, m.rows, m.cols, m.scale);
+            m.ty = GgmlType::Q5_0;
+            ensure!(m.gpu.is_some(), "dflash: failed to upload Q5_0 {name} ({}x{}) to GPU", m.rows, m.cols);
+            return Ok(m);
+        }
+        if std::env::var_os("STRATA_DFLASH_Q6").is_some() && m.cols % 256 == 0 && d.parts[0].be.supports_soa() {
+            let q6 = q8_to_q6k(m.data);
+            if !q6.is_empty() {
+                m.gpu = d.upload_heap(m.data, &q6, GgmlType::Q6K, m.rows, m.cols, m.scale);
+                m.ty = GgmlType::Q6K;
+                ensure!(m.gpu.is_some(), "dflash: failed to upload Q6_K {name} ({}x{}) to GPU", m.rows, m.cols);
+                return Ok(m);
+            }
+        }
+    }
+    load_dev(g, d, name)
+}
+
+/// Requantize Q8_0 rows to standard Q6_K AoS blocks (later repacked to SoA by the upload path).
+fn q8_to_q6k(src: &[u8]) -> Vec<u8> {
+    if src.len() % (34 * 8) != 0 { return Vec::new(); }
+    let nb = src.len() / (34 * 8);
+    let mut out = vec![0u8; nb * 210];
+    out.par_chunks_exact_mut(210).enumerate().for_each(|(bi, dst)| {
+        let mut vals = [0f32; 256];
+        for j in 0..8 {
+            let s = &src[(bi * 8 + j) * 34..(bi * 8 + j + 1) * 34];
+            let d8 = f16::from_le_bytes([s[0], s[1]]).to_f32();
+            for k in 0..32 { vals[j * 32 + k] = s[2 + k] as i8 as f32 * d8; }
+        }
+        let mut scales = [0f32; 16];
+        for ib in 0..16 {
+            let mut amax = 0f32;
+            for j in 0..16 { amax = amax.max(vals[ib * 16 + j].abs()); }
+            scales[ib] = amax / 31.0;
+        }
+        let max_scale = scales.iter().copied().fold(0f32, f32::max);
+        if max_scale == 0.0 { return; }
+        let d16 = f16::from_f32(max_scale / 127.0);
+        let d = d16.to_f32();
+        let mut sc = [0i8; 16];
+        for ib in 0..16 { sc[ib] = (scales[ib] / d).round().clamp(0.0, 127.0) as i8; }
+        let mut q = [0u8; 256];
+        for ib in 0..16 {
+            let denom = d * sc[ib] as f32;
+            for k in 0..16 {
+                let v = if denom != 0.0 { (vals[ib * 16 + k] / denom).round().clamp(-32.0, 31.0) as i32 } else { 0 };
+                q[ib * 16 + k] = (v + 32) as u8;
+            }
+        }
+        let (ql, qh) = dst.split_at_mut(128);
+        for section in 0..2 {
+            let (base, qlo, qho) = (section * 128, section * 64, section * 32);
+            for l in 0..32 {
+                let (q1, q2, q3, q4) = (q[base + l], q[base + l + 32], q[base + l + 64], q[base + l + 96]);
+                ql[qlo + l] = (q1 & 15) | ((q3 & 15) << 4);
+                ql[qlo + l + 32] = (q2 & 15) | ((q4 & 15) << 4);
+                qh[qho + l] = ((q1 >> 4) & 3) | (((q2 >> 4) & 3) << 2) | (((q3 >> 4) & 3) << 4) | (((q4 >> 4) & 3) << 6);
+            }
+        }
+        for ib in 0..16 { dst[192 + ib] = sc[ib] as u8; }
+        dst[208..210].copy_from_slice(&d16.to_le_bytes());
+    });
+    out
+}
+
+/// Repack Q8_0 draft weights to the Q5_0 SoA layout read by `gemvn_q5_0_f16_m2_soa`:
+/// `[low nibbles: N*16][high bits: N*4][f16 scales: N*2]`.
+fn q8_to_q5_0_soa(src: &[u8]) -> Vec<u8> {
+    if src.len() % 34 != 0 { return Vec::new(); }
+    let nb = src.len() / 34;
+    let mut qs = vec![0u8; nb * 16];
+    let mut qh = vec![0u8; nb * 4];
+    let mut ds = vec![0u8; nb * 2];
+    qs.par_chunks_exact_mut(16).zip(qh.par_chunks_exact_mut(4)).zip(ds.par_chunks_exact_mut(2))
+        .enumerate().for_each(|(bi, ((qdst, hdst), ddst))| {
+        let s = &src[bi * 34..(bi + 1) * 34];
+        let d8 = f16::from_le_bytes([s[0], s[1]]).to_f32();
+        let mut vals = [0f32; 32];
+        let mut amax = 0f32;
+        let mut max_v = 0f32;
+        for j in 0..32 {
+            let v = s[2 + j] as i8 as f32 * d8;
+            vals[j] = v;
+            let av = v.abs();
+            if av > amax { amax = av; max_v = v; }
+        }
+        let d = max_v / -16.0;
+        let inv = if d != 0.0 { 1.0 / d } else { 0.0 };
+        ddst.copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        let mut q = [0u32; 32];
+        for j in 0..32 { q[j] = ((vals[j] * inv).round() as i32 + 16).clamp(0, 31) as u32; }
+        for j in 0..16 { qdst[j] = (q[j] & 15) as u8 | (((q[j + 16] & 15) as u8) << 4); }
+        let mut bits = 0u32;
+        for j in 0..32 { bits |= ((q[j] >> 4) & 1) << j; }
+        hdst.copy_from_slice(&bits.to_le_bytes());
+    });
+    let mut out = Vec::with_capacity(nb * 22);
+    out.extend_from_slice(&qs);
+    out.extend_from_slice(&qh);
+    out.extend_from_slice(&ds);
+    out
+}
+
+/// Repack Q8_0 draft weights to the Q4_0 SoA layout read by `gemvn_q4_f16_m2_soa`: packed nibbles for all
+/// blocks, then all f16 scales. Signed max-value orientation matches `gguf.rs`'s Q4_0 quantizer.
+fn q8_to_q4_0_soa(src: &[u8]) -> Vec<u8> {
+    if src.len() % 34 != 0 { return Vec::new(); }
+    let nb = src.len() / 34;
+    let mut qs = vec![0u8; nb * 16];
+    let mut ds = vec![0u8; nb * 2];
+    qs.par_chunks_exact_mut(16).zip(ds.par_chunks_exact_mut(2)).enumerate().for_each(|(bi, (qdst, ddst))| {
+        let s = &src[bi * 34..(bi + 1) * 34];
+        let d8 = f16::from_le_bytes([s[0], s[1]]).to_f32();
+        let mut vals = [0f32; 32];
+        let mut amax = 0f32;
+        let mut max_v = 0f32;
+        for j in 0..32 {
+            let v = s[2 + j] as i8 as f32 * d8;
+            vals[j] = v;
+            let av = v.abs();
+            if av > amax { amax = av; max_v = v; }
+        }
+        let d = max_v / -8.0;
+        let inv = if d != 0.0 { 1.0 / d } else { 0.0 };
+        ddst.copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        for j in 0..16 {
+            let q0 = ((vals[j] * inv).round() as i32 + 8).clamp(0, 15) as u8;
+            let q1 = ((vals[j + 16] * inv).round() as i32 + 8).clamp(0, 15) as u8;
+            qdst[j] = q0 | (q1 << 4);
+        }
+    });
+    let mut out = Vec::with_capacity(nb * 18);
+    out.extend_from_slice(&qs);
+    out.extend_from_slice(&ds);
+    out
 }
 
 fn up_f32(d: &Dev, v: &[f32], name: &str) -> Result<Buf> {
@@ -196,18 +359,18 @@ impl<'a> NemoDFlash<'a> {
             let ffn_norm = up_f32(&d, &vec_f32(g, &format!("dflash.blk.{il}.ffn_norm.weight"))?, "ffn_norm")?;
             let q_norm = up_f32(&d, &vec_f32(g, &format!("dflash.blk.{il}.attn_q_norm.weight"))?, "q_norm")?;
             let k_norm = up_f32(&d, &vec_f32(g, &format!("dflash.blk.{il}.attn_k_norm.weight"))?, "k_norm")?;
-            let wq = load_dev(g, &mut d, &format!("dflash.blk.{il}.attn_q.weight"))?;
-            let wk = load_dev(g, &mut d, &format!("dflash.blk.{il}.attn_k.weight"))?;
-            let wv = load_dev(g, &mut d, &format!("dflash.blk.{il}.attn_v.weight"))?;
-            let wo = load_dev(g, &mut d, &format!("dflash.blk.{il}.attn_output.weight"))?;
-            let gate = load_dev(g, &mut d, &format!("dflash.blk.{il}.ffn_gate.weight"))?;
-            let up = load_dev(g, &mut d, &format!("dflash.blk.{il}.ffn_up.weight"))?;
-            let down = load_dev(g, &mut d, &format!("dflash.blk.{il}.ffn_down.weight"))?;
+            let wq = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.attn_q.weight"))?;
+            let wk = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.attn_k.weight"))?;
+            let wv = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.attn_v.weight"))?;
+            let wo = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.attn_output.weight"))?;
+            let gate = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.ffn_gate.weight"))?;
+            let up = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.ffn_up.weight"))?;
+            let down = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.ffn_down.weight"))?;
             let (attn_conv, mlp_conv) = if conv_k > 0 {
                 let ab = up_f32(&d, &vec_f32(g, &format!("dflash.blk.{il}.attn_conv_base.weight"))?, "attn_conv_base")?;
-                let ap = load_dev(g, &mut d, &format!("dflash.blk.{il}.attn_conv_proj.weight"))?;
+                let ap = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.attn_conv_proj.weight"))?;
                 let mb = up_f32(&d, &vec_f32(g, &format!("dflash.blk.{il}.mlp_conv_base.weight"))?, "mlp_conv_base")?;
-                let mp = load_dev(g, &mut d, &format!("dflash.blk.{il}.mlp_conv_proj.weight"))?;
+                let mp = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.mlp_conv_proj.weight"))?;
                 (Some(DfConv { base: ab, proj: ap }), Some(DfConv { base: mb, proj: mp }))
             } else {
                 (None, None)
@@ -259,8 +422,12 @@ impl<'a> NemoDFlash<'a> {
         let th = b.alloc(4 * max_commit * n_embd)?;
         let logits = b.alloc(4 * (max_b - 1) * target_n_vocab)?;
         let h_proj = b.alloc(4 * (max_b - 1) * sel_r)?;
+        let head_ids = b.alloc(4 * 16384)?;
         // fp8-E4M3 QDQ copy of the concatenated tap rows that `fc` projects.
         let tq = b.alloc(4 * max_commit * fc.cols)?;
+        let f16_row_stride = fc.cols.max(n_ff);
+        let f16a = b.alloc(2 * max_b * f16_row_stride)?;
+        let f16b = b.alloc(2 * max_b * f16_row_stride)?;
         d.drop_repack_tmp();
 
         crate::say!(
@@ -271,10 +438,16 @@ impl<'a> NemoDFlash<'a> {
             block_size, mask_token_id, mask_proxy: None, target_layers, kv_cap, pos: 0,
             n_embd, n_ff, n_head, n_head_kv, head_dim, eps, rope_theta,
             conv_k, conv_gs, swa_window, fc, hidden_norm, out_norm, layers, selector,
-            x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, tq, max_commit,
+            x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, tq, f16a, f16b, head_ids, head_short: Vec::new(),
+            head_cache: None, head_cached: Vec::new(), max_commit,
             no_selector: std::env::var_os("STRATA_DFLASH_NO_SELECTOR").is_some(),
             qdq: std::env::var_os("STRATA_DFLASH_NO_FP8_QDQ").is_none(),
         })
+    }
+
+    pub fn set_head_shortlist(&mut self, ids: &[u32]) {
+        self.head_short.clear();
+        self.head_short.extend(ids.iter().copied().take(16384));
     }
 
     pub fn configure_mask(&mut self, target: &Gguf, rms: f32) -> Result<()> {
@@ -310,12 +483,24 @@ impl<'a> NemoDFlash<'a> {
         if nt == 1 {
             p.be.gemv(&ts[0], x, y)?;
         } else if nt <= 16 {
-            p.be.gemvn(&ts[0], x, m.cols, y, m.rows, nt)?;
+            p.be.gemvn_approx(&ts[0], x, m.cols, y, m.rows, nt)?;
         } else {
             p.be.gemm_dense(&ts[0], nt, x, m.cols, y, m.rows, 0)?;
         }
         drop(owned);
         Ok(())
+    }
+
+    /// Draft projection using a producer-written packed f16 activation when supported; falls back to packing x.
+    fn proj_use(d: &Dev, m: &Mat, x: u64, x16: u64, y: u64, nt: usize) -> Result<()> {
+        if x16 != 0 && nt >= 2 && nt <= 16 {
+            let p = &d.parts[0];
+            let (owned, ts) = d.tensors(p, &[&[*m][..]]).context("dflash: tensor lookup failed")?;
+            let ok = p.be.gemvn_f16x(&ts[0], x16, y, m.rows, nt).unwrap_or(false);
+            drop(owned);
+            if ok { return Ok(()); }
+        }
+        Self::proj(d, m, x, y, nt)
     }
 
     /// Commit `nt` rows of concatenated target taps (`taps_addr`, shape `[nt, n_taps * n_embd]`) into DFlash2's KV cache.
@@ -327,17 +512,33 @@ impl<'a> NemoDFlash<'a> {
         while off < nt {
             let cnt = (nt - off).min(self.max_commit);
             let src = taps_addr + (4 * off * self.fc.cols) as u64;
+            let use16 = cnt <= self.block_size;
             // The drafter's `fc` was trained on per-token fp8-E4M3 QDQ'd tap rows (tessera dflash2_fuse).
-            let src = if self.qdq {
-                b.dflash_fp8_qdq(src, self.tq.addr(), cnt, self.fc.cols)?;
-                self.tq.addr()
-            } else { src };
-            Self::proj(d, &self.fc, src, self.th.addr(), cnt)?;
-            b.rms_norm(self.th.addr(), self.n_embd, self.hidden_norm.addr(), self.th.addr(), self.n_embd, self.n_embd, cnt, self.eps)?;
+            let (src, src16) = if self.qdq {
+                let ok = if use16 {
+                    b.dflash_fp8_qdq_f16(src, self.tq.addr(), self.f16a.addr(), cnt, self.fc.cols)?
+                } else {
+                    b.dflash_fp8_qdq(src, self.tq.addr(), cnt, self.fc.cols)?;
+                    false
+                };
+                (self.tq.addr(), if ok { self.f16a.addr() } else { 0 })
+            } else { (src, 0) };
+            Self::proj_use(d, &self.fc, src, src16, self.th.addr(), cnt)?;
+            let h16 = if use16 {
+                b.rms_norm_f16(self.th.addr(), self.n_embd, self.hidden_norm.addr(), self.th.addr(), self.n_embd,
+                    self.f16a.addr(), self.n_embd, cnt, self.eps)?
+            } else {
+                b.rms_norm(self.th.addr(), self.n_embd, self.hidden_norm.addr(), self.th.addr(), self.n_embd, self.n_embd, cnt, self.eps)?;
+                false
+            };
             let pos0 = self.pos + off;
             for dl in &self.layers {
-                Self::proj(d, &dl.wk, self.th.addr(), self.k.addr(), cnt)?;
-                Self::proj(d, &dl.wv, self.th.addr(), self.v.addr(), cnt)?;
+                let x16 = if h16 { self.f16a.addr() } else { 0 };
+                b.batch(&mut || {
+                    Self::proj_use(d, &dl.wk, self.th.addr(), x16, self.k.addr(), cnt)?;
+                    Self::proj_use(d, &dl.wv, self.th.addr(), x16, self.v.addr(), cnt)?;
+                    Ok(())
+                })?;
                 b.dflash_qknorm_rope(
                     0, self.k.addr(), self.v.addr(), 0, dl.k_norm.addr(), dl.kc.addr(), dl.vc.addr(),
                     self.n_head, self.n_head_kv, self.head_dim, pos0, cnt, !dl.no_rope, self.eps, self.rope_theta,
@@ -362,20 +563,30 @@ impl<'a> NemoDFlash<'a> {
     ) -> Result<(Vec<u32>, Option<Vec<Vec<(usize, f32)>>>)> {
         let k_eff = k_eff.min(self.block_size - 1);
         ensure!(k_eff > 0 && self.pos + k_eff + 1 <= self.kv_cap, "dflash draft out of range");
+        let draft_prof = std::env::var_os("STRATA_DFLASH_DRAFT_PROF").is_some();
+        let t_draft0 = std::time::Instant::now();
         let b_len = k_eff + 1;
+        // The checkpoint was trained with its 16-slot block. A shorter verify width can still run the full
+        // block through the draft layers (the full-attention layer sees the future mask slots) and read only
+        // the first `k_eff` proposals. Opt-in while measuring whether the extra draft work pays for itself.
+        let pad_b = std::env::var("STRATA_DFLASH_PAD_B").ok().and_then(|v| v.parse::<usize>().ok())
+            .map_or(b_len, |v| v.clamp(b_len, self.block_size))
+            .min(self.kv_cap.saturating_sub(self.pos));
         let (ne, nh, nkv, hd, eps) = (self.n_embd, self.n_head, self.n_head_kv, self.head_dim, self.eps);
         let scale = 1.0 / (hd as f32).sqrt();
         let start = self.pos;
 
-        let mut x_host = vec![0f32; b_len * ne];
+        let mut x_host = vec![0f32; pad_b * ne];
         embed_fn(anchor, &mut x_host[..ne]);
         let mut mask_emb = vec![0f32; ne];
-        if let Some(proxy) = self.mask_proxy.as_ref().filter(|_| smp.temp <= 0.0) {
+        // The Q3_K_XL mask 999 row underflows to zero. The draft-only direction estimate is used for every sampler;
+        // the target verifies every proposal, so it cannot change the output distribution.
+        if let Some(proxy) = self.mask_proxy.as_ref() {
             mask_emb.copy_from_slice(proxy);
         } else {
             embed_fn(self.mask_token_id, &mut mask_emb);
         }
-        for t in 1..b_len {
+        for t in 1..pad_b {
             x_host[t * ne..(t + 1) * ne].copy_from_slice(&mask_emb);
         }
 
@@ -384,73 +595,195 @@ impl<'a> NemoDFlash<'a> {
 
         for dl in &self.layers {
             // 1. Attention norm + optional conv prepare
-            b.rms_norm(self.x.addr(), ne, dl.attn_norm.addr(), self.h.addr(), ne, ne, b_len, eps)?;
-            let q_in = if let Some(cv) = &dl.attn_conv {
-                Self::proj(d, &cv.proj, self.h.addr(), self.conv_dyn.addr(), b_len)?;
-                b.dflash2_conv(self.h.addr(), self.conv_dyn.addr(), cv.base.addr(), self.h2.addr(), ne, self.conv_gs, self.conv_k, b_len, 0)?;
-                self.h2.addr()
+            let nh16 = b.rms_norm_f16(self.x.addr(), ne, dl.attn_norm.addr(), self.h.addr(), ne,
+                self.f16a.addr(), ne, pad_b, eps)?;
+            let (q_in, q_in16) = if let Some(cv) = &dl.attn_conv {
+                let xh = if nh16 { self.f16a.addr() } else { 0 };
+                Self::proj_use(d, &cv.proj, self.h.addr(), xh, self.conv_dyn.addr(), pad_b)?;
+                let c16 = b.dflash2_conv_f16(self.h.addr(), self.conv_dyn.addr(), cv.base.addr(), self.h2.addr(),
+                    self.f16b.addr(), ne, self.conv_gs, self.conv_k, pad_b, 0)?;
+                (self.h2.addr(), if c16 { self.f16b.addr() } else { 0 })
             } else {
-                self.h.addr()
+                (self.h.addr(), if nh16 { self.f16a.addr() } else { 0 })
             };
-            Self::proj(d, &dl.wq, q_in, self.q.addr(), b_len)?;
-            Self::proj(d, &dl.wk, q_in, self.k.addr(), b_len)?;
-            Self::proj(d, &dl.wv, q_in, self.v.addr(), b_len)?;
+            b.batch(&mut || {
+                Self::proj_use(d, &dl.wq, q_in, q_in16, self.q.addr(), pad_b)?;
+                Self::proj_use(d, &dl.wk, q_in, q_in16, self.k.addr(), pad_b)?;
+                Self::proj_use(d, &dl.wv, q_in, q_in16, self.v.addr(), pad_b)?;
+                Ok(())
+            })?;
             b.dflash_qknorm_rope(
                 self.q.addr(), self.k.addr(), self.v.addr(),
                 dl.q_norm.addr(), dl.k_norm.addr(), dl.kc.addr(), dl.vc.addr(),
-                nh, nkv, hd, start, b_len, !dl.no_rope, eps, self.rope_theta,
+                nh, nkv, hd, start, pad_b, !dl.no_rope, eps, self.rope_theta,
             )?;
-            b.dflash_attn(
-                self.q.addr(), dl.kc.addr(), dl.vc.addr(), self.att.addr(),
-                nh, nkv, hd, start, b_len, self.swa_window, dl.swa, scale,
+            let att16 = b.dflash_attn_f16(
+                self.q.addr(), dl.kc.addr(), dl.vc.addr(), self.att.addr(), self.f16a.addr(),
+                nh, nkv, hd, start, pad_b, self.swa_window, dl.swa, scale,
             )?;
-            Self::proj(d, &dl.wo, self.att.addr(), self.tmp.addr(), b_len)?;
-            let attn_out = if let Some(cv) = &dl.attn_conv {
-                b.dflash2_conv(self.tmp.addr(), self.conv_dyn.addr(), cv.base.addr(), self.h2.addr(), ne, self.conv_gs, self.conv_k, b_len, 1)?;
-                self.h2.addr()
+            Self::proj_use(d, &dl.wo, self.att.addr(), if att16 { self.f16a.addr() } else { 0 }, self.tmp.addr(), pad_b)?;
+            if let Some(cv) = &dl.attn_conv {
+                b.dflash2_conv_add(self.tmp.addr(), self.conv_dyn.addr(), cv.base.addr(), self.x.addr(), self.x.addr(), ne, self.conv_gs, self.conv_k, pad_b)?;
             } else {
-                self.tmp.addr()
-            };
-            b.add(self.x.addr(), attn_out, b_len * ne)?;
+                b.add(self.x.addr(), self.tmp.addr(), pad_b * ne)?;
+            }
 
             // 2. FFN norm + optional conv prepare + SwiGLU + conv finish
-            b.rms_norm(self.x.addr(), ne, dl.ffn_norm.addr(), self.h.addr(), ne, ne, b_len, eps)?;
-            let m_in = if let Some(cv) = &dl.mlp_conv {
-                Self::proj(d, &cv.proj, self.h.addr(), self.conv_dyn.addr(), b_len)?;
-                b.dflash2_conv(self.h.addr(), self.conv_dyn.addr(), cv.base.addr(), self.h2.addr(), ne, self.conv_gs, self.conv_k, b_len, 0)?;
-                self.h2.addr()
+            let nh16 = b.rms_norm_f16(self.x.addr(), ne, dl.ffn_norm.addr(), self.h.addr(), ne,
+                self.f16a.addr(), ne, pad_b, eps)?;
+            let (m_in, m_in16) = if let Some(cv) = &dl.mlp_conv {
+                let xh = if nh16 { self.f16a.addr() } else { 0 };
+                Self::proj_use(d, &cv.proj, self.h.addr(), xh, self.conv_dyn.addr(), pad_b)?;
+                let c16 = b.dflash2_conv_f16(self.h.addr(), self.conv_dyn.addr(), cv.base.addr(), self.h2.addr(),
+                    self.f16b.addr(), ne, self.conv_gs, self.conv_k, pad_b, 0)?;
+                (self.h2.addr(), if c16 { self.f16b.addr() } else { 0 })
             } else {
-                self.h.addr()
+                (self.h.addr(), if nh16 { self.f16a.addr() } else { 0 })
             };
-            Self::proj(d, &dl.gate, m_in, self.ge.addr(), b_len)?;
-            Self::proj(d, &dl.up, m_in, self.ue.addr(), b_len)?;
-            b.swiglu(self.ge.addr(), self.ue.addr(), b_len * self.n_ff)?;
-            Self::proj(d, &dl.down, self.ge.addr(), self.tmp.addr(), b_len)?;
-            let ffn_out = if let Some(cv) = &dl.mlp_conv {
-                b.dflash2_conv(self.tmp.addr(), self.conv_dyn.addr(), cv.base.addr(), self.h2.addr(), ne, self.conv_gs, self.conv_k, b_len, 1)?;
-                self.h2.addr()
+            b.batch(&mut || {
+                Self::proj_use(d, &dl.gate, m_in, m_in16, self.ge.addr(), pad_b)?;
+                Self::proj_use(d, &dl.up, m_in, m_in16, self.ue.addr(), pad_b)?;
+                Ok(())
+            })?;
+            let ge16 = b.swiglu_f16(self.ge.addr(), self.ue.addr(), self.f16a.addr(), pad_b * self.n_ff)?;
+            Self::proj_use(d, &dl.down, self.ge.addr(), if ge16 { self.f16a.addr() } else { 0 }, self.tmp.addr(), pad_b)?;
+            if let Some(cv) = &dl.mlp_conv {
+                b.dflash2_conv_add(self.tmp.addr(), self.conv_dyn.addr(), cv.base.addr(), self.x.addr(), self.x.addr(), ne, self.conv_gs, self.conv_k, pad_b)?;
             } else {
-                self.tmp.addr()
-            };
-            b.add(self.x.addr(), ffn_out, b_len * ne)?;
+                b.add(self.x.addr(), self.tmp.addr(), pad_b * ne)?;
+            }
         }
 
-        // 3. Final norm + shared target lm_head on slots [1..b_len]
+        // 3. Final norm + shared target lm_head on slots [1..b_len]. The draft-only head may use a prefix of the
+        // target's rows; the target still verifies every proposal against its full output head.
         let x_draft = self.x.addr() + (4 * ne) as u64;
-        b.rms_norm(x_draft, ne, self.out_norm.addr(), self.h.addr(), ne, ne, k_eff, eps)?;
-        Self::proj(d, out_w, self.h.addr(), self.logits.addr(), k_eff)?;
-
+        let out16 = b.rms_norm_f16(x_draft, ne, self.out_norm.addr(), self.h.addr(), ne,
+            self.f16a.addr(), ne, k_eff, eps)?;
+        if draft_prof { let _ = b.sync(); }
+        let t_backbone = std::time::Instant::now();
+        let head_rows = std::env::var("STRATA_DFLASH_HEAD_ROWS").ok()
+            .and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=out_w.rows).contains(n)).unwrap_or(out_w.rows.min(131072));
         let use_sel = self.selector.as_ref().filter(|_| !self.no_selector);
+        let short_ok = use_sel.is_some() && k_eff == 1 && smp.temp > 0.0 && !self.head_short.is_empty()
+            && std::env::var_os("STRATA_DFLASH_NO_SHORTLIST").is_none();
+        let mut short_n: Option<usize> = None;
+        let mut hproj_enqueued = false;
+        if short_ok {
+            let p = &d.parts[0];
+            let (owned, ts) = d.tensors(p, &[&[*out_w][..]]).context("dflash: tensor lookup failed")?;
+            let w = &ts[0];
+            let row_bytes = out_w.ty.row_bytes(out_w.cols as u64) as usize;
+            let cache_try = w.ty == GgmlType::Q5K && !w.soa && out_w.cols.is_multiple_of(256) && out_w.scale == 1.0
+                && std::env::var_os("STRATA_DFLASH_NO_HEADCACHE").is_none();
+            let mut ok = false;
+            if cache_try {
+                let need = 16384usize.saturating_mul(row_bytes);
+                if self.head_cache.as_ref().is_none_or(|c| c.len() < need) {
+                    if let Ok(c) = p.be.alloc(need) { self.head_cache = Some(c); self.head_cached.clear(); }
+                }
+                if let Some(cache_ref) = self.head_cache.clone() {
+                    let cached_n = self.head_cached.len();
+                    let append = cached_n > 0 && self.head_short.len() > cached_n
+                        && self.head_short[..cached_n] == self.head_cached[..];
+                    let start = if append { cached_n } else { 0 };
+                    let new_ids = &self.head_short[start..];
+                    if !new_ids.is_empty() {
+                        let mut raw = Vec::with_capacity(4 * new_ids.len());
+                        for id in new_ids { raw.extend_from_slice(&id.to_le_bytes()); }
+                        b.put(&raw, &self.head_ids, 0)?;
+                    }
+                    let copied = new_ids.is_empty() || p.be.q5k_gather_copy(w.ptr, cache_ref.addr(), self.head_ids.addr(),
+                        new_ids.len(), row_bytes, start).unwrap_or(false);
+                    if copied {
+                        if start == 0 { self.head_cached.clear(); }
+                        self.head_cached.extend_from_slice(new_ids);
+                        let n = self.head_short.len();
+                        let view = GpuTensor::new(out_w.ty, n, out_w.cols,
+                            Buf::new(cache_ref.addr(), n * row_bytes, cache_ref)).with_scale(out_w.scale);
+                        ok = p.be.gemv(&view, self.h.addr(), self.logits.addr()).is_ok();
+                    }
+                }
+            }
+            if !ok {
+                let mut raw = Vec::with_capacity(4 * self.head_short.len());
+                for id in &self.head_short { raw.extend_from_slice(&id.to_le_bytes()); }
+                b.put(&raw, &self.head_ids, 0)?;
+                ok = p.be.gemv_q5k_rows(w, self.head_ids.addr(), self.head_short.len(), self.h.addr(), self.logits.addr(), out_w.scale)?;
+            }
+            drop(owned);
+            if ok {
+                if let Some(sel) = use_sel {
+                    Self::proj_use(d, &sel.hidden_proj, self.h.addr(), if out16 { self.f16a.addr() } else { 0 }, self.h_proj.addr(), k_eff)?;
+                    hproj_enqueued = true;
+                }
+                short_n = Some(self.head_short.len());
+            }
+        }
+        if short_n.is_none() {
+            let head = Mat {
+                rows: head_rows,
+                data: &out_w.data[..head_rows * out_w.ty.row_bytes(out_w.cols as u64)],
+                ..*out_w
+            };
+            Self::proj(d, &head, self.h.addr(), self.logits.addr(), k_eff)?;
+        }
+        if draft_prof { let _ = b.sync(); }
+        let t_head = std::time::Instant::now();
+
         if let Some(sel) = use_sel {
-            Self::proj(d, &sel.hidden_proj, self.h.addr(), self.h_proj.addr(), k_eff)?;
-            let k_top = sel.top_k.min(out_w.rows);
-            let topk = b.topk_rows(self.logits.addr(), out_w.rows, k_eff, k_top)?
-                .context("dflash: GPU topk_rows returned None")?;
+            if !hproj_enqueued {
+                Self::proj_use(d, &sel.hidden_proj, self.h.addr(), if out16 { self.f16a.addr() } else { 0 }, self.h_proj.addr(), k_eff)?;
+                if draft_prof { let _ = b.sync(); }
+            }
+            let t_hproj = std::time::Instant::now();
+            let host_k = std::env::var("STRATA_DFLASH_HOST_TOPK").ok().and_then(|v| v.parse::<usize>().ok());
+            let (topk, k_top) = if let Some(n) = short_n {
+                let k_top = sel.top_k.min(n);
+                let raw = b.topk_rows(self.logits.addr(), n, 1, k_top)?
+                    .context("dflash: GPU shortlist topk_rows returned None")?;
+                let out = raw.into_iter().map(|(i, v)| (self.head_short[i as usize], v)).collect();
+                (out, k_top)
+            } else if let Some(k) = host_k {
+                let k_top = k.clamp(1, head_rows);
+                let logits = b.get::<f32>(&self.logits, 0, k_eff * head_rows)?;
+                let mut out = Vec::with_capacity(k_eff * k_top);
+                for row_i in 0..k_eff {
+                    let row = &logits[row_i * head_rows..(row_i + 1) * head_rows];
+                    let mut ids: Vec<u32> = (0..head_rows as u32).collect();
+                    let cmp = |&a: &u32, &b: &u32| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b));
+                    if k_top < head_rows {
+                        ids.select_nth_unstable_by(k_top - 1, cmp);
+                        ids.truncate(k_top);
+                    }
+                    ids.sort_unstable_by(cmp);
+                    out.extend(ids.into_iter().map(|id| (id, row[id as usize])));
+                }
+                (out, k_top)
+            } else {
+                let k_top = sel.top_k.min(head_rows);
+                let topk = b.topk_rows(self.logits.addr(), head_rows, k_eff, k_top)?
+                    .context("dflash: GPU topk_rows returned None")?;
+                (topk, k_top)
+            };
             let h_proj = b.get::<f32>(&self.h_proj, 0, k_eff * sel.rank)?;
+            let t_topk_get = std::time::Instant::now();
             let (toks, qdists) = Self::select_path_topk(sel, anchor, k_eff, &topk, k_top, &h_proj, smp)?;
-            Ok((toks, if smp.temp > 0.0 { Some(qdists) } else { None }))
+            if draft_prof {
+                let t_sel = std::time::Instant::now();
+                eprintln!(
+                    "draft_prof backbone={:.2}ms head={:.2}ms hproj={:.2}ms topk_get={:.2}ms selector={:.2}ms total={:.2}ms",
+                    (t_backbone - t_draft0).as_secs_f64() * 1e3,
+                    (t_head - t_backbone).as_secs_f64() * 1e3,
+                    (t_hproj - t_head).as_secs_f64() * 1e3,
+                    (t_topk_get - t_hproj).as_secs_f64() * 1e3,
+                    (t_sel - t_topk_get).as_secs_f64() * 1e3,
+                    (t_sel - t_draft0).as_secs_f64() * 1e3,
+                );
+            }
+            let deterministic = std::env::var("STRATA_DFLASH_Q_MODE").is_ok_and(|m| m == "argmax");
+            Ok((toks, if smp.temp > 0.0 && !deterministic { Some(qdists) } else { None }))
         } else {
-            let topk = b.topk_rows(self.logits.addr(), out_w.rows, k_eff, 1)?
+            let topk = b.topk_rows(self.logits.addr(), head_rows, k_eff, 1)?
                 .context("dflash: GPU topk_rows returned None")?;
             let toks = topk.iter().map(|&(id, _)| id).collect();
             Ok((toks, None))
@@ -469,11 +802,12 @@ impl<'a> NemoDFlash<'a> {
         let rank = sel.rank;
         let rb = sel.pred_ty.row_bytes(rank as u64);
         let sb = sel.succ_ty.row_bytes(rank as u64);
-        // Greedy proposals only. The target still verifies each selected token.
-        let gain = if smp.temp <= 0.0 {
-            std::env::var("STRATA_DFLASH_SELECTOR_GAIN").ok()
-                .and_then(|v| v.parse::<f32>().ok()).filter(|v| (0.0..=4.0).contains(v)).unwrap_or(1.0)
-        } else { 1.0 };
+        // The selector adjusts proposal logits only; the target still verifies every selected token.
+        let gain = std::env::var("STRATA_DFLASH_SELECTOR_GAIN").ok()
+            .and_then(|v| v.parse::<f32>().ok()).filter(|v| (0.0..=4.0).contains(v)).unwrap_or(1.0);
+        let q_scale = std::env::var("STRATA_DFLASH_Q_SCALE").ok()
+            .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && (0.05..=20.0).contains(v)).unwrap_or(1.0);
+        let q_mode = std::env::var("STRATA_DFLASH_Q_MODE").unwrap_or_else(|_| "minp".to_owned());
         let mut pred = anchor;
         let mut pred_vec = vec![0f32; rank];
         let mut succ_vec = vec![0f32; rank];
@@ -512,11 +846,15 @@ impl<'a> NemoDFlash<'a> {
                 let ids: Vec<_> = order.iter().map(|&i| cands[i].0).collect();
                 eprintln!("df_rank pos={pos} raw={} ids={ids:?}", cands[0].0);
             }
-            if smp.temp <= 0.0 {
+            if smp.temp <= 0.0 || q_mode == "argmax" {
                 pred = cands[best_i].0;
                 toks.push(pred);
             } else {
-                let (loc_i, q_local) = smp.draft_dist(&scores)?;
+                let (loc_i, q_local) = if q_mode == "softmax" {
+                    smp.draft_dist_softmax(&scores, q_scale)?
+                } else {
+                    smp.draft_dist_scaled(&scores, q_scale)?
+                };
                 pred = cands[loc_i as usize].0;
                 toks.push(pred);
                 let q_mapped = q_local.into_iter().map(|(j, p)| (cands[j].0 as usize, p)).collect();

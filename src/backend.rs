@@ -438,6 +438,46 @@ pub trait Backend: Send {
     /// y[t] = W x[t] for t < nt (1 to 4; x[t] at x + 4 * t * x_stride bytes, y[t] at y + 4 * t * y_stride); each
     /// weight block is read once for all nt.
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
+    /// `gemvn` for draft proposals that may round activations to f16 for speed. The target verifier never uses it;
+    /// the target's rejection sampler keeps the output distribution exact.
+    fn gemvn_approx(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
+        self.gemvn(w, x, x_stride, y, y_stride, nt)
+    }
+    /// Two same-type exact GEMVs (Q6_K or Q8_0 SoA, nt <= 2) sharing one activation; false = use `gemvn` twice.
+    #[allow(clippy::too_many_arguments)]
+    fn gemvn_pair(&self, _wa: &GpuTensor, _wb: &GpuTensor, _x: u64, _xs: usize, _ya: u64, _yb: u64,
+                  _ysa: usize, _ysb: usize, _nt: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Draft head over gathered Q5_K rows: `y[r] = W[ids[r]] x` for one f32 activation row. False = unsupported.
+    fn gemv_q5k_rows(&self, _w: &GpuTensor, _ids: u64, _out_rows: usize, _x: u64, _y: u64, _scale: f32) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Copy gathered 16-byte-aligned weight rows from `src` into a contiguous cache at row `dst_row0`.
+    fn q5k_gather_copy(&self, _src: u64, _dst: u64, _ids: u64, _n_rows: usize, _row_bytes: usize, _dst_row0: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Draft GEMV from an already-packed f16 activation buffer (`[nt, cols]`, tight rows); false = caller falls back.
+    fn gemvn_f16x(&self, _w: &GpuTensor, _x16: u64, _y: u64, _y_stride: usize, _nt: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Exact m2 GEMV with NemoChonk ReLU^2 epilogue; false = caller runs `gemvn` + `relu_sqr`.
+    fn gemvn_relu_sqr(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize, lim: f32) -> anyhow::Result<bool> {
+        self.gemvn(w, x, x_stride, y, y_stride, nt)?;
+        self.relu_sqr(y, nt * w.rows, lim)?;
+        Ok(true)
+    }
+    /// Exact m2 GEMV adding a second output row-major buffer (`y += add`); false = caller runs `gemvn` + `add`.
+    fn gemvn_add(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, add: u64, nt: usize) -> anyhow::Result<bool> {
+        self.gemvn(w, x, x_stride, y, y_stride, nt)?;
+        self.add(y, add, nt * w.rows)?;
+        Ok(true)
+    }
+    /// Pair of narrow BF16 projections (NemoChonk ssm alpha/beta) sharing one activation; false = use `gemvn` twice.
+    fn gemvn_bf16_pair(&self, _wa: &GpuTensor, _wb: &GpuTensor, _x: u64, _xs: usize, _ya: u64, _yb: u64,
+                       _ysa: usize, _ysb: usize, _nt: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Whether `gemvn_argmax` can fuse a four-row projection and exact per-row argmax.
     fn gemvn_argmax_supported(&self, _w: &GpuTensor, _nt: usize) -> bool { false }
     /// Fused four-row GEMV + exact argmax: write `[nt, 2]` (value bits, row index) pairs at `out`,
@@ -581,6 +621,15 @@ pub trait Backend: Send {
     fn topk_rows(&self, _x: u64, _n: usize, _rows: usize, _k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         Ok(None)
     }
+    /// Exact min_p candidate sets for `rows` rows in one device pass chain and one host readback.
+    fn nemo_minp_auto(&self, _x: u64, _n: usize, _rows: usize, _min_p: f32, _cap: usize) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
+        Ok(None)
+    }
+    /// All `(index, value)` pairs at or above each row's precomputed cutoff, up to `cap`; `Ok(None)` when a row
+    /// overflows / is empty or the backend has no filter kernel.
+    fn nemo_minp_filter(&self, _x: u64, _n: usize, _rows: usize, _cutoffs: &[f32], _cap: usize) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
+        Ok(None)
+    }
     /// Row r: vector r % per (n floats) of token r / per, tokens `stride` floats apart.
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()>;
     /// `heads` rows of `stride` floats, `per` per token; token t is at position step[0] + t.
@@ -658,6 +707,12 @@ pub trait Backend: Send {
     fn nemo_conv_state(&self, _qkv: u64, _st: u64, _ch: usize, _nt: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_conv_state not implemented", self.name())
     }
+    /// Fused `nemo_conv_chunk` + state advance + optional rollback snapshots (`prev_state`, `snap_qkv`; 0 = skip).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_conv_chunk_state(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _nt: usize, _nn: usize,
+                             _prev_state: u64, _snap_qkv: u64) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// `nemo_gdp` for `nt` tokens in one launch: `mixed` [nt][ch] (conv output, q and k normalized), `al` [nt][h], `be` [nt][r * h],
     /// `gt` [nt][h * dv]; the state `s` goes through all the tokens; `o` is [nt][h * dv].
     #[allow(clippy::too_many_arguments)]
@@ -670,6 +725,16 @@ pub trait Backend: Send {
     fn nemo_gdp_scan_snap(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64, _snap_st: u64,
                           _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_gdp_scan_snap not implemented", self.name())
+    }
+
+    /// Verify-chunk GDN fused conv + state snapshots + delta-net scan + per-head RMS norm; false = use separate kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_conv_scan_norm(&self, _qkv: u64, _conv_state: u64, _conv_w: u64, _norm_w: u64,
+                               _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _state: u64, _o: u64,
+                               _prev_conv: u64, _snap_qkv: u64, _snap_st: u64,
+                               _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize,
+                               _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<bool> {
+        Ok(false)
     }
     /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
     /// (`n` floats each).
@@ -702,6 +767,17 @@ pub trait Backend: Send {
         self.nemo_write(x, mix, wr, u, n)
     }
     fn nemo_write_batch(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write_batch not implemented", self.name()) }
+    /// Fused `nemo_write_batch` + `nemo_read_batch` on the new streams.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_write_read(&self, x: u64, mix: u64, wr: u64, u: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, nt: usize) -> anyhow::Result<()> {
+        self.nemo_write_batch(x, mix, wr, u, n, nt)?;
+        self.nemo_read_batch(x, w, norm, o, n, eps, nt)
+    }
+    /// Fused `nemo_write_batch` + `nemo_read_pair` on the new streams.
+    fn nemo_write_read_pair(&self, x: u64, mix: u64, wr: u64, u: u64, reads: [[u64; 3]; 2], n: usize, eps: f32, nt: usize) -> anyhow::Result<()> {
+        self.nemo_write_batch(x, mix, wr, u, n, nt)?;
+        self.nemo_read_pair(x, reads, n, eps, nt)
+    }
     /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
@@ -977,8 +1053,51 @@ pub trait Backend: Send {
         }
         Ok(())
     }
+    /// `rms_norm` additionally writing the f16 copy of `out`; false = f16 output unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_f16(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, _out16: u64,
+                    n: usize, rows: usize, eps: f32) -> anyhow::Result<bool> {
+        self.rms_norm(x, x_stride, w, out, out_stride, n, rows, eps)?;
+        Ok(false)
+    }
+    /// `dflash2_conv` additionally writing the f16 copy of `out`; false = f16 output unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_conv_f16(&self, x: u64, dyn_w: u64, base: u64, out: u64, _out16: u64,
+                        h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<bool> {
+        self.dflash2_conv(x, dyn_w, base, out, h, gs, k, t, part)?;
+        Ok(false)
+    }
+    /// `dflash_attn` additionally writing the f16 copy of `o`; false = f16 output unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn dflash_attn_f16(&self, q: u64, kc: u64, vc: u64, o: u64, _o16: u64, nh: usize, nkv: usize, hd: usize,
+                       start: usize, b_len: usize, win: usize, swa: bool, scale: f32) -> anyhow::Result<bool> {
+        self.dflash_attn(q, kc, vc, o, nh, nkv, hd, start, b_len, win, swa, scale)?;
+        Ok(false)
+    }
+    /// Fused nt=2 MoE combine/norm + latent_up Q8_0 + shared add; false = use the split kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_lat_fused(&self, _w: &GpuTensor, _down: u64, _wts: u64, _rnorm: u64, _shared: u64, _out: u64,
+                          _ys: usize, _nl: usize, _k: usize, _eps: f32) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// `swiglu` additionally writing the f16 copy of `g`; false = f16 output unsupported.
+    fn swiglu_f16(&self, g: u64, u: u64, _out16: u64, n: usize) -> anyhow::Result<bool> {
+        self.swiglu(g, u, n)?;
+        Ok(false)
+    }
+    /// `dflash_fp8_qdq` additionally writing the f16 copy of `o`; false = f16 output unsupported.
+    fn dflash_fp8_qdq_f16(&self, x: u64, o: u64, _o16: u64, rows: usize, cols: usize) -> anyhow::Result<bool> {
+        self.dflash_fp8_qdq(x, o, rows, cols)?;
+        Ok(false)
+    }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
+    /// `dflash2_conv` part 1 writing `res + conv` into `out` (one dispatch when available).
+    #[allow(clippy::too_many_arguments)]
+    fn dflash2_conv_add(&self, x: u64, dyn_w: u64, base: u64, res: u64, out: u64, h: usize, gs: usize, k: usize, t: usize) -> anyhow::Result<()> {
+        self.dflash2_conv(x, dyn_w, base, out, h, gs, k, t, 1)?;
+        self.add(res, out, t * h)
+    }
     /// DFlash2 drafter input: per-row OCP FP8 E4M3 quantize-dequantize of the `rows x cols` f32 rows at `x`
     /// into `o` (no aliasing) — the QDQ the drafter's `fc` is trained on.
     fn dflash_fp8_qdq(&self, _x: u64, _o: u64, _rows: usize, _cols: usize) -> anyhow::Result<()> {

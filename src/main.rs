@@ -912,6 +912,7 @@ impl Engine {
         // The header only: a full open maps the other shards and `--ple` and says so, and `open_model` says it again.
         let Some(arch) = Gguf::arch(model) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
+        self.own_chunk_cli(&arch);
         // A CPU-only DeepSeek run has no GPU chunk to calibrate. Avoid opening a device
         // and compiling its kernels just to look for a calibration file.
         if arch == "deepseek41" && std::env::var("STRATA_DS_GPU").as_deref() == Ok("0") { return; }
@@ -933,6 +934,28 @@ impl Engine {
                 unsafe { std::env::set_var(k, value); }
             }
         }
+    }
+
+    /// The own-forward engines read their prefill chunk from `STRATA_*_CHUNK` at prefill time. Explicit `--chunk` values
+    /// win over the calibration file (which skips variables already set) and are restored before the next load.
+    fn own_chunk_cli(&self, arch: &str) {
+        let Some(ChunkArg::Fixed(n)) = self.chunk else { return };
+        if !(1..=(1 << 20)).contains(&n) { return; }
+        let key = match arch {
+            "glm5-next" => "STRATA_GLM_CHUNK",
+            "gemma4" => "STRATA_G4_CHUNK",
+            rusting_strata::nemochonk::ARCH => "STRATA_NEMO_CHUNK",
+            _ => "STRATA_DS_CHUNK",
+        };
+        let mut saved = CALIB_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        if !saved.iter().any(|(k, _)| *k == key) { saved.push((key, std::env::var_os(key))); }
+        unsafe { std::env::set_var(key, n.to_string()); }
+    }
+
+    /// `--threads` for own-forward models whose workers use Rayon's global pool (NemoChonk and friends). Unset keeps
+    /// the pool's default (the affinity-limited CPU set under `taskset`), as these paths did before.
+    fn own_threads(&self) {
+        if let Some(n) = self.threads { global_pool(n); }
     }
 
     /// Fills settings not given on the command line from the model's calibration file, else built-in defaults.
@@ -3165,6 +3188,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
+                engine.own_threads();
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let draft = open_mtp_gguf(engine.draft_model.as_deref())?;
                 let _live = term::Live::start();
@@ -3375,6 +3399,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
                     // After the context is final: the reserve is sized from the `--ctx` this run really uses.
                     engine.own_reserve(&g);
+                    engine.own_chunk_cli(arch);
+                    if arch == rusting_strata::nemochonk::ARCH { engine.own_threads(); }
                     #[cfg(feature = "cvec")]
                     let _cvec_own = engine.install_own_cvec(arch)?;
                     let r = if arch == "deepseek41" {
@@ -3722,6 +3748,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::nemochonk::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for nemochonk");
                 anyhow::ensure!(video.is_none(), "--video is not supported for nemochonk");
+                engine.own_threads();
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
                 return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget);
@@ -6695,6 +6722,8 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
             rusting_strata::nemochonk::ARCH => {
+                engine.own_chunk_cli(rusting_strata::nemochonk::ARCH);
+                engine.own_threads();
                 aux_g = open_mtp_gguf(engine.draft_model.as_deref())?;
                 rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, aux_g.as_ref())?
             }

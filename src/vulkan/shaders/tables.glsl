@@ -6,6 +6,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer TabI { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer TabF { float v[]; };
 #define TAB (uint64_t(TAB_LO) | uint64_t(TAB_HI) << 32)
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer FV4 { vec4 v[]; };
 #define iq2xs_grid Tab64(TAB + 0ul).v
 #define iq2xxs_grid Tab64(TAB + 4096ul).v
 #define iq2s_grid Tab64(TAB + 6144ul).v
@@ -15,3 +16,5 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
 #define ksigns_iq2xs Tab32(TAB + 33792ul).v
 #define kvalues_iq4nl TabI(TAB + 34304ul).v
 #define tq_lut TabF(TAB + 34368ul).v
+#define iq3xxs_grid_f FV4(TAB + 50752ul).v
+#define iq3s_grid_f FV4(TAB + 54848ul).v

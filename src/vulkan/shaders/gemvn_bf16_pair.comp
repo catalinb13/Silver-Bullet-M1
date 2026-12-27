@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// Pair of narrow BF16 projections (ssm alpha and beta) sharing one f32 activation and dispatch.
+// Same 4-rows/workgroup, 32-lanes/row reduction as gemvn_f_soa.comp FAST_T=30 LPR=32 MAX_M=4.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(push_constant) uniform P {
+    V4 x; F32 wa; F32 wb; F32 ya; F32 yb;
+    uint ra; uint rb; uint cols; uint xs; uint ysa; uint ysb; uint nt; float sc;
+} p;
+#ifndef MAX_M
+#define MAX_M 4
+#endif
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r_in_wg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.x * 4u + r_in_wg;
+    uint total = p.ra + p.rb;
+    bool first = row < p.ra;
+    uint local = first ? row : row - p.ra;
+    uint c8 = p.cols >> 3u;
+    uint xs4 = p.xs >> 2u;
+    float acc[MAX_M];
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = 0.0;
+    if (row < total) {
+        uint64_t wbase = first ? uint64_t(p.wa) : uint64_t(p.wb);
+        U4R wr = U4R(wbase + uint64_t(local) * uint64_t(p.cols) * 2ul);
+        for (uint i = lane; i < c8; i += 32u) {
+            uvec4 raw = wr.v[i];
+            vec4 wv = vec4(
+                uintBitsToFloat((raw.x & 0xFFFFu) << 16u), uintBitsToFloat(raw.x & 0xFFFF0000u),
+                uintBitsToFloat((raw.y & 0xFFFFu) << 16u), uintBitsToFloat(raw.y & 0xFFFF0000u));
+            uint xv = i * 2u;
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++)
+                acc[m] += dot(p.x.v[(m < p.nt ? m : 0u) * xs4 + xv], wv);
+            wv = vec4(
+                uintBitsToFloat((raw.z & 0xFFFFu) << 16u), uintBitsToFloat(raw.z & 0xFFFF0000u),
+                uintBitsToFloat((raw.w & 0xFFFFu) << 16u), uintBitsToFloat(raw.w & 0xFFFF0000u));
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++)
+                acc[m] += dot(p.x.v[(m < p.nt ? m : 0u) * xs4 + xv + 1u], wv);
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+        float v = acc[m];
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        if (lane == 0u && row < total && m < p.nt) {
+            if (first) p.ya.v[m * p.ysa + local] = v * p.sc;
+            else p.yb.v[m * p.ysb + local] = v * p.sc;
+        }
+    }
+}

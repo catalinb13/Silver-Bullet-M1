@@ -92,8 +92,10 @@ void main() {
                     p.o.v[out_i] = res * silu(p.gt.v[out_i]);
                 }
 #ifdef SNAP_STATE
-                uint snap_base = ((t0 + tt) * h * dv + row) * DK + sub;
-                [[unroll]] for (uint m = 0u; m < EPL; m++) p.snap_st.v[snap_base + 8u * m] = st[m];
+                if (t0 + tt + 1u < p.nt) {
+                    uint snap_base = ((t0 + tt) * h * dv + row) * DK + sub;
+                    [[unroll]] for (uint m = 0u; m < EPL; m++) p.snap_st.v[snap_base + 8u * m] = st[m];
+                }
 #endif
             }
         }

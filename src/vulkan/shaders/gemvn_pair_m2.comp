@@ -1,0 +1,120 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+// Exact target m2 zero-barrier SoA GEMV over two same-type matrices sharing one f32 activation (nt <= 2).
+// Preserves the per-matrix row mapping and reduction order of gemvn_f_soa.comp's non-F16 m2 kernels.
+#ifndef FAST_T
+#define FAST_T 14
+#endif
+#ifndef FAST_WG
+#define FAST_WG 128
+#endif
+#ifndef LPR
+#define LPR 8
+#endif
+layout(local_size_x = FAST_WG) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U2R { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
+layout(push_constant) uniform P {
+    V4 x; F32 wa; F32 wb; F32 ya; F32 yb;
+    uint ra; uint rb; uint cols; uint xs; uint ysa; uint ysb; uint nt; float sc;
+} p;
+int sb_(uint x) { return int(x << 24u) >> 24; }
+vec4 u32_i8(uint q) { return vec4(unpack8(q ^ 0x80808080u)) - 128.0; }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    const uint RPW = FAST_WG / uint(LPR);
+    uint r_in_wg = tid / uint(LPR);
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint row = gl_WorkGroupID.x * RPW + r_in_wg;
+    bool first = row < p.ra;
+    uint local = first ? row : row - p.ra;
+    uint rows = first ? p.ra : p.rb;
+    uint xs4 = p.xs >> 2u;
+    float acc[2] = float[2](0.0, 0.0);
+#if FAST_T == 14
+    uint nb = p.cols >> 8u;
+    uint N = rows * nb;
+    uint64_t base = first ? uint64_t(p.wa) : uint64_t(p.wb);
+    uint64_t ql_base = base;
+    uint64_t qh_base = ql_base + uint64_t(N) * 128ul;
+    uint64_t sc_base = qh_base + uint64_t(N) * 64ul;
+    uint64_t d_base = sc_base + uint64_t(N) * 16ul;
+    uint j = l_in_row & 3u, n = j >> 1u, h16 = j & 1u;
+    uint ql_u4_base = 4u * n + h16, qh_u4_off = 2u * n + h16;
+    uint x_v4_base = 32u * n + 4u * h16;
+    int s_sh = int(8u * h16);
+    uint b_start = l_in_row >> 2u;
+    const uint b_step = uint(LPR) >> 2u;
+    if (local < rows) {
+        for (uint i = b_start; i < nb; i += b_step) {
+            uint idx = local * nb + i;
+            uvec4 ql0 = U4R(ql_base + uint64_t(idx) * 128ul).v[ql_u4_base];
+            uvec4 ql1 = U4R(ql_base + uint64_t(idx) * 128ul).v[ql_u4_base + 2u];
+            uvec4 qh = U4R(qh_base + uint64_t(idx) * 64ul).v[qh_u4_off];
+            uvec2 scv = U2R(sc_base + uint64_t(idx) * 16ul + uint64_t(8u * n)).v[0];
+            float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            int sv0 = int(scv.x), sv1 = int(scv.y);
+            float s0 = float(bitfieldExtract(sv0, s_sh, 8)) * d;
+            float s1 = float(bitfieldExtract(sv0, s_sh + 16, 8)) * d;
+            float s2 = float(bitfieldExtract(sv1, s_sh, 8)) * d;
+            float s3 = float(bitfieldExtract(sv1, s_sh + 16, 8)) * d;
+            uint xv = i * 64u + x_v4_base;
+            uint qla[4] = uint[4](ql0.x, ql0.y, ql0.z, ql0.w);
+            uint qlb[4] = uint[4](ql1.x, ql1.y, ql1.z, ql1.w);
+            uint qha[4] = uint[4](qh.x, qh.y, qh.z, qh.w);
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                uint a = qla[k], b = qlb[k], h = qha[k];
+                vec4 q = (vec4(unpack8((a & 0x0F0F0F0Fu) | ((h & 0x03030303u) << 4u))) - 32.0) * s0;
+                [[unroll]] for (uint m = 0u; m < 2u; m++)
+                    acc[m] += dot(p.x.v[(m < p.nt ? m : 0u) * xs4 + xv + k], q);
+                q = (vec4(unpack8((b & 0x0F0F0F0Fu) | (((h >> 2u) & 0x03030303u) << 4u))) - 32.0) * s1;
+                [[unroll]] for (uint m = 0u; m < 2u; m++)
+                    acc[m] += dot(p.x.v[(m < p.nt ? m : 0u) * xs4 + xv + 8u + k], q);
+                q = (vec4(unpack8(((a >> 4u) & 0x0F0F0F0Fu) | (((h >> 4u) & 0x03030303u) << 4u))) - 32.0) * s2;
+                [[unroll]] for (uint m = 0u; m < 2u; m++)
+                    acc[m] += dot(p.x.v[(m < p.nt ? m : 0u) * xs4 + xv + 16u + k], q);
+                q = (vec4(unpack8(((b >> 4u) & 0x0F0F0F0Fu) | (((h >> 6u) & 0x03030303u) << 4u))) - 32.0) * s3;
+                [[unroll]] for (uint m = 0u; m < 2u; m++)
+                    acc[m] += dot(p.x.v[(m < p.nt ? m : 0u) * xs4 + xv + 24u + k], q);
+            }
+        }
+    }
+#elif FAST_T == 8
+    uint nb = p.cols >> 5u;
+    uint N = rows * nb;
+    uint64_t base = first ? uint64_t(p.wa) : uint64_t(p.wb);
+    uint64_t d_base = base + uint64_t(N) * 32ul;
+    uint jq = l_in_row & 3u;
+    uint b_in_row = l_in_row >> 2u;
+    if (local < rows) {
+        for (uint i = b_in_row; i < nb; i += uint(LPR) >> 2u) {
+            uint idx = local * nb + i;
+            uvec2 q0 = U2R(base + uint64_t(idx) * 32ul + uint64_t(jq) * 8ul).v[0];
+            float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            uint xv = i * 8u + jq * 2u;
+            uint qa[2] = uint[2](q0.x, q0.y);
+            [[unroll]] for (uint k = 0u; k < 2u; k++) {
+                vec4 wv = u32_i8(qa[k]) * d;
+                [[unroll]] for (uint m = 0u; m < 2u; m++)
+                    acc[m] += dot(p.x.v[(m < p.nt ? m : 0u) * xs4 + xv + k], wv);
+            }
+        }
+    }
+#endif
+    [[unroll]] for (uint m = 0u; m < 2u; m++) {
+        float v = acc[m];
+        if (uint(LPR) >= 32u) v += subgroupShuffleXor(v, 16u);
+        if (uint(LPR) >= 16u) v += subgroupShuffleXor(v, 8u);
+        if (uint(LPR) >= 8u)  v += subgroupShuffleXor(v, 4u);
+        if (uint(LPR) >= 4u)  v += subgroupShuffleXor(v, 2u);
+        if (uint(LPR) >= 2u)  v += subgroupShuffleXor(v, 1u);
+        if (l_in_row == 0u && local < rows && m < p.nt) {
+            if (first) p.ya.v[m * p.ysa + local] = v * p.sc;
+            else p.yb.v[m * p.ysb + local] = v * p.sc;
+        }
+    }
+}

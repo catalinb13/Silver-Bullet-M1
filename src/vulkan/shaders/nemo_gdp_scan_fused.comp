@@ -1,0 +1,165 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 512) in;
+#include "common.glsl"
+// NemoChonk recurrent layer for a short verify chunk: causal conv + group L2 norm + state advance/snapshots,
+// then the 3 Householder delta-net updates, gated read, per-head RMS norm and norm-weight scale in one kernel.
+// Workgroup = one head, all dv=64 value rows (64*8=512 threads). Replaces nemo_conv_chunk_state + scan + norm.
+layout(push_constant) uniform P {
+    F32 qkv; F32 conv_state; F32 conv_w; F32 norm_w;
+    F32 al; F32 dtb; F32 a; F32 state; F32 o;
+    F32 prev_conv; F32 snap_qkv; F32 snap_st;
+    uint ch; uint h; uint dv; uint nt;
+    float scale; float eps; float dmin; uint has_min;
+} p;
+const uint DK = 128u, ROWS_WG = 64u, EPL = 16u, TILE_T = 4u;
+shared float sq[TILE_T][DK];
+shared float sk0[TILE_T][DK];
+shared float sk1[TILE_T][DK];
+shared float sk2[TILE_T][DK];
+shared float sv[TILE_T][3u * ROWS_WG];
+shared float se[TILE_T];
+shared float sb[TILE_T][3u];
+shared float sout[TILE_T][ROWS_WG];
+shared float sg[16u];
+shared float snorm[2u];
+
+float lsum(float v) { v += subgroupShuffleXor(v, 1); v += subgroupShuffleXor(v, 2); v += subgroupShuffleXor(v, 4); return v; }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sub = tid & 7u, jr = tid >> 3u;
+    uint hd = gl_WorkGroupID.x;
+    uint dv = p.dv, h = p.h, ch = p.ch, nt = p.nt;
+    F32 bep = F32(uint64_t(p.al) + 4ul * uint64_t(nt) * uint64_t(h));
+    F32 gtp = F32(uint64_t(p.al) + 4ul * uint64_t(nt) * 4ul * uint64_t(h));
+    uint lane = tid & 31u, warp_in_grp = (tid >> 5u) & 3u, grp = tid >> 7u, c128 = tid & 127u;
+    uint gc = (grp * h + hd) * DK + c128;
+    // Rollback snapshots for the q/k channel groups.
+    if (uint64_t(p.prev_conv) != 0ul) {
+        p.prev_conv.v[gc] = p.conv_state.v[gc];
+        p.prev_conv.v[ch + gc] = p.conv_state.v[ch + gc];
+        p.prev_conv.v[2u * ch + gc] = p.conv_state.v[2u * ch + gc];
+    }
+    if (uint64_t(p.snap_qkv) != 0ul) {
+        for (uint t = 0u; t < nt; t++) p.snap_qkv.v[t * ch + gc] = p.qkv.v[t * ch + gc];
+    }
+    // Causal 4-tap conv + group L2 norm into the scan's shared q/k tiles.
+    for (uint tt = 0u; tt < nt; tt++) {
+        float acc = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            uint i = tt + k;
+            float inp = i < 3u ? p.conv_state.v[i * ch + gc] : p.qkv.v[(i - 3u) * ch + gc];
+            acc += p.conv_w.v[gc * 4u + k] * inp;
+        }
+        float v = silu(acc);
+        float ws = warp_sum(v * v);
+        if (lane == 0u) sg[grp * 4u + warp_in_grp] = ws;
+        barrier();
+        float tot = (sg[grp * 4u] + sg[grp * 4u + 2u]) + (sg[grp * 4u + 1u] + sg[grp * 4u + 3u]);
+        v *= fdiv(1.0, sqrt_(tot + 1e-6));
+        if (grp == 0u) sq[tt][c128] = v;
+        else if (grp == 1u) sk0[tt][c128] = v;
+        else if (grp == 2u) sk1[tt][c128] = v;
+        else sk2[tt][c128] = v;
+        barrier();
+    }
+    // Value channels (not group-normalized): 192 threads cover 3 groups of dv.
+    uint vs = tid >> 6u, vc = tid & 63u;
+    uint gv = 4u * h * DK + (vs * h + hd) * dv + vc;
+    if (tid < 3u * ROWS_WG) {
+        if (uint64_t(p.prev_conv) != 0ul) {
+            p.prev_conv.v[gv] = p.conv_state.v[gv];
+            p.prev_conv.v[ch + gv] = p.conv_state.v[ch + gv];
+            p.prev_conv.v[2u * ch + gv] = p.conv_state.v[2u * ch + gv];
+        }
+        if (uint64_t(p.snap_qkv) != 0ul) {
+            for (uint t = 0u; t < nt; t++) p.snap_qkv.v[t * ch + gv] = p.qkv.v[t * ch + gv];
+        }
+        for (uint tt = 0u; tt < nt; tt++) {
+            float acc = 0.0;
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                uint i = tt + k;
+                float inp = i < 3u ? p.conv_state.v[i * ch + gv] : p.qkv.v[(i - 3u) * ch + gv];
+                acc += p.conv_w.v[gv * 4u + k] * inp;
+            }
+            sv[tt][vs * ROWS_WG + vc] = silu(acc);
+        }
+    }
+    // Advance conv state to the last three inputs (old state rows 0..2 hold the three pre-chunk tokens).
+    {
+        uint i0 = nt, i1 = nt + 1u, i2 = nt + 2u;
+        float s0 = i0 < 3u ? p.conv_state.v[i0 * ch + gc] : p.qkv.v[(i0 - 3u) * ch + gc];
+        float s1 = i1 < 3u ? p.conv_state.v[i1 * ch + gc] : p.qkv.v[(i1 - 3u) * ch + gc];
+        float s2 = i2 < 3u ? p.conv_state.v[i2 * ch + gc] : p.qkv.v[(i2 - 3u) * ch + gc];
+        p.conv_state.v[gc] = s0;
+        p.conv_state.v[ch + gc] = s1;
+        p.conv_state.v[2u * ch + gc] = s2;
+    }
+    if (tid < 3u * ROWS_WG) {
+        uint i0 = nt, i1 = nt + 1u, i2 = nt + 2u;
+        float s0 = i0 < 3u ? p.conv_state.v[i0 * ch + gv] : p.qkv.v[(i0 - 3u) * ch + gv];
+        float s1 = i1 < 3u ? p.conv_state.v[i1 * ch + gv] : p.qkv.v[(i1 - 3u) * ch + gv];
+        float s2 = i2 < 3u ? p.conv_state.v[i2 * ch + gv] : p.qkv.v[(i2 - 3u) * ch + gv];
+        p.conv_state.v[gv] = s0;
+        p.conv_state.v[ch + gv] = s1;
+        p.conv_state.v[2u * ch + gv] = s2;
+    }
+    // Per-token decay / beta scalars.
+    float dtb = p.dtb.v[hd], a_h = p.a.v[hd];
+    if (tid < nt) {
+        float g = softplus(p.al.v[tid * h + hd] + dtb) * a_h;
+        if (p.has_min != 0u) g = clamp(g, p.dmin, 0.0);
+        se[tid] = expf_(g);
+        sb[tid][0] = sigmoid(bep.v[(tid * 3u) * h + hd]);
+        sb[tid][1] = sigmoid(bep.v[(tid * 3u + 1u) * h + hd]);
+        sb[tid][2] = sigmoid(bep.v[(tid * 3u + 2u) * h + hd]);
+    }
+    barrier();
+    // Delta-net scan for all tokens in this head (nt <= 4, one TILE_T).
+    uint j = jr, row = hd * dv + j;
+    float st[EPL];
+    [[unroll]] for (uint m = 0u; m < EPL; m++) st[m] = p.state.v[row * DK + sub + 8u * m];
+    for (uint tt = 0u; tt < nt; tt++) {
+        float e = se[tt];
+        float v0 = sv[tt][jr], v1 = sv[tt][ROWS_WG + jr], v2 = sv[tt][2u * ROWS_WG + jr];
+        float b0 = sb[tt][0], b1 = sb[tt][1], b2 = sb[tt][2];
+        float d = 0.0;
+        [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] *= e; d += st[m] * sk0[tt][sub + 8u * m]; }
+        float delta = (v0 - lsum(d)) * b0;
+        d = 0.0;
+        [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] += delta * sk0[tt][sub + 8u * m]; d += st[m] * sk1[tt][sub + 8u * m]; }
+        delta = (v1 - lsum(d)) * b1;
+        d = 0.0;
+        [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] += delta * sk1[tt][sub + 8u * m]; d += st[m] * sk2[tt][sub + 8u * m]; }
+        delta = (v2 - lsum(d)) * b2;
+        d = 0.0;
+        [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] += delta * sk2[tt][sub + 8u * m]; d += st[m] * sq[tt][sub + 8u * m]; }
+        float res = lsum(d) * p.scale;
+        if (sub == 0u) {
+            uint out_i = ((tt * h + hd) * dv) + j;
+            sout[tt][jr] = res * silu(gtp.v[out_i]);
+        }
+        if (uint64_t(p.snap_st) != 0ul && tt + 1u < nt) {
+            uint snap_base = ((tt * h * dv + row) * DK) + sub;
+            [[unroll]] for (uint m = 0u; m < EPL; m++) p.snap_st.v[snap_base + 8u * m] = st[m];
+        }
+    }
+    barrier();
+    // Per-head RMS norm over the 64 value rows (same WG64 reduction order as nemo_gdp_norm) and norm weight.
+    for (uint tt = 0u; tt < nt; tt++) {
+        float val = tid < ROWS_WG ? sout[tt][tid] : 0.0;
+        float ws = warp_sum(val * val);
+        if (tid < ROWS_WG && lane == 0u) snorm[tid >> 5u] = ws;
+        barrier();
+        if (tid < ROWS_WG) {
+            float ms = (snorm[0] + snorm[1]) / float(ROWS_WG);
+            float inv = fdiv(1.0, sqrt_(ms + p.eps));
+            uint out_i = ((tt * h + hd) * dv) + tid;
+            p.o.v[out_i] = sout[tt][tid] * inv * p.norm_w.v[hd * dv + tid];
+        }
+        barrier();
+    }
+    [[unroll]] for (uint m = 0u; m < EPL; m++) p.state.v[row * DK + sub + 8u * m] = st[m];
+}

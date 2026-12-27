@@ -280,6 +280,15 @@ rustingstrata serve --backend cuda --model NemoChonk-Nano-95B-A7B-Preview-UD-IQ2
   gives `low`. The template has no level without reasoning, so thinking cannot be switched off.
 - The model card says it was trained on sequences of 2048 tokens. Longer prompts run, but their quality is not
   measured here.
+- Sampling defaults come from the model's GGUF: `temp=1`, `top_p=1`, `min_p=0.005`, `top_k=0` (all), repeat penalty
+  1 (off) and no presence/frequency/DRY penalty. `generate`, `chat` and `serve` use them when no sampling flag or
+  request field overrides them; `--temp 0` selects greedy decoding.
+- NemoChonk keeps its K/V cache in f32 host RAM; the engine's `--kv`, `--k` and `--v` quantization modes are not wired
+  into this architecture. The all-device decode path holds K/V on the GPU for up to 2048 positions; longer contexts
+  use the host cache (and fast-mode sparse attention up to 32,768 keys).
+- With `--draft-model`, the DFlash2 drafter's f32 K/V cache holds up to 2048 positions. Longer prompts, and decoding
+  past 2048 positions, run plain while the drafter stays loaded and resident. DFlash tap prefill uses
+  `STRATA_NEMO_CHUNK` (1024 by default, capped at 1024).
 - The recurrent state and the K/V cannot be cut back. A request reuses the cache only when its prompt starts with
   every token fed before, otherwise the prompt is read again from the start. The template leaves the thinking out of
   an earlier answer, so a second turn in `serve` usually reads the whole conversation again; `chat` keeps the

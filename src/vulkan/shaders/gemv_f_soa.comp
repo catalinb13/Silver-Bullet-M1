@@ -93,7 +93,7 @@ void main() {
 }
 
 #elif FAST_T == 8
-vec4 u32_i8(uint q) { return vec4(float(sb_(q)), float(sb_(q >> 8u)), float(sb_(q >> 16u)), float(sb_(q >> 24u))); }
+vec4 u32_i8(uint q) { return vec4(unpack8(q ^ 0x80808080u)) - 128.0; }
 void main() {
     uint tid = gl_LocalInvocationID.x;
     const uint RPW = FAST_WG / uint(LPR);

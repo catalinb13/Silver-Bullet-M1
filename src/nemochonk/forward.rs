@@ -15,6 +15,59 @@ use anyhow::Result;
 use half::f16;
 use rayon::prelude::*;
 
+/// Write the FFN hyper-connection output and, when another layer follows, immediately read the next layer's
+/// attention/router inputs from the new streams in the same dispatch. Returns true when the next layer is prefetched.
+#[allow(clippy::too_many_arguments)]
+fn write_hc_tail(
+    b: &dyn crate::backend::Backend,
+    nd: &super::dev::NemoDev,
+    il: usize,
+    mix: u64,
+    wr: u64,
+    xs: u64,
+    upd: u64,
+    curs: u64,
+    routed: u64,
+    n: usize,
+    eps: f32,
+    nt: usize,
+) -> Result<bool> {
+    if il + 1 < nd.layers.len() {
+        let nn = &nd.layers[il + 1];
+        if let Some((rw, rn)) = nn.ffn.as_ref().and_then(|f| f.route.as_ref()) {
+            b.nemo_write_read_pair(
+                xs, mix, wr, upd,
+                [[nn.attn_hc.read(), nn.attn_norm.addr(), curs], [rw.addr(), rn.addr(), routed]],
+                n, eps, nt,
+            )?;
+        } else {
+            b.nemo_write_read(xs, mix, wr, upd,
+                nn.attn_hc.read(), nn.attn_norm.addr(), curs, n, eps, nt)?;
+        }
+        Ok(true)
+    } else {
+        b.nemo_write_batch(xs, mix, wr, upd, n, nt)?;
+        Ok(false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_ffn_tail(
+    b: &dyn crate::backend::Backend,
+    nd: &super::dev::NemoDev,
+    il: usize,
+    xs: u64,
+    upd: u64,
+    curs: u64,
+    routed: u64,
+    n: usize,
+    eps: f32,
+    nt: usize,
+) -> Result<bool> {
+    let fdev = nd.layers[il].ffn.as_ref().ok_or_else(|| anyhow::anyhow!("nemochonk: layer {il} has no device FFN"))?;
+    write_hc_tail(b, nd, il, fdev.hc.mix(), fdev.hc.write(), xs, upd, curs, routed, n, eps, nt)
+}
+
 /// Weights of one residual-stream read and write.
 struct Hc {
     read: Vec<f32>,
@@ -65,6 +118,7 @@ struct Kv {
 }
 
 pub struct VerifySnap {
+    graph_tag: u64,
     cap: usize,
     ch: usize,
     state_len: usize,
@@ -729,6 +783,9 @@ impl<'a> NemoModel<'a> {
         let d_arc = dev::get().unwrap();
         let d = d_arc.lock().unwrap();
         let b = &*d.parts[0].be;
+        b.graph_clear()?;
+        static NEXT_GRAPH_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let graph_tag = NEXT_GRAPH_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut prev_conv = Vec::with_capacity(cfg.n_layer);
         let mut snap_qkv = Vec::with_capacity(cfg.n_layer);
         let mut snap_st = Vec::with_capacity(cfg.n_layer);
@@ -757,7 +814,7 @@ impl<'a> NemoModel<'a> {
         let tile_pairs = b.alloc(4 * 2 * max_nt * tiles)?;
         let argmax_pairs = b.alloc(4 * 2 * max_nt)?;
         Ok(VerifySnap {
-            cap: max_nt, ch, state_len, prev_conv, snap_qkv, snap_st, cur_buf, logits_buf,
+            graph_tag, cap: max_nt, ch, state_len, prev_conv, snap_qkv, snap_st, cur_buf, logits_buf,
             taps_dev, tap_tmp, ones, xs_dev, curs_dev, routed_dev, upd_dev, tile_pairs, argmax_pairs,
             argmax_used: std::sync::atomic::AtomicBool::new(false),
         })
@@ -771,7 +828,7 @@ impl<'a> NemoModel<'a> {
     ) -> anyhow::Result<Vec<f32>> {
         use crate::deepseek::mat::dev;
         self.open_gdev();
-        let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512).min(512).max(1);
+        let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).min(1024).max(1);
         let n = self.cfg.n_embd;
         let n_taps = tap_layers.len();
         let (taps_dev, tap_tmp, ones) = {
@@ -893,6 +950,18 @@ impl<'a> NemoModel<'a> {
     pub fn read_verify_logits_topk(&self, snap: &VerifySnap, nt: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         d.parts[0].be.topk_rows(snap.logits_buf.addr(), self.cfg.n_vocab, nt, k)
+    }
+
+    /// All tokens at or above each row's min_p cutoff (precomputed from that row's max logit).
+    pub fn read_verify_minp(&self, snap: &VerifySnap, nt: usize, cutoffs: &[f32], cap: usize) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        d.parts[0].be.nemo_minp_filter(snap.logits_buf.addr(), self.cfg.n_vocab, nt, cutoffs, cap)
+    }
+
+    /// Exact min_p candidates for all rows with device-side max/cutoff and one host readback.
+    pub fn read_verify_minp_auto(&self, snap: &VerifySnap, nt: usize, min_p: f32, cap: usize) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
+        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        d.parts[0].be.nemo_minp_auto(snap.logits_buf.addr(), self.cfg.n_vocab, nt, min_p, cap)
     }
 
     pub fn read_verify_logits(&self, snap: &VerifySnap, nt: usize) -> anyhow::Result<Vec<f32>> {
@@ -1118,81 +1187,115 @@ impl<'a> NemoModel<'a> {
             b.put(xs0, &xs_dev, 0).expect("nemochonk: prefill stream upload");
             (xs_dev, curs_dev, routed_dev, upd_dev)
         };
+        let graph_env_ok = snap.is_some() && dev_moe && direct_moe && reuse_scratch.is_some()
+            && !self.dumping()
+            && std::env::var_os("STRATA_NEMO_NO_VERIFY_GRAPH").is_none()
+            && std::env::var_os("STRATA_NEMO_VERIFY_REPLAY").is_none();
+        let graph_ready = graph_env_ok && lock().reserve_nemo_scratch(1 << 20).is_some();
+        let mut prefetched = false;
         for il in 0..cfg.n_layer {
+            let have_prefetch = prefetched;
+            prefetched = false;
             let is_gdp = matches!(self.layers[il].mixer, Mixer::Gdp { .. });
             if is_gdp {
-                let mut moe_host: Option<(Vec<f32>, Vec<f32>)> = None;
-                let mut moe_job: Option<crate::deepseek::mat::dev::NemoJob> = None;
-                {
-                    let d = lock();
-                    let b = &*d.parts[0].be;
-                    let nd = self.ndev.as_ref().unwrap();
-                    let nl = &nd.layers[il];
-                    let read = [nl.attn_hc.read(), nl.attn_norm.addr(), curs_dev.addr()];
-                    if let Some((rw, rn)) = nl.ffn.as_ref().and_then(|f| f.route.as_ref()) {
-                        b.nemo_read_pair(xs_dev.addr(), [read, [rw.addr(), rn.addr(), routed_dev.addr()]], n, eps, nt)
-                    } else {
-                        b.nemo_read_batch(xs_dev.addr(), read[0], read[1], read[2], n, eps, nt)
-                    }.expect("nemochonk: prefill mixer input");
-                    let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
-                    if let Some(vs) = snap {
-                        d.nemo_gdp_chunk_snap_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min,
-                            vs.prev_conv[il].as_ref().unwrap(), vs.snap_qkv[il].as_ref().unwrap(), vs.snap_st[il].as_ref().unwrap())
-                            .expect("nemochonk: verify recurrent chunk");
-                    } else {
-                        d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min)
-                            .expect("nemochonk: prefill recurrent chunk");
-                    }
-                    b.nemo_write_batch(xs_dev.addr(), nl.attn_hc.mix(), nl.attn_hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill mixer write");
-                    if let Some((_, _, ffn)) = &self.layers[il].ffn {
-                        let fdev = nl.ffn.as_ref().expect("nemochonk: device FFN weights");
-                        b.nemo_read_batch(xs_dev.addr(), fdev.hc.read(), fdev.norm.addr(), curs_dev.addr(), n, eps, nt).expect("nemochonk: prefill FFN input");
-                        match ffn {
-                            Ffn::Dense { up, down } => {
-                                d.nemo_dense_chunk_dev(up, down, curs_dev.addr(), upd_dev.addr(), nt, RELU_CLAMP).expect("nemochonk: prefill dense FFN");
-                                b.nemo_write_batch(xs_dev.addr(), fdev.hc.mix(), fdev.hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill FFN write");
-                            }
-                            Ffn::Moe { gate_inp, lat_down, up_sh, down_sh, up_exps, down_exps, .. } => {
-                                let bias = nl.ffn.as_ref().and_then(|f| f.bias.as_ref()).map(|b| b.addr());
-                                let job = if dev_moe { bias.and_then(|bias| d.nemo_moe_chunk_proj_route_dev(gate_inp, lat_down, up_sh, down_sh,
-                                    routed_dev.addr(), curs_dev.addr(), nt, RELU_CLAMP, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale,
-                                    up_exps.rows / cfg.n_expert, direct_moe.then_some((up_exps, down_exps)))) } else { None };
-                                if let Some(j) = job { moe_job = Some(j); } else {
-                                    let ch = b.get::<f32>(&curs_dev, 0, nt * n).expect("nemochonk: prefill FFN readback");
-                                    let rh = b.get::<f32>(&routed_dev, 0, nt * n).expect("nemochonk: prefill route readback");
-                                    moe_host = Some((ch, rh));
+                let graph_key = snap.map(|s| {
+                    0x4E43_0000_0000_0000u64
+                        ^ s.graph_tag.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27)
+                        ^ ((il as u64) << 40) ^ ((nt as u64) << 32)
+                }).unwrap_or(0);
+                let run_gdp = || -> anyhow::Result<bool> {
+                    let mut moe_host: Option<(Vec<f32>, Vec<f32>)> = None;
+                    let mut moe_job: Option<crate::deepseek::mat::dev::NemoJob> = None;
+                    let mut next_prefetched = false;
+                    {
+                        let d = lock();
+                        let b = &*d.parts[0].be;
+                        let nd = self.ndev.as_ref().unwrap();
+                        let nl = &nd.layers[il];
+                        if !have_prefetch {
+                            let read = [nl.attn_hc.read(), nl.attn_norm.addr(), curs_dev.addr()];
+                            let r = if let Some((rw, rn)) = nl.ffn.as_ref().and_then(|f| f.route.as_ref()) {
+                                b.nemo_read_pair(xs_dev.addr(), [read, [rw.addr(), rn.addr(), routed_dev.addr()]], n, eps, nt)
+                            } else {
+                                b.nemo_read_batch(xs_dev.addr(), read[0], read[1], read[2], n, eps, nt)
+                            };
+                            r.expect("nemochonk: prefill mixer input");
+                        }
+                        let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
+                        if let Some(vs) = snap {
+                            d.nemo_gdp_chunk_snap_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min,
+                                vs.prev_conv[il].as_ref().unwrap(), vs.snap_qkv[il].as_ref().unwrap(), vs.snap_st[il].as_ref().unwrap())
+                                .expect("nemochonk: verify recurrent chunk");
+                        } else {
+                            d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min)
+                                .expect("nemochonk: prefill recurrent chunk");
+                        }
+                        if let Some((_, _, ffn)) = &self.layers[il].ffn {
+                            let fdev = nl.ffn.as_ref().expect("nemochonk: device FFN weights");
+                            b.nemo_write_read(xs_dev.addr(), nl.attn_hc.mix(), nl.attn_hc.write(), upd_dev.addr(),
+                                fdev.hc.read(), fdev.norm.addr(), curs_dev.addr(), n, eps, nt)?;
+                            match ffn {
+                                Ffn::Dense { up, down } => {
+                                    d.nemo_dense_chunk_dev(up, down, curs_dev.addr(), upd_dev.addr(), nt, RELU_CLAMP).expect("nemochonk: prefill dense FFN");
+                                    next_prefetched = write_hc_tail(b, nd, il, self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().unwrap().hc.mix(), self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().unwrap().hc.write(), xs_dev.addr(), upd_dev.addr(), curs_dev.addr(), routed_dev.addr(), n, eps, nt)?;
+                                }
+                                Ffn::Moe { gate_inp, lat_down, up_sh, down_sh, up_exps, down_exps, .. } => {
+                                    let bias = nl.ffn.as_ref().and_then(|f| f.bias.as_ref()).map(|b| b.addr());
+                                    let job = if dev_moe { bias.and_then(|bias| d.nemo_moe_chunk_proj_route_dev(gate_inp, lat_down, up_sh, down_sh,
+                                        routed_dev.addr(), curs_dev.addr(), nt, RELU_CLAMP, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale,
+                                        up_exps.rows / cfg.n_expert, direct_moe.then_some((up_exps, down_exps)))) } else { None };
+                                    if let Some(j) = job { moe_job = Some(j); } else {
+                                        let ch = b.get::<f32>(&curs_dev, 0, nt * n)?;
+                                        let rh = b.get::<f32>(&routed_dev, 0, nt * n)?;
+                                        moe_host = Some((ch, rh));
+                                    }
                                 }
                             }
+                        } else {
+                            next_prefetched = write_hc_tail(b, nd, il, nl.attn_hc.mix(), nl.attn_hc.write(), xs_dev.addr(), upd_dev.addr(), curs_dev.addr(), routed_dev.addr(), n, eps, nt)?;
                         }
                     }
-                }
-                let mut done = !matches!(&self.layers[il].ffn, Some((_, _, Ffn::Moe { .. })));
-                if let Some(job) = moe_job {
-                    if self.dev_moe_stage2(il, nt, job, upd_dev.addr()) {
-                        let d = lock();
-                        let b = &*d.parts[0].be;
-                        let fdev = self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().expect("nemochonk: device FFN weights");
-                        b.nemo_write_batch(xs_dev.addr(), fdev.hc.mix(), fdev.hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill FFN write");
-                        done = true;
+                    let mut done = !matches!(&self.layers[il].ffn, Some((_, _, Ffn::Moe { .. })));
+                    if let Some(job) = moe_job {
+                        if self.dev_moe_stage2(il, nt, job, upd_dev.addr()) {
+                            let d = lock();
+                            let b = &*d.parts[0].be;
+                            let nd = self.ndev.as_ref().unwrap();
+                            next_prefetched = write_hc_tail(b, nd, il, self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().unwrap().hc.mix(), self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().unwrap().hc.write(), xs_dev.addr(), upd_dev.addr(), curs_dev.addr(), routed_dev.addr(), n, eps, nt)?;
+                            done = true;
+                        }
                     }
-                }
-                if !done && moe_host.is_none() {
-                    let (ch, rh) = {
+                    if !done && moe_host.is_none() {
+                        let (ch, rh) = {
+                            let d = lock();
+                            let b = &*d.parts[0].be;
+                            (b.get::<f32>(&curs_dev, 0, nt * n)?, b.get::<f32>(&routed_dev, 0, nt * n)?)
+                        };
+                        moe_host = Some((ch, rh));
+                    }
+                    if !done && let Some((ch, rh)) = moe_host {
+                        let upd_h = self.moe(il, &ch, &rh, nt);
                         let d = lock();
                         let b = &*d.parts[0].be;
-                        (b.get::<f32>(&curs_dev, 0, nt * n).expect("nemochonk: prefill FFN readback"),
-                         b.get::<f32>(&routed_dev, 0, nt * n).expect("nemochonk: prefill route readback"))
+                        let nd = self.ndev.as_ref().unwrap();
+                        b.put(&upd_h, &upd_dev, 0)?;
+                        next_prefetched = write_ffn_tail(b, nd, il, xs_dev.addr(), upd_dev.addr(), curs_dev.addr(), routed_dev.addr(), n, eps, nt)?;
+                    }
+                    Ok(next_prefetched)
+                };
+                let next_prefetched = if graph_ready {
+                    let be_ptr = { let d = lock(); &*d.parts[0].be as *const dyn crate::backend::Backend };
+                    let graph_res = {
+                        let mut call = || -> anyhow::Result<()> { let _ = run_gdp()?; Ok(()) };
+                        // The backend lives in the process-wide `DEV` for its lifetime and the verify pass never
+                        // replaces it, so the pointer stays valid while the closure re-locks `DEV` for each op.
+                        unsafe { (&*be_ptr).graph(graph_key, &mut call) }
                     };
-                    moe_host = Some((ch, rh));
-                }
-                if !done && let Some((ch, rh)) = moe_host {
-                    let upd_h = self.moe(il, &ch, &rh, nt);
-                    let d = lock();
-                    let b = &*d.parts[0].be;
-                    let fdev = self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().expect("nemochonk: device FFN weights");
-                    b.put(&upd_h, &upd_dev, 0).expect("nemochonk: prefill FFN upload");
-                    b.nemo_write_batch(xs_dev.addr(), fdev.hc.mix(), fdev.hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill FFN write");
-                }
+                    if graph_res.is_ok() { il + 1 < cfg.n_layer } else { run_gdp().expect("nemochonk: prefill recurrent layer") }
+                } else {
+                    run_gdp().expect("nemochonk: prefill recurrent layer")
+                };
+                prefetched = next_prefetched;
             } else {
                 let mut attn_on_dev = false;
                 if dev_attn {
@@ -1200,31 +1303,30 @@ impl<'a> NemoModel<'a> {
                     let b = &*d.parts[0].be;
                     let nd = self.ndev.as_ref().unwrap();
                     let nl = &nd.layers[il];
-                    let read = [nl.attn_hc.read(), nl.attn_norm.addr(), curs_dev.addr()];
-                    if let Some((rw, rn)) = nl.ffn.as_ref().and_then(|f| f.route.as_ref()) {
-                        b.nemo_read_pair(xs_dev.addr(), [read, [rw.addr(), rn.addr(), routed_dev.addr()]], n, eps, nt)
-                    } else {
-                        b.nemo_read_batch(xs_dev.addr(), read[0], read[1], read[2], n, eps, nt)
-                    }.expect("nemochonk: prefill attention input");
+                    if !have_prefetch {
+                        let read = [nl.attn_hc.read(), nl.attn_norm.addr(), curs_dev.addr()];
+                        let r = if let Some((rw, rn)) = nl.ffn.as_ref().and_then(|f| f.route.as_ref()) {
+                            b.nemo_read_pair(xs_dev.addr(), [read, [rw.addr(), rn.addr(), routed_dev.addr()]], n, eps, nt)
+                        } else {
+                            b.nemo_read_batch(xs_dev.addr(), read[0], read[1], read[2], n, eps, nt)
+                        };
+                        r.expect("nemochonk: prefill attention input");
+                    }
                     let Mixer::Attn { q, k, v, o, idx_k, .. } = &self.layers[il].mixer else { unreachable!() };
                     let kv = nl.kv.as_ref().unwrap();
                     let dims = self.attn_dims();
                     if d.nemo_attn_chunk_dev([q, k, v, o, idx_k], kv.nw.addr(), kv.nb.addr(), kv.kc.addr(), kv.vc.addr(), kv.ic.addr(),
                         curs_dev.addr(), upd_dev.addr(), p0, nt, dims.nh, dims.hd, dims.id, cfg.norm_eps).is_some()
                     {
-                        b.nemo_write_batch(xs_dev.addr(), nl.attn_hc.mix(), nl.attn_hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill attention write");
                         attn_on_dev = true;
                     }
                 }
                 let l = &self.layers[il];
-                let mut moe_job: Option<crate::deepseek::mat::dev::NemoJob> = None;
-                let mut moe_host: Option<(Vec<f32>, Vec<f32>)> = None;
-                let mut done = !matches!(&l.ffn, Some((_, _, Ffn::Moe { .. })));
                 if !attn_on_dev {
                     let curs_host = {
                         let d = lock();
                         let b = &*d.parts[0].be;
-                        if !dev_attn {
+                        if !dev_attn && !have_prefetch {
                             let nd = self.ndev.as_ref().unwrap();
                             let nl = &nd.layers[il];
                             b.nemo_read_batch(xs_dev.addr(), nl.attn_hc.read(), nl.attn_norm.addr(), curs_dev.addr(), n, eps, nt).expect("nemochonk: prefill attention input");
@@ -1243,64 +1345,86 @@ impl<'a> NemoModel<'a> {
                     };
                     let d = lock();
                     let b = &*d.parts[0].be;
-                    let nd = self.ndev.as_ref().unwrap();
-                    let nl = &nd.layers[il];
                     b.put(&upd, &upd_dev, 0).expect("nemochonk: prefill attention output upload");
-                    b.nemo_write_batch(xs_dev.addr(), nl.attn_hc.mix(), nl.attn_hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill attention write");
                 }
-                {
-                    let d = lock();
-                    let b = &*d.parts[0].be;
-                    let nd = self.ndev.as_ref().unwrap();
-                    let nl = &nd.layers[il];
-                    if let Some((_, _, ffn)) = &l.ffn {
-                        let fdev = nl.ffn.as_ref().expect("nemochonk: device FFN weights");
-                        b.nemo_read_batch(xs_dev.addr(), fdev.hc.read(), fdev.norm.addr(), curs_dev.addr(), n, eps, nt).expect("nemochonk: prefill attention FFN input");
-                        match ffn {
-                            Ffn::Dense { up, down } => {
-                                d.nemo_dense_chunk_dev(up, down, curs_dev.addr(), upd_dev.addr(), nt, RELU_CLAMP).expect("nemochonk: prefill dense FFN");
-                                b.nemo_write_batch(xs_dev.addr(), fdev.hc.mix(), fdev.hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill FFN write");
-                            }
-                            Ffn::Moe { gate_inp, lat_down, up_sh, down_sh, up_exps, down_exps, .. } => {
-                                let bias = nl.ffn.as_ref().and_then(|f| f.bias.as_ref()).map(|b| b.addr());
-                                let job = if dev_moe { bias.and_then(|bias| d.nemo_moe_chunk_proj_route_dev(gate_inp, lat_down, up_sh, down_sh,
-                                    routed_dev.addr(), curs_dev.addr(), nt, RELU_CLAMP, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale,
-                                    up_exps.rows / cfg.n_expert, direct_moe.then_some((up_exps, down_exps)))) } else { None };
-                                if let Some(job) = job { moe_job = Some(job); } else {
-                                    let ch = b.get::<f32>(&curs_dev, 0, nt * n).expect("nemochonk: prefill FFN readback");
-                                    let rh = b.get::<f32>(&routed_dev, 0, nt * n).expect("nemochonk: prefill route readback");
-                                    moe_host = Some((ch, rh));
+                let graph_key = snap.map(|s| {
+                    0x4E43_0000_0000_0000u64
+                        ^ s.graph_tag.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27)
+                        ^ ((il as u64) << 40) ^ ((nt as u64) << 32)
+                }).unwrap_or(0);
+                let run_ffn = || -> anyhow::Result<bool> {
+                    let mut moe_job: Option<crate::deepseek::mat::dev::NemoJob> = None;
+                    let mut moe_host: Option<(Vec<f32>, Vec<f32>)> = None;
+                    let mut next_prefetched = false;
+                    {
+                        let d = lock();
+                        let b = &*d.parts[0].be;
+                        let nd = self.ndev.as_ref().unwrap();
+                        let nl = &nd.layers[il];
+                        if let Some((_, _, ffn)) = &l.ffn {
+                            let fdev = nl.ffn.as_ref().expect("nemochonk: device FFN weights");
+                            b.nemo_write_read(xs_dev.addr(), nl.attn_hc.mix(), nl.attn_hc.write(), upd_dev.addr(),
+                                fdev.hc.read(), fdev.norm.addr(), curs_dev.addr(), n, eps, nt)?;
+                            match ffn {
+                                Ffn::Dense { up, down } => {
+                                    d.nemo_dense_chunk_dev(up, down, curs_dev.addr(), upd_dev.addr(), nt, RELU_CLAMP).expect("nemochonk: prefill dense FFN");
+                                    next_prefetched = write_hc_tail(b, nd, il, self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().unwrap().hc.mix(), self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().unwrap().hc.write(), xs_dev.addr(), upd_dev.addr(), curs_dev.addr(), routed_dev.addr(), n, eps, nt)?;
+                                }
+                                Ffn::Moe { gate_inp, lat_down, up_sh, down_sh, up_exps, down_exps, .. } => {
+                                    let bias = nl.ffn.as_ref().and_then(|f| f.bias.as_ref()).map(|b| b.addr());
+                                    let job = if dev_moe { bias.and_then(|bias| d.nemo_moe_chunk_proj_route_dev(gate_inp, lat_down, up_sh, down_sh,
+                                        routed_dev.addr(), curs_dev.addr(), nt, RELU_CLAMP, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale,
+                                        up_exps.rows / cfg.n_expert, direct_moe.then_some((up_exps, down_exps)))) } else { None };
+                                    if let Some(j) = job { moe_job = Some(j); } else {
+                                        let ch = b.get::<f32>(&curs_dev, 0, nt * n)?;
+                                        let rh = b.get::<f32>(&routed_dev, 0, nt * n)?;
+                                        moe_host = Some((ch, rh));
+                                    }
                                 }
                             }
+                        } else {
+                            next_prefetched = write_hc_tail(b, nd, il, nl.attn_hc.mix(), nl.attn_hc.write(), xs_dev.addr(), upd_dev.addr(), curs_dev.addr(), routed_dev.addr(), n, eps, nt)?;
                         }
                     }
-                }
-                if let Some(job) = moe_job {
-                    if self.dev_moe_stage2(il, nt, job, upd_dev.addr()) {
-                        let d = lock();
-                        let b = &*d.parts[0].be;
-                        let fdev = self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().expect("nemochonk: device FFN weights");
-                        b.nemo_write_batch(xs_dev.addr(), fdev.hc.mix(), fdev.hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill FFN write");
-                        done = true;
+                    let mut done = !matches!(&l.ffn, Some((_, _, Ffn::Moe { .. })));
+                    if let Some(job) = moe_job {
+                        if self.dev_moe_stage2(il, nt, job, upd_dev.addr()) {
+                            let d = lock();
+                            let b = &*d.parts[0].be;
+                            let nd = self.ndev.as_ref().unwrap();
+                            next_prefetched = write_hc_tail(b, nd, il, self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().unwrap().hc.mix(), self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().unwrap().hc.write(), xs_dev.addr(), upd_dev.addr(), curs_dev.addr(), routed_dev.addr(), n, eps, nt)?;
+                            done = true;
+                        }
                     }
-                }
-                if !done && moe_host.is_none() {
-                    let (ch, rh) = {
+                    if !done && moe_host.is_none() {
+                        let (ch, rh) = {
+                            let d = lock();
+                            let b = &*d.parts[0].be;
+                            (b.get::<f32>(&curs_dev, 0, nt * n)?, b.get::<f32>(&routed_dev, 0, nt * n)?)
+                        };
+                        moe_host = Some((ch, rh));
+                    }
+                    if !done && let Some((ch, rh)) = moe_host {
+                        let upd_h = self.moe(il, &ch, &rh, nt);
                         let d = lock();
                         let b = &*d.parts[0].be;
-                        (b.get::<f32>(&curs_dev, 0, nt * n).expect("nemochonk: prefill FFN readback"),
-                         b.get::<f32>(&routed_dev, 0, nt * n).expect("nemochonk: prefill route readback"))
+                        let nd = self.ndev.as_ref().unwrap();
+                        b.put(&upd_h, &upd_dev, 0)?;
+                        next_prefetched = write_ffn_tail(b, nd, il, xs_dev.addr(), upd_dev.addr(), curs_dev.addr(), routed_dev.addr(), n, eps, nt)?;
+                    }
+                    Ok(next_prefetched)
+                };
+                let next_prefetched = if graph_ready {
+                    let be_ptr = { let d = lock(); &*d.parts[0].be as *const dyn crate::backend::Backend };
+                    let graph_res = {
+                        let mut call = || -> anyhow::Result<()> { let _ = run_ffn()?; Ok(()) };
+                        unsafe { (&*be_ptr).graph(graph_key, &mut call) }
                     };
-                    moe_host = Some((ch, rh));
-                }
-                if !done && let Some((ch, rh)) = moe_host {
-                    let upd_h = self.moe(il, &ch, &rh, nt);
-                    let d = lock();
-                    let b = &*d.parts[0].be;
-                    let fdev = self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().expect("nemochonk: device FFN weights");
-                    b.put(&upd_h, &upd_dev, 0).expect("nemochonk: prefill FFN upload");
-                    b.nemo_write_batch(xs_dev.addr(), fdev.hc.mix(), fdev.hc.write(), upd_dev.addr(), n, nt).expect("nemochonk: prefill FFN write");
-                }
+                    if graph_res.is_ok() { il + 1 < cfg.n_layer } else { run_ffn().expect("nemochonk: prefill attention FFN") }
+                } else {
+                    run_ffn().expect("nemochonk: prefill attention FFN")
+                };
+                prefetched = next_prefetched;
             }
             if let Some((tap_layers, taps_dev, tap_tmp, ones_buf)) = tap_cfg {
                 if let Some(ti) = tap_layers.iter().position(|&l| l == il) {
@@ -1361,18 +1485,22 @@ impl<'a> NemoModel<'a> {
                         }
                         b.put(&out_t, tap_tmp, 0).expect("tap upload");
                     } else {
-                        let (ra, na) = match tap_mode {
-                            1 if il + 1 < cfg.n_layer => (nd.layers[il + 1].attn_hc.read(), ones_buf.addr()),
-                            1 => (nd.head_read.addr(), ones_buf.addr()),
-                            3 => (nd.layers[il].attn_hc.read(), nd.layers[il].attn_norm.addr()),
-                            8 => (nd.head_read.addr(), nd.out_norm.addr()),
-                            14 => (nd.head_read.addr(), ones_buf.addr()),
-                            _ if il + 1 < cfg.n_layer => (nd.layers[il + 1].attn_hc.read(), nd.layers[il + 1].attn_norm.addr()),
-                            _ => (nd.head_read.addr(), nd.out_norm.addr()),
-                        };
-                        b.nemo_read_batch(xs_dev.addr(), ra, na, tap_tmp.addr(), n, eps, nt).expect("nemochonk: dflash tap read");
+                        let reuse_cur = tap_mode == 0 && il + 1 < cfg.n_layer;
+                        if !reuse_cur {
+                            let (ra, na) = match tap_mode {
+                                1 if il + 1 < cfg.n_layer => (nd.layers[il + 1].attn_hc.read(), ones_buf.addr()),
+                                1 => (nd.head_read.addr(), ones_buf.addr()),
+                                3 => (nd.layers[il].attn_hc.read(), nd.layers[il].attn_norm.addr()),
+                                8 => (nd.head_read.addr(), nd.out_norm.addr()),
+                                14 => (nd.head_read.addr(), ones_buf.addr()),
+                                _ if il + 1 < cfg.n_layer => (nd.layers[il + 1].attn_hc.read(), nd.layers[il + 1].attn_norm.addr()),
+                                _ => (nd.head_read.addr(), nd.out_norm.addr()),
+                            };
+                            b.nemo_read_batch(xs_dev.addr(), ra, na, tap_tmp.addr(), n, eps, nt).expect("nemochonk: dflash tap read");
+                        }
                     }
-                    b.dflash_capture(tap_tmp, taps_dev, tap_tmp, tap_tmp, n, 0, nt, ti, n_taps).expect("nemochonk: dflash tap scatter");
+                    let tap_src = if tap_mode == 0 && il + 1 < cfg.n_layer { &curs_dev } else { &tap_tmp };
+                    b.dflash_capture(tap_src, taps_dev, tap_tmp, tap_tmp, n, 0, nt, ti, n_taps).expect("nemochonk: dflash tap scatter");
                 }
             }
         }

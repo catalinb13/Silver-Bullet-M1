@@ -1,0 +1,39 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// Fused NemoChonk causal conv + group L2 norm over a short chunk, conv state update, and optional rollback
+// snapshot copies. One workgroup per 128-channel group; loops the chunk's tokens sequentially, preserving the
+// block_sum lane order and conv arithmetic of nemo_conv_chunk's mode 0 and mode 1.
+layout(push_constant) uniform P {
+    F32 qkv; F32 state; F32 w; F32 y; F32 prev_state; F32 snap_qkv;
+    uint ch; uint nt; uint nn;
+} p;
+float inp(uint i, uint c) { return i < 3u ? p.state.v[i * p.ch + c] : p.qkv.v[(i - 3u) * p.ch + c]; }
+void main() {
+    uint g = gl_WorkGroupID.x, c = g * 128u + gl_LocalInvocationID.x, ch = p.ch;
+    if (uint64_t(p.prev_state) != 0ul && c < ch) {
+        p.prev_state.v[c] = p.state.v[c];
+        p.prev_state.v[ch + c] = p.state.v[ch + c];
+        p.prev_state.v[2u * ch + c] = p.state.v[2u * ch + c];
+    }
+    if (uint64_t(p.snap_qkv) != 0ul && c < ch) {
+        for (uint t = 0u; t < p.nt; t++) p.snap_qkv.v[t * ch + c] = p.qkv.v[t * ch + c];
+    }
+    for (uint t = 0u; t < p.nt; t++) {
+        float v = 0.0;
+        if (c < ch) {
+            float acc = 0.0;
+            for (uint k = 0u; k < 4u; k++) acc += p.w.v[c * 4u + k] * inp(t + k, c);
+            v = silu(acc);
+        }
+        if (g < p.nn) v *= fdiv(1.0, sqrt_(block_sum(v * v) + 1e-6));
+        if (c < ch) p.y.v[t * ch + c] = v;
+    }
+    if (c < ch) {
+        float a = inp(p.nt, c), b = inp(p.nt + 1u, c), d = inp(p.nt + 2u, c);
+        p.state.v[c] = a;
+        p.state.v[ch + c] = b;
+        p.state.v[2u * ch + c] = d;
+    }
+}

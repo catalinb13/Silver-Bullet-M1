@@ -1418,10 +1418,10 @@ pub(crate) mod dev {
             let Some(up_soa) = upload_bulk(&*p.be, up, upr, us, &upbuf, up_want, tmp) else { return 0 };
             let Some(dn_soa) = upload_bulk(&*p.be, down, dnr, ds, &downbuf, dn_want, tmp) else { return 0 };
             if up_soa || dn_soa { let _ = p.be.sync(); }
-            else {
-                crate::weights::cold(up.data);
-                crate::weights::cold(down.data);
-            }
+            // The SoA upload path drops each chunk's pages as it copies; the plain upload path does not. A mixed pair
+            // (one SoA, one plain) otherwise left the plain tensor's mapped pages resident after the GPU upload.
+            crate::weights::cold(up.data);
+            crate::weights::cold(down.data);
             p.bytes += total;
             self.nemo_bulk.insert(up.data.as_ptr() as usize, (upbuf.clone(), upbuf.addr(), us, up_soa));
             self.nemo_bulk.insert(down.data.as_ptr() as usize, (downbuf.clone(), downbuf.addr(), ds, dn_soa));
@@ -2546,6 +2546,16 @@ pub(crate) mod dev {
             drop(owned);
             Some(out)
         }
+        /// Grow the shared NemoChonk scratch once, before verify graphs capture its addresses.
+        pub fn reserve_nemo_scratch(&self, words: usize) -> Option<()> {
+            let p = self.parts.first()?;
+            let mut sc = self.nemo_scratch.lock().unwrap();
+            if sc.as_ref().is_none_or(|b| b.len() < 4 * words) {
+                let b = p.be.alloc(4 * words).ok()?;
+                *sc = Some(b);
+            }
+            Some(())
+        }
         /// NemoChonk's MoE projections of a prompt chunk of `nt` tokens in one round trip: the router `gate` and the
         /// latent `lat` on the routed rows `xr`, the shared expert (`up_sh`, the clamped squared ReLU, `down_sh`) on
         /// the conditioned rows `xc`. Returns (logits, latent, shared down rows), each token-major. None unless the
@@ -2718,18 +2728,20 @@ pub(crate) mod dev {
             for (i, w) in words.iter().enumerate() { at[i] = base + 4 * off; off += *w as u64; }
             let [lg, latent, upact, shared, ids, wts, inv, combined, act_exp, down_exp, sched] = at;
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
+            let mut up_fused = false;
             p.be.batch(&mut || {
                 p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0)?;
                 p.be.gemm_dense(&ts[1], nt, xr, lat.cols, latent, nl, 0)?;
-                p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, upact, nu, 0)?;
+                up_fused = p.be.gemvn_relu_sqr(&ts[2], xc, up_sh.cols, upact, nu, nt, lim).unwrap_or(false);
+                if !up_fused { p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, upact, nu, 0)?; }
                 Ok(())
             }).ok()?;
             p.be.batch(&mut || {
-                p.be.relu_sqr(upact, nt * nu, lim)?;
+                if !up_fused { p.be.relu_sqr(upact, nt * nu, lim)?; }
                 p.be.nemo_route(lg, bias, ids, wts, inv, ne, k, norm, scale, nt)?;
+                p.be.gemm_dense(&ts[3], nt, upact, nu, shared, nd, 0)?;
                 Ok(())
             }).ok()?;
-            p.be.gemm_dense(&ts[3], nt, upact, nu, shared, nd, 0).ok()?;
             // Small batches can consume the router's token-major slots directly.
             // Only bulk-resident experts have a common base and stride.
             if let Some((up, down)) = direct
@@ -2761,8 +2773,9 @@ pub(crate) mod dev {
             let mut scheduled = false;
             // First build covers the four-position verifier; scheduled GEMVs read SoA MXFP4 and either IQ3 layout.
             let sched_ty = |ty: GgmlType, soa: bool| matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) || (ty == GgmlType::MXFP4 && soa);
-            if sched != 0 && nt == 4 && sched_ty(up.ty, *uso) && sched_ty(down.ty, *dso)
-                && std::env::var_os("STRATA_NEMO_SCHED_VERIFY").is_some()
+            let want_sched = (nt == 4 && std::env::var_os("STRATA_NEMO_SCHED_VERIFY").is_some())
+                || (nt == 2 && std::env::var_os("STRATA_NEMO_SCHED2").is_some());
+            if sched != 0 && want_sched && sched_ty(up.ty, *uso) && sched_ty(down.ty, *dso)
             {
                 let ne = up.rows / nf;
                 scheduled = p.be.nemo_sched_experts(up.ty, nf, nl, *uw, *us, *uso, down.ty, nl, nf, *dw, *ds, *dso,
@@ -2773,17 +2786,25 @@ pub(crate) mod dev {
                 p.be.moe_gemv_unique_relu_soa(up.ty, nf, nl, *uw, *us, ids, np, latent, nl, k, act, lim, *uso).ok()?;
                 p.be.moe_gemv_unique_soa(down.ty, nl, nf, *dw, *ds, ids, np, act, nf, 1, proj, None, 0, *dso).ok()?;
             }
-            // Fusion can change rounding near greedy ties. Keep verification opt-in.
-            if nl <= 1024 && REPLAY_FUSE.get().unwrap_or_else(|| std::env::var("STRATA_NEMO_FUSE_VERIFY").as_deref() == Ok("1")) {
+            let (_owned, ts) = self.tensors(p, &[&[*lat_up][..]])?;
+            let fuse_on = nl <= 1024 && REPLAY_FUSE.get().unwrap_or_else(|| std::env::var("STRATA_NEMO_FUSE_VERIFY").as_deref() == Ok("1"));
+            if fuse_on && nt == 2 && std::env::var_os("STRATA_NEMO_NO_MOE_LAT_FUSE").is_none()
+                && p.be.nemo_moe_lat_fused(&ts[0], proj, wts, rnorm, shared, out, lat_up.rows, nl, k, eps).unwrap_or(false)
+            {
+                return Some(());
+            }
+            if fuse_on {
                 p.be.nemo_moe_combine_norm_batch(proj, wts, rnorm, latent, nl, k, eps, nt).ok()?;
             } else {
                 p.be.memset(&Buf::new(combined, 4 * nt * nl, p.x.clone())).ok()?;
                 p.be.moe_combine_seq(combined, proj, wts, inv, k, 0, 0, nl, nt).ok()?;
                 p.be.rms_norm(combined, nl, rnorm, latent, nl, nl, nt, eps).ok()?;
             }
-            let (_owned, ts) = self.tensors(p, &[&[*lat_up][..]])?;
-            p.be.gemm_dense(&ts[0], nt, latent, nl, out, lat_up.rows, 0).ok()?;
-            p.be.add(out, shared, nt * lat_up.rows).ok()?;
+            let fused_add = p.be.gemvn_add(&ts[0], latent, nl, out, lat_up.rows, shared, nt).unwrap_or(false);
+            if !fused_add {
+                p.be.gemm_dense(&ts[0], nt, latent, nl, out, lat_up.rows, 0).ok()?;
+                p.be.add(out, shared, nt * lat_up.rows).ok()?;
+            }
             Some(())
         }
         /// Device prefill MoE stage 2: grouped expert GEMMs on the device latent `x`, combine into `combined`, then
@@ -2906,8 +2927,11 @@ pub(crate) mod dev {
             let (owned, ts) = self.tensors(p, &[&[ *up, *down ][..]])?;
             let (b, off) = sections(p, &[4 * nt * up.rows])?;
             let hidden = b.addr() + off[0] as u64;
-            p.be.gemm_dense(&ts[0], nt, x, up.cols, hidden, up.rows, 0).ok()?;
-            p.be.relu_sqr(hidden, nt * up.rows, lim).ok()?;
+            let fused = nt == 2 && p.be.gemvn_relu_sqr(&ts[0], x, up.cols, hidden, up.rows, nt, lim).unwrap_or(false);
+            if !fused {
+                p.be.gemm_dense(&ts[0], nt, x, up.cols, hidden, up.rows, 0).ok()?;
+                p.be.relu_sqr(hidden, nt * up.rows, lim).ok()?;
+            }
             p.be.gemm_dense(&ts[1], nt, hidden, down.cols, y, down.rows, 0).ok()?;
             drop(owned);
             Some(())
@@ -2944,38 +2968,64 @@ pub(crate) mod dev {
             let [qkv, mixed, al, be, gt, rd] = at;
             let outs = [(qkv, ch), (qkv + 4 * (h * dk) as u64, ch), (qkv + 4 * (h * dk * (1 + r)) as u64, ch), (al, h), (be, r * h), (gt, h * dv)];
             p.be.batch(&mut || {
+                let pair_bf = nt >= 2 && nt <= 4
+                    && p.be.gemvn_bf16_pair(&ts[3], &ts[4], x, ms[3].cols, outs[3].0, outs[4].0, outs[3].1, outs[4].1, nt)?;
+                let pair_q6 = nt == 2 && std::env::var_os("STRATA_VK_Q6_PAIR").is_some()
+                    && p.be.gemvn_pair(&ts[1], &ts[2], x, ms[1].cols, outs[1].0, outs[2].0, outs[1].1, outs[2].1, nt)?;
+                let pair_q8 = nt == 2 && std::env::var_os("STRATA_VK_F16_Q8_EXACT").is_none()
+                    && std::env::var_os("STRATA_VK_NO_Q8_PAIR").is_none()
+                    && p.be.gemvn_pair(&ts[0], &ts[5], x, ms[0].cols, outs[0].0, outs[5].0, outs[0].1, outs[5].1, nt)?;
                 for (i, (yo, st)) in outs.iter().enumerate() {
+                    if (pair_bf && (i == 3 || i == 4)) || (pair_q6 && (i == 1 || i == 2)) || (pair_q8 && (i == 0 || i == 5)) {
+                        continue;
+                    }
                     if nt <= 4 { p.be.gemvn(&ts[i], x, ms[i].cols, *yo, *st, nt)?; }
                     else { p.be.gemm_dense(&ts[i], nt, x, ms[i].cols, *yo, *st, 0)?; }
                 }
                 Ok(())
             }).ok()?;
-            let fused = if nt == 4 && let Some((prev, saved, _)) = snap
-                && REPLAY_CONV.get().unwrap_or_else(|| std::env::var_os("STRATA_NEMO_CONV4").is_some())
+            let mut scan_fused = false;
+            if let Some((prev_conv, snap_qkv, snap_st)) = snap
+                && std::env::var_os("STRATA_NEMO_GDN_FUSE").is_some()
             {
-                p.be.nemo_conv_verify4([qkv, g.conv.addr(), g.conv_w.addr(), mixed, prev.addr(), saved.addr()],
-                    ch, h * (1 + r)).ok()?
-            } else { false };
-            if !fused {
-                // The conv step and the rollback snapshots all only read `qkv` and the pre-step conv state (the conv state
-                // update runs after them), so they share one batch instead of three barriers. The scan pair stays out of
-                // batches: its norm reads the scan's output.
-                p.be.batch(&mut || {
-                    p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r))?;
-                    if let Some((prev_conv, snap_qkv, _)) = snap {
-                        p.be.dtod(&g.conv, 0, prev_conv, 0, 4 * 3 * ch)?;
-                        p.be.dtod(sc_buf, 0, snap_qkv, 0, 4 * nt * ch)?;
-                    }
-                    Ok(())
-                }).ok()?;
-                p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+                scan_fused = p.be.nemo_gdp_conv_scan_norm(qkv, g.conv.addr(), g.conv_w.addr(), g.norm.addr(),
+                    al, be, gt, g.dtb.addr(), g.a.addr(), g.state.addr(), rd,
+                    prev_conv.addr(), snap_qkv.addr(), snap_st.addr(),
+                    h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
             }
-            if let Some((_, _, snap_st)) = snap {
-                p.be.nemo_gdp_scan_snap(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snap_st.addr(),
-                                        h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
-            } else {
-                p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd,
-                                   h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+            if !scan_fused {
+                let mut conv_done = false;
+                if nt <= 2 && std::env::var_os("STRATA_NEMO_NO_CONV_FUSE").is_none() {
+                    let (prev, saved) = snap.map_or((0u64, 0u64), |(p, s, _)| (p.addr(), s.addr()));
+                    conv_done = p.be.nemo_conv_chunk_state(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r), prev, saved).ok()?;
+                }
+                let fused = !conv_done && if nt == 4 && let Some((prev, saved, _)) = snap
+                    && REPLAY_CONV.get().unwrap_or_else(|| std::env::var_os("STRATA_NEMO_CONV4").is_some())
+                {
+                    p.be.nemo_conv_verify4([qkv, g.conv.addr(), g.conv_w.addr(), mixed, prev.addr(), saved.addr()],
+                        ch, h * (1 + r)).ok()?
+                } else { false };
+                if !conv_done && !fused {
+                    // The conv step and the rollback snapshots all only read `qkv` and the pre-step conv state (the conv state
+                    // update runs after them), so they share one batch instead of three barriers. The scan pair stays out of
+                    // batches: its norm reads the scan's output.
+                    p.be.batch(&mut || {
+                        p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r))?;
+                        if let Some((prev_conv, snap_qkv, _)) = snap {
+                            p.be.dtod(&g.conv, 0, prev_conv, 0, 4 * 3 * ch)?;
+                            p.be.dtod(sc_buf, 0, snap_qkv, 0, 4 * nt * ch)?;
+                        }
+                        Ok(())
+                    }).ok()?;
+                    p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+                }
+                if let Some((_, _, snap_st)) = snap {
+                    p.be.nemo_gdp_scan_snap(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snap_st.addr(),
+                                            h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                } else {
+                    p.be.nemo_gdp_scan(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd,
+                                       h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
+                }
             }
             let rr = if nt <= 4 { p.be.gemvn(&ts[6], rd, o.cols, y, o.rows, nt) } else { p.be.gemm_dense(&ts[6], nt, rd, o.cols, y, o.rows, 0) };
             rr.ok()?;
@@ -3006,9 +3056,13 @@ pub(crate) mod dev {
             let be = &*p.be;
             if nt <= 4 {
                 be.batch(&mut || {
+                    let pair_kv = nt == 2 && std::env::var_os("STRATA_VK_F16_Q8_EXACT").is_none()
+                        && be.gemvn_pair(&ts[1], &ts[2], x, k.cols, ka, va, k.rows, v.rows, nt)?;
                     be.gemvn(&ts[0], x, q.cols, qa, q.rows, nt)?;
-                    be.gemvn(&ts[1], x, k.cols, ka, k.rows, nt)?;
-                    be.gemvn(&ts[2], x, v.cols, va, v.rows, nt)?;
+                    if !pair_kv {
+                        be.gemvn(&ts[1], x, k.cols, ka, k.rows, nt)?;
+                        be.gemvn(&ts[2], x, v.cols, va, v.rows, nt)?;
+                    }
                     be.gemvn(&ts[3], x, idx_k.cols, ika, idx_k.rows, nt)?;
                     Ok(())
                 }).ok()?;

@@ -8,7 +8,11 @@ cd "$(dirname "$0")/../src/vulkan/shaders"
 out=${1:-../spv}
 mkdir -p "$out"
 "$glslc" --target-env=vulkan1.3 -O -DPAIRED=1 -o "$out/nemo_read_pair.spv" nemo_read_batch.comp
+"$glslc" --target-env=vulkan1.3 -O -DPAIRED=1 -o "$out/nemo_write_read_pair.spv" nemo_write_read.comp
 for f in *.comp; do "$glslc" --target-env=vulkan1.3 -O -o "$out/${f%.comp}.spv" "$f"; done
+for f in rms_norm dflash2_conv dflash_attn swiglu dflash_fp8_qdq; do
+    "$glslc" --target-env=vulkan1.3 -O -DOUT16=1 -o "$out/${f}_f16.spv" "$f.comp"
+done
 # The kernels that use `double` again without it (`-DNO_FP64`, see common.glsl), for devices without shaderFloat64.
 for n in attn_merge ink_clip kv_store norm_gate qsa_pool quant_q8 quant_xq rms_norm rope_neox situ_q vit_rope; do
     "$glslc" --target-env=vulkan1.3 -O -DNO_FP64 -o "$out/${n}_nofp64.spv" "$n.comp"
@@ -85,11 +89,11 @@ for spec in "q6k 14 128 8" "q6k_dn 14 256 4" "q8 8 256 8" "q8_sm 8 128 16"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DLPR=$4 -o "$out/gemv_f_${1}_soa.spv" gemv_f_soa.comp
 done
-for spec in "mxfp4 39 64 4" "mxfp4_dn 39 256 8"; do
+for spec in "mxfp4 39 128 4" "mxfp4_dn 39 256 4"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DLPR=$4 -o "$out/moe_gemv_f_${1}_soa.spv" moe_gemv_f_soa.comp
 done
-for spec in "iq3s 21 64 2" "iq3xxs 18 64 4"; do
+for spec in "iq3s 21 64 4" "iq3xxs 18 64 4"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DFAST_ROWS=$4 -o "$out/moe_gemv_f_${1}_soa.spv" moe_gemv_f_soa.comp
 done
@@ -138,6 +142,11 @@ for m in 2 4; do
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_q6k_m${m}_soa.spv" gemvn_f_soa.comp
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_q8_m${m}_soa.spv" gemvn_f_soa.comp
 done
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -o "$out/gemvn_q6k_pair_m2_soa.spv" gemvn_pair_m2.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q6k_m2_lim_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q8_m2_lim_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -DADD_EPILOGUE=1 -o "$out/gemvn_q8_m2_add_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -o "$out/gemvn_q8_pair_m2_soa.spv" gemvn_pair_m2.comp
 for m in 4 8; do
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=0 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_f32_m${m}.spv" gemvn_f_soa.comp
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_bf16_m${m}.spv" gemvn_f_soa.comp
@@ -153,10 +162,24 @@ done
 # row than the default LPR=8, which leaves a 512x3072 router at 32 WGs / 152 GB/s and a 24x3072 gate at 2 WGs.
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=0 -DFAST_WG=128 -DLPR=16 -DMAX_M=4 -o "$out/gemvn_f32_l16_m4.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=32 -DMAX_M=4 -o "$out/gemvn_bf16_l32_m4.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=32 -DMAX_M=2 -o "$out/gemvn_bf16_l32_m2.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q6k_m2_w256_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q6k_m2_lim_w256_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DMAX_M=2 -o "$out/gemvn_bf16_pair_m2.spv" gemvn_bf16_pair.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DMAX_M=4 -o "$out/gemvn_bf16_pair_m4.spv" gemvn_bf16_pair.comp
 # F16-activation multi-row GEMVs (1.5-2.1x faster on Q5_K/Q6_K/Q8_0 small-batch verify and DFlash2 drafting).
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=4 -o "$out/gemvn_q6k_f16_m4_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q6k_f16_m2_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=4 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q4_f16_m2_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=5 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q5_0_f16_m2_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q8_f16_m2_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=2 -o "$out/gemvn_q5k_f16_m2.spv" gemvn_f_q5k_u4.comp
+"$glslc" --target-env=vulkan1.3 -O -o "$out/q5k_head_rows.spv" q5k_head_rows.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=4 -o "$out/gemvn_q5k_f16_m4.spv" gemvn_f_q5k_u4.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DARGMAX=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=4 -o "$out/gemvn_q5k_f16_m4_argmax.spv" gemvn_f_q5k_u4.comp
 # NemoChonk GDN scan with per-token state snapshots for speculative verify rollback.
 "$glslc" --target-env=vulkan1.3 -O -DSNAP_STATE=1 -o "$out/nemo_gdp_scan_snap.spv" nemo_gdp_scan.comp
+"$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_gdp_scan_fused.spv" nemo_gdp_scan_fused.comp
+"$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_minp_max.spv" nemo_minp_max.comp
+"$glslc" --target-env=vulkan1.3 -O -DFINAL=1 -o "$out/nemo_minp_max_final.spv" nemo_minp_max.comp
+"$glslc" --target-env=vulkan1.3 -O -DROWCUT=1 -o "$out/nemo_minp_filter_ptr.spv" nemo_minp_filter.comp

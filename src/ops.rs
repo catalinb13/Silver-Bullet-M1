@@ -429,21 +429,36 @@ impl Sampler {
         Ok(i)
     }
 
-    /// True when GPU top-`k_gpu` logits are mathematically guaranteed to be bit-exact (modulo dynamic DRY count check).
+    /// True when GPU top-`k_gpu` logits can describe the sampler's candidate set exactly (the min_p/coverage
+    /// check in `cands_from_topk` still applies to the returned logits).
     pub fn can_use_topk(&self, k_gpu: usize) -> bool {
         self.temp > 0.0
             && self.limit.is_none()
-            && self.top_k > 0
-            && self.top_k <= k_gpu
             && self.repeat == 1.0
             && self.presence == 0.0
             && self.frequency == 0.0
+            && ((self.top_k > 0 && self.top_k <= k_gpu)
+                || (self.top_k == 0 && self.top_p >= 1.0 && self.min_p > 0.0))
+    }
+
+    /// True when `cands_from_topk` can build the exact sampler candidate set from these top-k pairs.
+    pub fn topk_ready(&self, topk: &[(u32, f32)]) -> bool {
+        self.cands_from_topk(topk).is_some()
     }
 
     /// Exact `cands` computed from GPU-extracted top-`k_gpu` `(token_id, logit)` pairs.
     /// Returns `None` if DRY penalized more tokens *inside* `topk` than the `k_gpu - top_k` headroom or a logit is
     /// non-finite (caller falls back to full logits).
-    fn cands_from_topk(&self, topk: &[(u32, f32)]) -> Option<Vec<(usize, f32)>> {
+    pub(crate) fn cands_from_topk(&self, topk: &[(u32, f32)]) -> Option<Vec<(usize, f32)>> {
+        self.cands_from_pairs(topk, true)
+    }
+
+    /// Exact `cands` from a filtered candidate set already known to contain every survivor (unsorted).
+    pub(crate) fn cands_from_filtered(&self, pairs: &[(u32, f32)]) -> Option<Vec<(usize, f32)>> {
+        self.cands_from_pairs(pairs, false)
+    }
+
+    fn cands_from_pairs(&self, topk: &[(u32, f32)], require_minp_cover: bool) -> Option<Vec<(usize, f32)>> {
         if !self.can_use_topk(topk.len()) { return None; }
         if !topk.iter().all(|&(_, l)| l.is_finite()) { return None; }
         let dry = if self.in_tool { Vec::new() } else { self.dry_penalties() };
@@ -460,7 +475,14 @@ impl Sampler {
         // inside `topk` are lowered, leaving `topk.len() - hits` unlowered tokens that strictly beat every outside token.
         if self.top_k + hits > topk.len() { return None; }
         let m = adj.iter().fold(f32::NEG_INFINITY, |a, &(_, x)| a.max(x));
-        let lo = m - 21.0 * self.temp;
+        let pre_min_p = self.top_k == 0 && self.top_p >= 1.0 && self.min_p > 0.0;
+        if pre_min_p && require_minp_cover {
+            // Outside the shortlist every unmodified logit is <= the smallest returned one; require it strictly
+            // below the min_p cutoff so every candidate the full logits would keep is present.
+            let min_raw = topk.iter().fold(f32::INFINITY, |a, &(_, x)| a.min(x));
+            if min_raw >= m + self.min_p.ln() { return None; }
+        }
+        let lo = if pre_min_p { m + self.min_p.ln() } else { m - 21.0 * self.temp };
         let mut c: Vec<(usize, f32)> = adj.drain(..).filter(|x| x.1 >= lo)
             .map(|(i, l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
         self.filter_candidates(&mut c);
@@ -473,6 +495,65 @@ impl Sampler {
         let i = self.draw(&c)?;
         self.note(i);
         Ok(Some(i))
+    }
+
+    /// Exact `pick` from a complete GPU-filtered candidate set.
+    pub fn pick_filtered(&mut self, pairs: &[(u32, f32)]) -> anyhow::Result<usize> {
+        let c = self.cands_from_filtered(pairs).ok_or_else(|| anyhow::anyhow!("sampler: invalid filtered candidates"))?;
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let i = self.draw(&c)?;
+        self.note(i);
+        Ok(i)
+    }
+
+    /// Exact speculative rejection with proposal distribution `q` from GPU top-k target pairs.
+    /// `Ok(None)` = caller should fall back to full logits; `Ok(Some(None))` = draft accepted;
+    /// `Ok(Some(Some(x)))` = rejected, draw `x`.
+    pub fn accept_topk_dist(&mut self, topk: &[(u32, f32)], d: usize, q: &[(usize, f32)]) -> anyhow::Result<Option<Option<usize>>> {
+        let Some(c) = self.cands_from_topk(topk) else { return Ok(None); };
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let total: f32 = c.iter().map(|x| x.1).sum();
+        let qd = q.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
+        if qd <= 0.0 {
+            let x = self.draw(&c)?;
+            self.note(x);
+            return Ok(Some(Some(x)));
+        }
+        let pd = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1) / total;
+        if self.rand() * qd < pd { self.note(d); return Ok(Some(None)); }
+        let res: Vec<(usize, f32)> = c.iter().filter_map(|&(id, w)| {
+            let p = w / total;
+            let qv = q.iter().find(|x| x.0 == id).map_or(0.0, |x| x.1);
+            let r = p - qv;
+            (r > 0.0).then_some((id, r))
+        }).collect();
+        let x = if res.is_empty() { self.draw(&c)? } else { self.draw(&res)? };
+        self.note(x);
+        Ok(Some(Some(x)))
+    }
+
+    /// Exact speculative rejection against a complete GPU-filtered target candidate set.
+    pub fn accept_filtered_dist(&mut self, pairs: &[(u32, f32)], d: usize, q: &[(usize, f32)]) -> anyhow::Result<Option<usize>> {
+        let c = self.cands_from_filtered(pairs).ok_or_else(|| anyhow::anyhow!("sampler: invalid filtered candidates"))?;
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let total: f32 = c.iter().map(|x| x.1).sum();
+        let qd = q.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
+        if qd <= 0.0 {
+            let x = self.draw(&c)?;
+            self.note(x);
+            return Ok(Some(x));
+        }
+        let pd = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1) / total;
+        if self.rand() * qd < pd { self.note(d); return Ok(None); }
+        let res: Vec<(usize, f32)> = c.iter().filter_map(|&(id, w)| {
+            let p = w / total;
+            let qv = q.iter().find(|x| x.0 == id).map_or(0.0, |x| x.1);
+            let r = p - qv;
+            (r > 0.0).then_some((id, r))
+        }).collect();
+        let x = if res.is_empty() { self.draw(&c)? } else { self.draw(&res)? };
+        self.note(x);
+        Ok(Some(x))
     }
 
     /// Exact speculative `accept` from GPU top-k pairs (`Ok(None)` = caller should fall back to full logits;
@@ -607,12 +688,41 @@ impl Sampler {
 
     /// Normalized candidate probabilities `(token_id, prob)` under this sampler (`temp > 0`), sorted descending.
     pub fn draft_dist(&mut self, logits: &[f32]) -> anyhow::Result<(u32, Vec<(usize, f32)>)> {
-        let c = self.cands(logits);
-        let total: f32 = c.iter().map(|x| x.1).sum();
-        anyhow::ensure!(!c.is_empty() && total > 0.0, NON_FINITE);
-        let probs: Vec<(usize, f32)> = c.into_iter().map(|(id, w)| (id, w / total)).collect();
+        let probs = self.dist(logits)?;
         let tok = self.draw(&probs)? as u32;
         Ok((tok, probs))
+    }
+
+    /// `draft_dist` with the proposal logits scaled before this sampler's temperature/min-p filter. Draft
+    /// distributions are free to calibrate: the target's rejection sampler keeps the output distribution exact.
+    pub fn draft_dist_scaled(&mut self, logits: &[f32], scale: f32) -> anyhow::Result<(u32, Vec<(usize, f32)>)> {
+        let scaled: Vec<f32> = logits.iter().map(|x| x * scale).collect();
+        let probs = self.dist(&scaled)?;
+        let tok = self.draw(&probs)? as u32;
+        Ok((tok, probs))
+    }
+
+    /// Softmax proposal over all supplied candidates (`draft_dist` without the target's top-k/top-p/min-p cuts),
+    /// scaled for proposal calibration. Returns local indices into `logits`.
+    pub fn draft_dist_softmax(&mut self, logits: &[f32], scale: f32) -> anyhow::Result<(u32, Vec<(usize, f32)>)> {
+        let scaled: Vec<f32> = logits.iter().map(|x| x * scale).collect();
+        let m = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut weights: Vec<(usize, f32)> = scaled.into_iter().enumerate().filter(|x| x.1.is_finite())
+            .map(|(i, x)| (i, (x - m).exp())).collect();
+        let total: f32 = weights.iter().map(|x| x.1).sum();
+        anyhow::ensure!(!weights.is_empty() && total > 0.0, NON_FINITE);
+        for x in &mut weights { x.1 /= total; }
+        let tok = self.draw(&weights)? as u32;
+        Ok((tok, weights))
+    }
+
+    /// Normalized sampling distribution over the candidates this sampler keeps, without drawing.
+    pub fn dist(&self, logits: &[f32]) -> anyhow::Result<Vec<(usize, f32)>> {
+        let pen = self.adjusted(logits);
+        let c = self.cands(pen.as_deref().unwrap_or(logits));
+        let total: f32 = c.iter().map(|x| x.1).sum();
+        anyhow::ensure!(!c.is_empty() && total > 0.0, NON_FINITE);
+        Ok(c.into_iter().map(|(id, w)| (id, w / total)).collect())
     }
 
     /// Leviathan lossless speculative rejection sampling using draft distribution `q` and target `logits` (`temp > 0`).
@@ -638,14 +748,19 @@ impl Sampler {
     }
 
     /// The tokens `pick` draws from, with their weights (exp of the scaled logit, not normalized), most likely first.
-    fn cands(&self, logits: &[f32]) -> Vec<(usize, f32)> {
+    pub(crate) fn cands(&self, logits: &[f32]) -> Vec<(usize, f32)> {
         // The max in 16 lanes, which vectorizes (a scan with `total_cmp` does not): 0.3 ms per token less on a
         // 248K vocabulary, with the logits that are below e^-21 of the best skipped before the divide.
         let ch = logits.chunks_exact(16);
         let tail = ch.remainder().iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
         let m = ch.fold([f32::NEG_INFINITY; 16], |mut a, c| { for j in 0..16 { a[j] = a[j].max(c[j]) } a })
             .into_iter().fold(tail, f32::max);
-        let lo = m - 21.0 * self.temp;
+        // `min_p` runs last in the sampler, but with no top-k/top-p cut it commutes with sorting. Its cut is on
+        // probabilities before temperature, `exp(l - m) >= min_p` i.e. `l >= m + ln(min_p)`, so applying it to
+        // the raw logits leaves only the handful of tokens that can survive before any `exp` or sort of the 256K
+        // vocabulary. The survivor set and order are identical to `filter_candidates` doing the cut.
+        let pre_min_p = self.top_k == 0 && self.top_p >= 1.0 && self.min_p > 0.0;
+        let lo = if pre_min_p { m + self.min_p.ln() } else { m - 21.0 * self.temp };
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
         let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
             .map(|(i, &l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
@@ -832,6 +947,42 @@ mod tests {
             for (x, y) in neox.iter().zip(&mrope) {
                 assert!((x - y).abs() < 1e-5, "pos {pos}: {x} vs {y}");
             }
+        }
+    }
+
+    #[test]
+    fn minp_topk_dist_matches_full_vocab() {
+        let n = 4096usize;
+        let k_gpu = 32usize;
+        let mut logits = vec![0f32; n];
+        let mut s = 0x1234_5678_9abc_def0u64;
+        for v in &mut logits {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            *v = ((s >> 40) as f32 / (1u64 << 24) as f32) * 16.0 - 18.0;
+        }
+        logits[50] = 11.5; logits[12] = 11.5; logits[900] = 11.5;
+        let mut ranked: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let topk = &ranked[..k_gpu];
+        let make = || Sampler { temp: 1.0, top_k: 0, top_p: 1.0, min_p: 0.005, rng: 77, ..Sampler::greedy() };
+        let full = make();
+        assert!(full.topk_ready(topk));
+        assert_eq!(full.cands_from_topk(topk).unwrap(), full.cands(&logits));
+        let q: Vec<(usize, f32)> = (0..8).map(|i| (ranked[i * 3].0 as usize, 1.0 / 8.0)).collect();
+        let mut draft = ranked[0].0 as usize;
+        let mut pick_full = make();
+        let mut pick_top = make();
+        let a = pick_full.pick(&logits).unwrap();
+        assert_eq!(pick_top.pick_topk(topk).unwrap(), Some(a));
+        assert_eq!(pick_full.rng, pick_top.rng);
+        for i in 0..32 {
+            draft = ranked[(i * 17) % 40].0 as usize;
+            let mut af = make();
+            let mut at = make();
+            let want = af.accept_dist(&logits, draft, &q).unwrap();
+            assert_eq!(at.accept_topk_dist(topk, draft, &q).unwrap(), Some(want));
+            assert_eq!(af.rng, at.rng);
+            assert_eq!(af.hist, at.hist);
         }
     }
 

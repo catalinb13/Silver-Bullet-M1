@@ -439,7 +439,14 @@ fn main() {
             let iters: usize = args[9].parse().unwrap();
             let ebytes = (cols / be) * bb * rows;
             let total = ebytes * n_exp;
-            let wdata = make_bytes(total, 54321, bb, 0, bb == 17);
+            let mut wdata = make_bytes(total, 54321, bb, 0, bb == 17);
+            if matches!((bb, be), (110, 256) | (98, 256)) {
+                let nb = (cols / be) * rows;
+                for e in 0..n_exp {
+                    let end = (e + 1) * ebytes;
+                    for d in wdata[end - 2 * nb..end].chunks_exact_mut(2) { d[0] = 0; d[1] = 0x3c; }
+                }
+            }
             let ids: Vec<i32> = (0..k).map(|i| ((i * 7 + 3) % n_exp) as i32).collect();
             let ntok = k / xg;
             let xdata: Vec<f32> = (0..ntok * cols).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
@@ -455,6 +462,8 @@ fn main() {
             let (_, _, taba, _) = ctx.alloc_host(tab.len(), Some(&tab));
             let (tab_lo, tab_hi) = (taba as u32, (taba >> 32) as u32);
             let active = (ebytes * k) as f64;
+            let check = std::env::var("STRATA_SWEEP_EXACT").as_deref() == Ok("1");
+            let mut reference: Vec<u32> = Vec::new();
             for spec in &args[10..] {
                 let mut it = spec.split(':');
                 let spv = it.next().unwrap();
@@ -463,6 +472,10 @@ fn main() {
                 let pipe = ctx.load_pipe(spv, &[0, 0, 0, tab_lo, tab_hi]);
                 let dt = ctx.run_timed(pipe, &pc, (rows as u32).div_ceil(rpw), k as u32, iters, 3);
                 let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), k * rows) };
+                if check {
+                    if reference.is_empty() { reference.extend(y.iter().map(|v| v.to_bits())); }
+                    else { assert!(y.iter().map(|v| v.to_bits()).eq(reference.iter().copied()), "output differs for {label}"); }
+                }
                 let sum: f64 = y.iter().map(|&v| v as f64).sum();
                 println!("{label:28} {:6.1} us ({:5.1} GB/s) sum={sum:.3}", dt * 1e6, active / dt / 1e9);
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }

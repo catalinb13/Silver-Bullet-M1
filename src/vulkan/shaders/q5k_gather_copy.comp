@@ -1,0 +1,18 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Copy gathered Q5_K AoS rows from a big matrix into a contiguous row cache.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4W { uvec4 v[]; };
+layout(push_constant) uniform P { uint64_t src; uint64_t dst; I32 ids; uint row_bytes; uint dst_row0; } p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint wid = uint(p.ids.v[r]);
+    uint n16 = p.row_bytes >> 4u;
+    uint64_t sb = p.src + uint64_t(wid) * uint64_t(p.row_bytes);
+    uint64_t db = p.dst + uint64_t(p.dst_row0 + r) * uint64_t(p.row_bytes);
+    for (uint i = tid; i < n16; i += 256u)
+        U4W(db + uint64_t(i) * 16ul).v[0] = U4R(sb + uint64_t(i) * 16ul).v[0];
+}

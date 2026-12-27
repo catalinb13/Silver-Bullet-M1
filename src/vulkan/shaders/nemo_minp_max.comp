@@ -1,0 +1,36 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Two-pass row max for exact GPU min_p filtering: part pass writes 32 partial maxima per row,
+// final pass reduces them, writes the cutoff (max + ln(min_p)) and resets the row's candidate count.
+#ifdef FINAL
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32O { uint v[]; };
+layout(push_constant) uniform P { F32 part; F32 cutoff; U32O count; uint rows; float add; } p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= p.rows || gl_LocalInvocationID.x != 0u) return;
+    float m = -3.402823466e38;
+    for (uint i = 0u; i < 32u; i++) m = max(m, p.part.v[r * 32u + i]);
+    p.cutoff.v[r] = m + p.add;
+    p.count.v[r] = 0u;
+}
+#else
+layout(push_constant) uniform P { F32 x; F32 part; uint n; uint rows; } p;
+shared float sm[8];
+void main() {
+    uint g = gl_WorkGroupID.x, r = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    float v = -3.402823466e38;
+    if (r < p.rows) {
+        uint base = r * p.n;
+        for (uint i = g * 256u + tid; i < p.n; i += 32u * 256u) v = max(v, p.x.v[base + i]);
+    }
+    v = warp_max(v);
+    if (LANE == 0u) sm[WARP] = v;
+    barrier();
+    if (tid == 0u) {
+        float m = v;
+        for (uint w = 1u; w < 8u; w++) m = max(m, sm[w]);
+        p.part.v[r * 32u + g] = m;
+    }
+}
+#endif

@@ -1,0 +1,112 @@
+#version 460
+layout(local_size_x = 1024) in;
+#include "common.glsl"
+// NemoChonk fused hyper-connection write + next block readout for a chunk of tokens.
+// Grid [1, nt, 1], token t = gl_WorkGroupID.y. Updates the three streams with the mixer output at `u` and
+// immediately computes the next normalized readout(s) from the new streams (without a stream round trip).
+#ifdef PAIRED
+layout(push_constant) uniform P {
+    F32 x; F32 mix; F32 wr; F32 u;
+    F32 w1; F32 n1; F32 o1;
+    F32 w2; F32 n2; F32 o2;
+    uint n; float eps;
+} p;
+#else
+layout(push_constant) uniform P {
+    F32 x; F32 mix; F32 wr; F32 u;
+    F32 w1; F32 n1; F32 o1;
+    uint n; float eps;
+} p;
+#endif
+void main() {
+    uint tid = gl_LocalInvocationID.x, t = gl_WorkGroupID.y, n = p.n;
+    uint xb = t * 3 * n, ub = t * n;
+    float m0 = p.mix.v[0], m1 = p.mix.v[1], m2 = p.mix.v[2];
+    float m3 = p.mix.v[3], m4 = p.mix.v[4], m5 = p.mix.v[5];
+    float m6 = p.mix.v[6], m7 = p.mix.v[7], m8 = p.mix.v[8];
+    float wr0 = p.wr.v[0], wr1 = p.wr.v[1], wr2 = p.wr.v[2];
+#ifdef PAIRED
+    float w10 = p.w1.v[0], w11 = p.w1.v[1], w12 = p.w1.v[2];
+    float w20 = p.w2.v[0], w21 = p.w2.v[1], w22 = p.w2.v[2];
+#else
+    float w0 = p.w1.v[0], w1 = p.w1.v[1], w2 = p.w1.v[2];
+#endif
+    if (n <= 4096u) {
+        float v[4] = float[4](0.0, 0.0, 0.0, 0.0);
+#ifdef PAIRED
+        float r[4] = float[4](0.0, 0.0, 0.0, 0.0);
+#endif
+        for (uint j = 0u; j < 4u; j++) {
+            uint i = tid + 1024u * j;
+            if (i < n) {
+                float old0 = p.x.v[xb + i], old1 = p.x.v[xb + n + i], old2 = p.x.v[xb + 2u * n + i];
+                float u = p.u.v[ub + i];
+                float a0 = (m0 * old0 + m1 * old1 + m2 * old2) + wr0 * u;
+                float a1 = (m3 * old0 + m4 * old1 + m5 * old2) + wr1 * u;
+                float a2 = (m6 * old0 + m7 * old1 + m8 * old2) + wr2 * u;
+                p.x.v[xb + i] = a0;
+                p.x.v[xb + n + i] = a1;
+                p.x.v[xb + 2u * n + i] = a2;
+#ifdef PAIRED
+                v[j] = w10 * a0 + w11 * a1 + w12 * a2;
+                r[j] = w20 * a0 + w21 * a1 + w22 * a2;
+#else
+                v[j] = w0 * a0 + w1 * a1 + w2 * a2;
+#endif
+            }
+        }
+        float inv = fdiv(1.0, sqrt_(block_sum(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]) / float(n) + p.eps));
+#ifdef PAIRED
+        float inv2 = fdiv(1.0, sqrt_(block_sum(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]) / float(n) + p.eps));
+#endif
+        for (uint j = 0u; j < 4u; j++) {
+            uint i = tid + 1024u * j;
+            if (i < n) {
+                p.o1.v[ub + i] = v[j] * inv * p.n1.v[i];
+#ifdef PAIRED
+                p.o2.v[ub + i] = r[j] * inv2 * p.n2.v[i];
+#endif
+            }
+        }
+        return;
+    }
+    float s = 0.0;
+#ifdef PAIRED
+    float r = 0.0;
+#endif
+    for (uint i = tid; i < n; i += 1024u) {
+        float old0 = p.x.v[xb + i], old1 = p.x.v[xb + n + i], old2 = p.x.v[xb + 2u * n + i];
+        float u = p.u.v[ub + i];
+        float a0 = (m0 * old0 + m1 * old1 + m2 * old2) + wr0 * u;
+        float a1 = (m3 * old0 + m4 * old1 + m5 * old2) + wr1 * u;
+        float a2 = (m6 * old0 + m7 * old1 + m8 * old2) + wr2 * u;
+        p.x.v[xb + i] = a0;
+        p.x.v[xb + n + i] = a1;
+        p.x.v[xb + 2u * n + i] = a2;
+#ifdef PAIRED
+        float v = w10 * a0 + w11 * a1 + w12 * a2;
+        float rr = w20 * a0 + w21 * a1 + w22 * a2;
+        s += v * v;
+        r += rr * rr;
+#else
+        float v = w0 * a0 + w1 * a1 + w2 * a2;
+        s += v * v;
+#endif
+    }
+    float inv = fdiv(1.0, sqrt_(block_sum(s) / float(n) + p.eps));
+    for (uint i = tid; i < n; i += 1024u) {
+        float a0 = p.x.v[xb + i], a1 = p.x.v[xb + n + i], a2 = p.x.v[xb + 2u * n + i];
+#ifdef PAIRED
+        p.o1.v[ub + i] = (w10 * a0 + w11 * a1 + w12 * a2) * inv * p.n1.v[i];
+#else
+        p.o1.v[ub + i] = (w0 * a0 + w1 * a1 + w2 * a2) * inv * p.n1.v[i];
+#endif
+    }
+#ifdef PAIRED
+    float inv2 = fdiv(1.0, sqrt_(block_sum(r) / float(n) + p.eps));
+    for (uint i = tid; i < n; i += 1024u) {
+        float a0 = p.x.v[xb + i], a1 = p.x.v[xb + n + i], a2 = p.x.v[xb + 2u * n + i];
+        p.o2.v[ub + i] = (w20 * a0 + w21 * a1 + w22 * a2) * inv2 * p.n2.v[i];
+    }
+#endif
+}

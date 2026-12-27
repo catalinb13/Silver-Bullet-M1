@@ -1,0 +1,48 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Compact one row's logits at or above a precomputed min_p cutoff into (id, value) pairs.
+// Grid [32, 1, 1]; atomic append order is arbitrary (the sampler sorts the small candidate set).
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32O { uint v[]; };
+#ifdef ROWCUT
+layout(push_constant) uniform P {
+    F32 x; U32O ids; F32 vals; U32O count; F32 cutoffs;
+    uint n; uint cap;
+} p;
+void main() {
+    uint g = gl_WorkGroupID.x, r = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
+    F32 xr = F32(uint64_t(p.x) + 4ul * uint64_t(r) * uint64_t(p.n));
+    U32O ids = U32O(uint64_t(p.ids) + uint64_t(r) * uint64_t(p.cap) * 4ul);
+    F32 vals = F32(uint64_t(p.vals) + uint64_t(r) * uint64_t(p.cap) * 4ul);
+    U32O count = U32O(uint64_t(p.count) + uint64_t(r) * 4ul);
+    float cutoff = p.cutoffs.v[r];
+    for (uint i = g * 256u + t; i < p.n; i += 32u * 256u) {
+        float v = xr.v[i];
+        if (v >= cutoff && !isnan(v)) {
+            uint slot = atomicAdd(count.v[0], 1u);
+            if (slot < p.cap) {
+                ids.v[slot] = i;
+                vals.v[slot] = v;
+            }
+        }
+    }
+}
+#else
+layout(push_constant) uniform P {
+    F32 x; U32O ids; F32 vals; U32O count;
+    uint n; uint cap; float cutoff;
+} p;
+void main() {
+    uint g = gl_WorkGroupID.x, t = gl_LocalInvocationIndex;
+    for (uint i = g * 256u + t; i < p.n; i += 32u * 256u) {
+        float v = p.x.v[i];
+        if (v >= p.cutoff && !isnan(v)) {
+            uint slot = atomicAdd(p.count.v[0], 1u);
+            if (slot < p.cap) {
+                p.ids.v[slot] = i;
+                p.vals.v[slot] = v;
+            }
+        }
+    }
+}
+#endif

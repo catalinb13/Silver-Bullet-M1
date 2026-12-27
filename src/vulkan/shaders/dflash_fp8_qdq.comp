@@ -3,7 +3,11 @@ layout(local_size_x = 256) in;
 #include "common.glsl"
 // DFlash2 drafter input: the per-token OCP FP8 E4M3 quantize-dequantize of the concatenated tap row that
 // `fc` is trained on (tessera `quantize_fp8.comp`). One workgroup per row; `o` may not alias `x`.
-layout(push_constant) uniform P { F32 x; F32 o; uint rows; uint cols; } p;
+layout(push_constant) uniform P { F32 x; F32 o; uint rows; uint cols;
+#ifdef OUT16
+    U16 o16;
+#endif
+} p;
 
 shared float qdq_max_s[8];
 float wg_max(float v) {
@@ -55,6 +59,11 @@ void main() {
     float s = max(wg_max(amax) / 448.0, 1.0 / (448.0 * 512.0));
     for (uint c = tid; c < p.cols; c += 256u) {
         uint bits = fp8_e4m3_bits(clamp(p.x.v[base + c] / s, -448.0, 448.0));
-        p.o.v[base + c] = fp8_e4m3_value(bits) * s;
+        float v = fp8_e4m3_value(bits) * s;
+        p.o.v[base + c] = v;
+#ifdef OUT16
+        if (uint64_t(p.o16) != 0ul)
+            p.o16.v[base + c] = uint16_t(packFloat2x16(f16vec2(clamp(v, -65504.0, 65504.0), 0.0)));
+#endif
     }
 }

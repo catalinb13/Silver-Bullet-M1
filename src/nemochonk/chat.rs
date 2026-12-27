@@ -318,6 +318,16 @@ fn copy_draft_suffix() {
 
 /// Speculative decode loop using NemoChonk's GPU DFlash2 drafter (`df`).
 /// Preserves exact lossless output: greedy argmax at `temp <= 0`, Leviathan residual rejection sampling at `temp > 0`.
+const HEAD_SHORT_CAP: usize = 16384;
+
+fn short_add(ids: &mut Vec<u32>, seen: &mut std::collections::HashSet<u32>, id: u32) {
+    if !seen.insert(id) { return; }
+    if ids.len() >= HEAD_SHORT_CAP {
+        for old in ids.drain(..2048) { seen.remove(&old); }
+    }
+    ids.push(id);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spec_decode(
     m: &mut NemoModel,
@@ -346,11 +356,29 @@ fn spec_decode(
     let decode_start = std::time::Instant::now();
     let (mut rounds, mut tot_draft, mut tot_acc) = (0usize, 0usize, 0usize);
     let (mut t_draft, mut t_verify, mut t_rb, mut t_commit) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut v_submit, mut v_read, mut v_sample, mut v_bonus) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
     let mut next = match steer.next(0, parts.part, &mut logits) {
         Some(t) => { smp.note(t as usize); t }
         None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
     };
+    let mut head_short: Vec<u32> = Vec::with_capacity(HEAD_SHORT_CAP);
+    let mut head_seen: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(HEAD_SHORT_CAP);
+    if smp.temp > 0.0 {
+        let n0 = logits.len();
+        let seed = std::env::var("STRATA_DFLASH_SHORT_SEED").ok().and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8192).clamp(1, HEAD_SHORT_CAP).min(n0);
+        let mut order: Vec<u32> = (0..n0 as u32).collect();
+        if seed < n0 {
+            order.select_nth_unstable_by(seed - 1, |&a, &b| {
+                logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b))
+            });
+            order.truncate(seed);
+        }
+        order.sort_unstable_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b)));
+        for id in order { short_add(&mut head_short, &mut head_seen, id); }
+        for &t in &m.toks { short_add(&mut head_short, &mut head_seen, t); }
+    }
     let mut i = 0usize;
     let d_arc = dev::get().context("dflash: GPU device missing")?;
     let pure_greedy = smp.temp <= 0.0 && smp.presence == 0.0 && smp.frequency == 0.0
@@ -400,6 +428,8 @@ fn spec_decode(
         let (draft, _qdists) = if let Some(ids) = copied {
             (ids.to_vec(), None)
         } else {
+            if std::env::var_os("STRATA_DFLASH_SHORT_SORT").is_some() { head_short.sort_unstable(); }
+            df.set_head_shortlist(&head_short);
             let d = d_arc.lock().unwrap();
             df.draft_block(&d, next, k_eff, |t, dst| m.embed_tok(t, dst), m.out_w(), smp)?
         };
@@ -416,6 +446,7 @@ fn spec_decode(
         } else {
             (m.verify_block(&vtoks, snap, &df.target_layers)?, false)
         };
+        v_submit += t1.elapsed().as_secs_f64();
         let (n_match, corr) = if pure_greedy {
             let top1 = if fused_argmax {
                 m.read_verify_argmax(snap, vtoks.len())?
@@ -441,30 +472,176 @@ fn spec_decode(
             }
             (matched, c)
         } else {
-            let full = m.read_verify_logits(snap, vtoks.len())?;
             let nv = m.cfg.n_vocab;
+            let sample_prof = std::env::var_os("STRATA_DFLASH_SAMPLE_PROF").is_some();
+            let sample_dump = std::env::var_os("STRATA_DFLASH_SAMPLE_DUMP").is_some();
+            let full_read = sample_prof || sample_dump;
+            const TOPK: usize = 32;
+            const FILTER_CAP: usize = 128;
+            let no_topk = std::env::var_os("STRATA_DFLASH_NO_TOPK").is_some();
+            let t_read0 = std::time::Instant::now();
+            let can_filter = !full_read && !no_topk && smp.temp > 0.0 && smp.top_k == 0 && smp.top_p >= 1.0 && smp.min_p > 0.0
+                && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult == 0.0
+                && smp.limit.is_none();
+            let mut filtered = None;
+            if can_filter {
+                if let Some(rows) = m.read_verify_minp_auto(snap, vtoks.len(), smp.min_p, FILTER_CAP)? {
+                    if rows.len() == vtoks.len() && rows.iter().all(|r| !r.is_empty()) {
+                        filtered = Some(rows);
+                    }
+                }
+            }
+            let topk = if filtered.is_none() && !full_read && !no_topk && smp.can_use_topk(TOPK) {
+                match m.read_verify_logits_topk(snap, vtoks.len(), TOPK)? {
+                    Some(t) if t.len() == vtoks.len() * TOPK
+                        && (0..vtoks.len()).all(|r| smp.topk_ready(&t[r * TOPK..(r + 1) * TOPK])) => Some(t),
+                    _ => None,
+                }
+            } else { None };
+            let full = if filtered.is_none() && topk.is_none() { Some(m.read_verify_logits(snap, vtoks.len())?) } else { None };
+            if std::env::var_os("STRATA_DFLASH_TOPK_DEBUG").is_some() && rounds < 8 && (filtered.is_some() || topk.is_some()) {
+                eprintln!("topk debug round={rounds} filtered={} topk={} filtered_len={:?}", filtered.is_some(), topk.is_some(),
+                    filtered.as_ref().map(|r| r.iter().map(Vec::len).collect::<Vec<_>>()));
+                let full_dbg = m.read_verify_logits(snap, vtoks.len())?;
+                for r in 0..vtoks.len() {
+                    let a = if let Some(rows) = filtered.as_deref() {
+                        smp.cands_from_filtered(&rows[r])
+                    } else {
+                        smp.cands_from_topk(&topk.as_ref().unwrap()[r * TOPK..(r + 1) * TOPK])
+                    };
+                    let b = smp.cands(&full_dbg[r * nv..(r + 1) * nv]);
+                    if a.as_deref() != Some(&b[..]) {
+                        eprintln!("topk MISMATCH r={r} a={:?} b={:?}", a, b);
+                    }
+                }
+            }
+            let t_read = t_read0.elapsed();
+            v_read += t_read.as_secs_f64();
+            let t_samp0 = std::time::Instant::now();
             let mut matched = 0usize;
             let mut c = 0u32;
-            for j in 0..k_eff {
-                let row = &full[j * nv..(j + 1) * nv];
-                let d_tok = draft[j];
-                if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
-                    match smp.accept_dist(row, d_tok as usize, q_row)? {
+            if let Some(rows) = filtered.as_deref() {
+                let mut ids: Vec<u32> = rows.iter().flat_map(|row| row.iter().map(|&(id, _)| id)).collect();
+                ids.sort_unstable();
+                for id in ids { short_add(&mut head_short, &mut head_seen, id); }
+                for j in 0..k_eff {
+                    let row = &rows[j];
+                    let d_tok = draft[j];
+                    let res = if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
+                        smp.accept_filtered_dist(row, d_tok as usize, q_row)?
+                    } else {
+                        let pick = smp.pick_filtered(row)? as u32;
+                        if pick == d_tok { None } else { Some(pick as usize) }
+                    };
+                    match res {
                         None => { matched += 1; }
                         Some(alt) => { c = alt as u32; break; }
                     }
-                } else {
-                    let pick = smp.pick(row)? as u32;
-                    if pick == d_tok { matched += 1; } else { c = pick; break; }
+                }
+                if matched == k_eff {
+                    let tb = std::time::Instant::now();
+                    c = smp.pick_filtered(&rows[k_eff])? as u32;
+                    v_bonus += tb.elapsed().as_secs_f64();
+                }
+            } else if let Some(topk) = topk.as_deref() {
+                let mut ids: Vec<u32> = topk.iter().map(|&(id, _)| id).collect();
+                ids.sort_unstable();
+                for id in ids { short_add(&mut head_short, &mut head_seen, id); }
+                for j in 0..k_eff {
+                    let row = &topk[j * TOPK..(j + 1) * TOPK];
+                    let d_tok = draft[j];
+                    let res = if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
+                        match smp.accept_topk_dist(row, d_tok as usize, q_row)? {
+                            Some(r) => r,
+                            None => anyhow::bail!("nemochonk: exact top-k acceptance fell back"),
+                        }
+                    } else {
+                        let pick = smp.pick_topk(row)?.context("nemochonk: exact top-k pick fell back")? as u32;
+                        if pick == d_tok { None } else { Some(pick as usize) }
+                    };
+                    match res {
+                        None => { matched += 1; }
+                        Some(alt) => { c = alt as u32; break; }
+                    }
+                }
+                if matched == k_eff {
+                    let tb = std::time::Instant::now();
+                    c = smp.pick_topk(&topk[k_eff * TOPK..(k_eff + 1) * TOPK])?
+                        .context("nemochonk: exact top-k bonus fell back")? as u32;
+                    v_bonus += tb.elapsed().as_secs_f64();
+                }
+            } else {
+                let full = full.as_deref().context("nemochonk: missing verify logits")?;
+                if smp.min_p > 0.0 && smp.min_p < 1.0 {
+                    let cut_off = smp.min_p.ln();
+                    for row in full.chunks_exact(nv) {
+                        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let cut = mx + cut_off;
+                        let mut ids = Vec::new();
+                        for (id, &v) in row.iter().enumerate() {
+                            if v >= cut { ids.push(id as u32); if ids.len() >= 256 { break; } }
+                        }
+                        ids.sort_unstable();
+                        for id in ids { short_add(&mut head_short, &mut head_seen, id); }
+                    }
+                }
+                for j in 0..k_eff {
+                    let row = &full[j * nv..(j + 1) * nv];
+                    let d_tok = draft[j];
+                    let t_accept0 = std::time::Instant::now();
+                    if sample_prof || sample_dump {
+                        let p = smp.dist(row)?;
+                        if sample_dump {
+                            let pstr: String = p.iter().map(|x| format!("{}:{:.9e}", x.0, x.1)).collect::<Vec<_>>().join(",");
+                            let qstr: String = _qdists.as_ref().and_then(|q| q.get(j))
+                                .map(|q| q.iter().map(|x| format!("{}:{:.9e}", x.0, x.1)).collect::<Vec<_>>().join(","))
+                                .unwrap_or_default();
+                            crate::say!("dflash dump round={rounds} j={j} anchor={next} draft={d_tok} p={pstr} q={qstr}");
+                        }
+                        if sample_prof {
+                            if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
+                                let mut exp_accept = 0.0f32;
+                                for &(id, pv) in &p {
+                                    let qv = q_row.iter().find(|x| x.0 == id).map_or(0.0, |x| x.1);
+                                    exp_accept += pv.min(qv);
+                                }
+                                let p_tok = p.iter().find(|x| x.0 == d_tok as usize).map_or(0.0, |x| x.1);
+                                let q_tok = q_row.iter().find(|x| x.0 == d_tok as usize).map_or(0.0, |x| x.1);
+                                crate::say!("dflash sample j={j}: p_support={} q_support={} p_tok={p_tok:.3} q_tok={q_tok:.3} expected_accept={exp_accept:.3}",
+                                    p.len(), q_row.len());
+                            }
+                        }
+                    }
+                    let res = if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
+                        smp.accept_dist(row, d_tok as usize, q_row)?
+                    } else {
+                        let pick = smp.pick(row)? as u32;
+                        if pick == d_tok { None } else { Some(pick as usize) }
+                    };
+                    if sample_prof {
+                        crate::say!("dflash sample j={j}: readback={:.2}ms accept={:.2}ms", t_read.as_secs_f64()*1e3, t_accept0.elapsed().as_secs_f64()*1e3);
+                    }
+                    match res {
+                        None => { matched += 1; }
+                        Some(alt) => { c = alt as u32; break; }
+                    }
+                }
+                if matched == k_eff {
+                    let tb = std::time::Instant::now();
+                    c = smp.pick(&full[k_eff * nv..(k_eff + 1) * nv])? as u32;
+                    v_bonus += tb.elapsed().as_secs_f64();
                 }
             }
-            if matched == k_eff {
-                c = smp.pick(&full[k_eff * nv..(k_eff + 1) * nv])? as u32;
-            }
+            v_sample += t_samp0.elapsed().as_secs_f64();
             (matched, c)
         };
         t_verify += t1.elapsed().as_secs_f64();
 
+        if smp.temp > 0.0 {
+            short_add(&mut head_short, &mut head_seen, next);
+            short_add(&mut head_short, &mut head_seen, corr);
+            for &dt in &draft { short_add(&mut head_short, &mut head_seen, dt); }
+        }
         let accepted = n_match + 1;
         let t2 = std::time::Instant::now();
         m.rollback_verify(snap, p0, accepted);
@@ -517,6 +694,10 @@ fn spec_decode(
             t_rb * 1e3, t_commit * 1e3, tot_ms,
             (tot_acc + rounds) as f64 / (tot_ms * 1e-3).max(1e-9),
         );
+        if std::env::var_os("STRATA_DFLASH_VERIFY_PROF").is_some() {
+            crate::say!("dflash2 host prof: submit={:.1}ms read={:.1}ms sample={:.1}ms bonus={:.1}ms (rounds={rounds})",
+                v_submit * 1e3, v_read * 1e3, v_sample * 1e3, v_bonus * 1e3);
+        }
         crate::say!("dflash2: {plain_steps} plain steps, decode wall {:.2} tok/s (excluding initial token)",
             out.len().saturating_sub(1) as f64 / wall.max(1e-9));
     }
@@ -615,12 +796,29 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
                     for (flag, name) in [
                         ("STRATA_VK_NO_HEAD_ARGMAX", "head"),
                         ("STRATA_NEMO_NO_VERIFY_SCRATCH", "scratch"),
+                        ("STRATA_VK_NO_RELU_FUSE", "relu"),
+                        ("STRATA_VK_NO_ADD_FUSE", "add"),
+                        ("STRATA_NEMO_NO_CONV_FUSE", "conv"),
+                        ("STRATA_NEMO_NO_GDN_FUSE", "gdn"),
+                        ("STRATA_VK_NO_Q8_PAIR", "q8pair"),
                     ] {
                         if modes.iter().any(|m| m == "all" || m == name) {
                             // Replay runs single-threaded; gating reads these per dispatch.
                             unsafe {
                                 if on { std::env::remove_var(flag); } else { std::env::set_var(flag, "1"); }
                             }
+                        }
+                    }
+                    if modes.iter().any(|m| m == "q6f16") {
+                        unsafe {
+                            if on { std::env::set_var("STRATA_VK_Q6_F16_ONLY", "1"); }
+                            else { std::env::remove_var("STRATA_VK_Q6_F16_ONLY"); }
+                        }
+                    }
+                    if modes.iter().any(|m| m == "sched2") {
+                        unsafe {
+                            if on { std::env::set_var("STRATA_NEMO_SCHED2", "1"); }
+                            else { std::env::remove_var("STRATA_NEMO_SCHED2"); }
                         }
                     }
                     if on { "on" } else { "off" }
@@ -650,7 +848,13 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
         let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
         let snap = m.init_verify_snap(snap_width(blk), df.target_layers.len())?;
         let taps = df.target_layers.clone();
-        let logits = m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_ctx_dev(d, addr, nt))?;
+        // DFlash's f32 draft cache is capped to the device decode window; a longer prompt still runs plain with the
+        // drafter resident and loaded, and speculative drafting starts again when the context fits.
+        let logits = if ids.len() <= df.kv_cap {
+            m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_ctx_dev(d, addr, nt))?
+        } else {
+            m.prefill(&ids)
+        };
         let (out, _, _) = spec_decode(&mut m, &mut df, &snap, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
         out
     } else {
@@ -788,8 +992,13 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let logits = match df.as_mut() {
             Some(d) => {
                 let taps = d.target_layers.clone();
+                let with_taps = ids.len() <= d.kv_cap;
                 crate::serve::alive(c, q.stream, || -> Result<Vec<f32>> {
-                    Ok(m.prefill_with_taps(&ids[keep..], &taps, |dev, addr, nt| d.commit_ctx_dev(dev, addr, nt))?)
+                    if with_taps {
+                        Ok(m.prefill_with_taps(&ids[keep..], &taps, |dev, addr, nt| d.commit_ctx_dev(dev, addr, nt))?)
+                    } else {
+                        Ok(m.prefill(&ids[keep..]))
+                    }
                 })?
             }
             None => crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..])),

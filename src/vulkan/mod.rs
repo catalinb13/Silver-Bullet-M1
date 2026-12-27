@@ -40,9 +40,15 @@ const SPV: &[(&str, &[u8])] = &[
     ("deltanet", include_bytes!("spv/deltanet.spv")),
     ("dequant", include_bytes!("spv/dequant.spv")),
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
+    ("dflash2_conv_add", include_bytes!("spv/dflash2_conv_add.spv")),
     ("dflash_qknorm_rope", include_bytes!("spv/dflash_qknorm_rope.spv")),
     ("dflash_attn", include_bytes!("spv/dflash_attn.spv")),
     ("dflash_fp8_qdq", include_bytes!("spv/dflash_fp8_qdq.spv")),
+    ("rms_norm_f16", include_bytes!("spv/rms_norm_f16.spv")),
+    ("dflash2_conv_f16", include_bytes!("spv/dflash2_conv_f16.spv")),
+    ("dflash_attn_f16", include_bytes!("spv/dflash_attn_f16.spv")),
+    ("swiglu_f16", include_bytes!("spv/swiglu_f16.spv")),
+    ("dflash_fp8_qdq_f16", include_bytes!("spv/dflash_fp8_qdq_f16.spv")),
     ("gemm_f", include_bytes!("spv/gemm_f.spv")),
     ("gemm_f_a8", include_bytes!("spv/gemm_f_a8.spv")),
     ("gemm_f_dp", include_bytes!("spv/gemm_f_dp.spv")),
@@ -149,14 +155,32 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_f32_m4", include_bytes!("spv/gemvn_f32_m4.spv")),
     ("gemvn_f32_m8", include_bytes!("spv/gemvn_f32_m8.spv")),
     ("gemvn_f32_l16_m4", include_bytes!("spv/gemvn_f32_l16_m4.spv")),
+    ("gemvn_bf16_l32_m4", include_bytes!("spv/gemvn_bf16_l32_m4.spv")),
+    ("gemvn_bf16_l32_m2", include_bytes!("spv/gemvn_bf16_l32_m2.spv")),
+    ("gemvn_q6k_m2_w256_soa", include_bytes!("spv/gemvn_q6k_m2_w256_soa.spv")),
+    ("gemvn_q6k_m2_lim_w256_soa", include_bytes!("spv/gemvn_q6k_m2_lim_w256_soa.spv")),
+    ("gemvn_bf16_pair_m2", include_bytes!("spv/gemvn_bf16_pair_m2.spv")),
+    ("gemvn_bf16_pair_m4", include_bytes!("spv/gemvn_bf16_pair_m4.spv")),
     ("gemvn_bf16_m4", include_bytes!("spv/gemvn_bf16_m4.spv")),
     ("gemvn_bf16_m8", include_bytes!("spv/gemvn_bf16_m8.spv")),
     ("gemvn_bf16_l32_m4", include_bytes!("spv/gemvn_bf16_l32_m4.spv")),
+    ("gemvn_bf16_pair", include_bytes!("spv/gemvn_bf16_pair.spv")),
+    ("gemvn_q6k_m2_lim_soa", include_bytes!("spv/gemvn_q6k_m2_lim_soa.spv")),
+    ("gemvn_q8_m2_lim_soa", include_bytes!("spv/gemvn_q8_m2_lim_soa.spv")),
+    ("gemvn_q8_m2_add_soa", include_bytes!("spv/gemvn_q8_m2_add_soa.spv")),
+    ("gemvn_q6k_pair_m2_soa", include_bytes!("spv/gemvn_q6k_pair_m2_soa.spv")),
+    ("gemvn_q8_pair_m2_soa", include_bytes!("spv/gemvn_q8_pair_m2_soa.spv")),
     ("gemvn_q5k_m4", include_bytes!("spv/gemvn_q5k_m4.spv")),
     ("gemvn_q5k_m8", include_bytes!("spv/gemvn_q5k_m8.spv")),
 ("f32_to_f16", include_bytes!("spv/f32_to_f16.spv")),
-("gemvn_q6k_f16_m4_soa", include_bytes!("spv/gemvn_q6k_f16_m4_soa.spv")),
-("gemvn_q5k_f16_m2", include_bytes!("spv/gemvn_q5k_f16_m2.spv")),
+    ("gemvn_q6k_f16_m4_soa", include_bytes!("spv/gemvn_q6k_f16_m4_soa.spv")),
+    ("gemvn_q6k_f16_m2_soa", include_bytes!("spv/gemvn_q6k_f16_m2_soa.spv")),
+    ("gemvn_q4_f16_m2_soa", include_bytes!("spv/gemvn_q4_f16_m2_soa.spv")),
+    ("gemvn_q5_0_f16_m2_soa", include_bytes!("spv/gemvn_q5_0_f16_m2_soa.spv")),
+    ("gemvn_q8_f16_m2_soa", include_bytes!("spv/gemvn_q8_f16_m2_soa.spv")),
+    ("gemvn_q5k_f16_m2", include_bytes!("spv/gemvn_q5k_f16_m2.spv")),
+    ("q5k_head_rows", include_bytes!("spv/q5k_head_rows.spv")),
+    ("q5k_gather_copy", include_bytes!("spv/q5k_gather_copy.spv")),
 ("gemvn_q5k_f16_m4", include_bytes!("spv/gemvn_q5k_f16_m4.spv")),
 ("gemvn_q5k_f16_m4_argmax", include_bytes!("spv/gemvn_q5k_f16_m4_argmax.spv")),
 ("argmax_tiles", include_bytes!("spv/argmax_tiles.spv")),
@@ -253,14 +277,21 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_gdp_conv", include_bytes!("spv/nemo_gdp_conv.spv")),
     ("nemo_conv_verify4", include_bytes!("spv/nemo_conv_verify4.spv")),
     ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
+    ("nemo_conv_chunk_state", include_bytes!("spv/nemo_conv_chunk_state.spv")),
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
     ("nemo_gdp_scan_snap", include_bytes!("spv/nemo_gdp_scan_snap.spv")),
+
+    ("nemo_gdp_scan_fused", include_bytes!("spv/nemo_gdp_scan_fused.spv")),
+
     ("nemo_gdp_norm", include_bytes!("spv/nemo_gdp_norm.spv")),
     ("nemo_read", include_bytes!("spv/nemo_read.spv")),
-    ("nemo_read_pair", include_bytes!("spv/nemo_read_pair.spv")),
-    ("nemo_read_batch", include_bytes!("spv/nemo_read_batch.spv")),
-    ("nemo_read_raw", include_bytes!("spv/nemo_read_raw.spv")),
+     ("nemo_read_pair", include_bytes!("spv/nemo_read_pair.spv")),
+     ("nemo_read_batch", include_bytes!("spv/nemo_read_batch.spv")),
+     ("nemo_write_read", include_bytes!("spv/nemo_write_read.spv")),
+     ("nemo_write_read_pair", include_bytes!("spv/nemo_write_read_pair.spv")),
+     ("nemo_read_raw", include_bytes!("spv/nemo_read_raw.spv")),
     ("nemo_moe_combine_norm", include_bytes!("spv/nemo_moe_combine_norm.spv")),
+    ("nemo_moe_lat_fused", include_bytes!("spv/nemo_moe_lat_fused.spv")),
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_write_batch", include_bytes!("spv/nemo_write_batch.spv")),
     ("nemo_route", include_bytes!("spv/nemo_route.spv")),
@@ -275,6 +306,10 @@ const SPV: &[(&str, &[u8])] = &[
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
+    ("nemo_minp_filter", include_bytes!("spv/nemo_minp_filter.spv")),
+    ("nemo_minp_max", include_bytes!("spv/nemo_minp_max.spv")),
+    ("nemo_minp_max_final", include_bytes!("spv/nemo_minp_max_final.spv")),
+    ("nemo_minp_filter_ptr", include_bytes!("spv/nemo_minp_filter_ptr.spv")),
 ];
 
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
@@ -319,18 +354,35 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer TabF { float v[]; };
 #define TAB (uint64_t(TAB_LO) | uint64_t(TAB_HI) << 32)
 "));
-    let mut add = |name: &str, ty: &str, v: Vec<u8>| { g += &format!("#define {name} {ty}(TAB + {}ul).v\n", b.len()); b.extend(v) };
-    let le64 = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let le32 = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect();
-    add("iq2xs_grid", "Tab64", le64(&IQ2XS_GRID));
-    add("iq2xxs_grid", "Tab64", le64(&IQ2XXS_GRID));
-    add("iq2s_grid", "Tab64", le64(&IQ2S_GRID));
-    add("iq1s_grid", "Tab64", le64(&IQ1S_GRID));
-    add("iq3xxs_grid", "Tab32", le32(&IQ3XXS_GRID));
-    add("iq3s_grid", "Tab32", le32(&IQ3S_GRID));
-    add("ksigns_iq2xs", "Tab32", le32(&KSIGNS_IQ2XS.map(u32::from)));
-    add("kvalues_iq4nl", "TabI", KVALUES_IQ4NL.iter().flat_map(|&x| i32::from(x).to_le_bytes()).collect());
-    add("tq_lut", "TabF", crate::quant::TQ_LUT.iter().flatten().flat_map(|x| x.to_le_bytes()).collect());
+    g += "layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer FV4 { vec4 v[]; };\n";
+    macro_rules! add {
+        ($name:expr, $ty:expr, $v:expr) => {{
+            g += &format!("#define {} {}(TAB + {}ul).v\n", $name, $ty, b.len());
+            b.extend($v);
+        }};
+    }
+    let le64 = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let le32 = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let grid_f = |v: &[u32]| -> Vec<u8> {
+        let mut o = Vec::with_capacity(v.len() * 16);
+        for &x in v {
+            for j in 0..4 { o.extend_from_slice(&(((x >> (8 * j)) & 0xff) as f32).to_le_bytes()); }
+        }
+        o
+    };
+    add!("iq2xs_grid", "Tab64", le64(&IQ2XS_GRID));
+    add!("iq2xxs_grid", "Tab64", le64(&IQ2XXS_GRID));
+    add!("iq2s_grid", "Tab64", le64(&IQ2S_GRID));
+    add!("iq1s_grid", "Tab64", le64(&IQ1S_GRID));
+    add!("iq3xxs_grid", "Tab32", le32(&IQ3XXS_GRID));
+    add!("iq3s_grid", "Tab32", le32(&IQ3S_GRID));
+    add!("ksigns_iq2xs", "Tab32", le32(&KSIGNS_IQ2XS.map(u32::from)));
+    add!("kvalues_iq4nl", "TabI", KVALUES_IQ4NL.iter().flat_map(|&x| i32::from(x).to_le_bytes()).collect::<Vec<u8>>());
+    add!("tq_lut", "TabF", crate::quant::TQ_LUT.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+    while b.len() % 16 != 0 { b.push(0); }
+    add!("iq3xxs_grid_f", "FV4", grid_f(&IQ3XXS_GRID));
+    while b.len() % 16 != 0 { b.push(0); }
+    add!("iq3s_grid_f", "FV4", grid_f(&IQ3S_GRID));
     (b, g)
 }
 
@@ -1739,7 +1791,7 @@ impl Vk {
                 }
             }
             if a8 && tiles == 0 && xrow == 0 && act == 0 && !self.0.wave64 && nd <= 16
-                && self.try_fast_gemvn(ty, wd, soa_ok, rows, cols, w_scale, x, x_stride, y, y_stride, nd)?
+                && self.try_fast_gemvn(ty, wd, soa_ok, rows, cols, w_scale, x, x_stride, y, y_stride, nd, false)?
             {
                 return Ok(());
             }
@@ -1902,9 +1954,10 @@ impl Vk {
     /// Reads each weight block ONCE from DRAM per chunk of up to 8 rows (`MAX_M=2, 4, 8`).
     #[allow(clippy::too_many_arguments)]
     fn try_fast_gemvn(&self, ty: GgmlType, w_ptr: u64, soa: bool, rows: usize, cols: usize, scale: f32,
-                      x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<bool> {
+                      x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize, approx_q8: bool) -> anyhow::Result<bool> {
         use GgmlType::*;
-        if nt < 2 || nt > 16 || !self.fast_float_gemv(ty) || std::env::var_os("STRATA_VK_NOFAST_GEMVN").is_some() {
+        if nt < 2 || nt > 16 || !(self.fast_float_gemv(ty) || ((ty == Q4_0 || ty == Q5_0) && approx_q8))
+            || std::env::var_os("STRATA_VK_NOFAST_GEMVN").is_some() {
             return Ok(false);
         }
         let xs = if x_stride == 0 { cols } else { x_stride };
@@ -1915,6 +1968,7 @@ impl Vk {
         let ok_ty = match ty {
             Q6K | Q8_0 => soa && cols.is_multiple_of(256),
             Q5K => cols.is_multiple_of(256),
+            Q4_0 | Q5_0 => approx_q8 && cols.is_multiple_of(32),
             F32 => cols.is_multiple_of(4),
             BF16 => cols.is_multiple_of(8),
             _ => false,
@@ -1922,25 +1976,31 @@ impl Vk {
         if !ok_ty { return Ok(false); }
         // Keep Q8_0 on exact f32 activations: f16x dot(f16vec4,f16vec4) overflows on |x| > 128 (e.g. post-SwiGLU)
         // and Q8_0 m4_soa is within ~2% of f16x anyway; Q6_K (codes -32..31) and Q5_K (scaled) gain 1.7-2.1x safely.
-        let use_f16 = matches!(ty, Q6K | Q5K) && std::env::var_os("STRATA_VK_NOF16_GEMVN").is_none();
+        let use_f16 = matches!(ty, Q4_0 | Q5_0)
+            || ((matches!(ty, Q6K | Q5K)
+                || (ty == Q8_0 && ((approx_q8 && std::env::var_os("STRATA_VK_NO_Q8_F16_APPROX").is_none())
+                    || std::env::var_os("STRATA_VK_F16_Q8_EXACT").is_some())))
+                && std::env::var_os("STRATA_VK_NOF16_GEMVN").is_none());
         if use_f16 {
-            let max_chunk = 4usize;
+            let max_chunk = if matches!(ty, Q8_0 | Q4_0 | Q5_0) { 2 } else { 4 };
             let x16 = self.6.get_or_init(|| self.alloc(1 << 20).expect("f16 gemvn scratch")).addr();
             if nt.next_multiple_of(4) * cols * 2 <= (1 << 20) {
                 let mut off = 0usize;
                 while off < nt {
                     let rem = nt - off;
                     let cnt = rem.min(max_chunk);
-                    if ty == Q6K && cnt <= 2 {
-                        let kname = "gemvn_q6k_m2_soa";
+                    if ty == Q6K && cnt <= 2 && !approx_q8 && std::env::var_os("STRATA_VK_Q6_F16_ONLY").is_none() {
+                        let (kname, rpw) = if rows <= 4096 {
+                            ("gemvn_q6k_m2_w256_soa", 32)
+                        } else { ("gemvn_q6k_m2_soa", 16) };
                         let xa = x + (4 * off * xs) as u64;
                         let ya = y + (4 * off * ys) as u64;
-                        self.run(kname, &[], [rows.div_ceil(16), 1, 1],
+                        self.run(kname, &[], [rows.div_ceil(rpw), 1, 1],
                                  &[&w_ptr, &xa, &ya, &(rows as u32), &(cols as u32), &(xs as u32), &(ys as u32), &(cnt as u32), &scale])?;
                         off += cnt;
                         continue;
                     }
-                    let pad_nt = 4usize;
+                    let pad_nt = if matches!(ty, Q8_0 | Q4_0 | Q5_0) { 2 } else { 4 };
                     let xa = x + (4 * off * xs) as u64;
                     let ya = y + (4 * off * ys) as u64;
                     // Projections in a batch can share the input, even with
@@ -1954,7 +2014,11 @@ impl Vk {
                         if st.batch { st.packed_x = Some(key); }
                     }
                     let (kname, rpw) = match ty {
+                        Q6K if cnt <= 2 => ("gemvn_q6k_f16_m2_soa", 16),
                         Q6K => ("gemvn_q6k_f16_m4_soa", 16),
+                        Q8_0 => ("gemvn_q8_f16_m2_soa", 16),
+                        Q4_0 => ("gemvn_q4_f16_m2_soa", 16),
+                        Q5_0 => ("gemvn_q5_0_f16_m2_soa", 16),
                         Q5K if cnt <= 2 => ("gemvn_q5k_f16_m2", 16),
                         Q5K => ("gemvn_q5k_f16_m4", 16),
                         _ => return Ok(false),
@@ -1990,6 +2054,7 @@ impl Vk {
                 (F32, 1..=4) if rows <= 2048 => ("gemvn_f32_l16_m4", 8),
                 (F32, 1..=4) => ("gemvn_f32_m4", 16),
                 (F32, _) => ("gemvn_f32_m8", 16),
+                (BF16, 1..=2) if rows <= 256 => ("gemvn_bf16_l32_m2", 4),
                 (BF16, 1..=4) if rows <= 256 => ("gemvn_bf16_l32_m4", 4),
                 (BF16, 1..=4) => ("gemvn_bf16_m4", 16),
                 (BF16, _) => ("gemvn_bf16_m8", 16),
@@ -2008,9 +2073,9 @@ impl Vk {
 fn fast_moe_gemv_soa_kernel(ty: GgmlType, cols: usize) -> Option<(&'static str, usize)> {
     use GgmlType::*;
     match ty {
-        MXFP4 if cols >= 2048 => Some(("moe_gemv_f_mxfp4_dn_soa", 32)),
-        MXFP4 => Some(("moe_gemv_f_mxfp4_soa", 16)),
-        IQ3S => Some(("moe_gemv_f_iq3s_soa", 2)),
+        MXFP4 if cols >= 2048 => Some(("moe_gemv_f_mxfp4_dn_soa", 64)),
+        MXFP4 => Some(("moe_gemv_f_mxfp4_soa", 32)),
+        IQ3S => Some(("moe_gemv_f_iq3s_soa", 4)),
         IQ3XXS => Some(("moe_gemv_f_iq3xxs_soa", 4)),
         _ => None,
     }
@@ -2567,6 +2632,96 @@ impl Backend for Vk {
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
     }
+    fn gemv_q5k_rows(&self, w: &GpuTensor, ids: u64, out_rows: usize, x: u64, y: u64, scale: f32) -> anyhow::Result<bool> {
+        if w.ty != GgmlType::Q5K || w.soa || w.cols == 0 || !w.cols.is_multiple_of(256)
+            || out_rows == 0 || (w.ptr & 15) != 0 || (x & 15) != 0 || (ids & 3) != 0 || (y & 3) != 0 {
+            return Ok(false);
+        }
+        self.run("q5k_head_rows", &[], [out_rows.div_ceil(32), 1, 1],
+            &[&w.ptr, &x, &y, &ids, &(w.cols as u32), &(out_rows as u32), &scale])?;
+        Ok(true)
+    }
+    fn q5k_gather_copy(&self, src: u64, dst: u64, ids: u64, n_rows: usize, row_bytes: usize, dst_row0: usize) -> anyhow::Result<bool> {
+        if row_bytes == 0 || row_bytes % 16 != 0 || n_rows == 0 || (src & 15) != 0 || (dst & 15) != 0 || (ids & 3) != 0 {
+            return Ok(false);
+        }
+        self.run("q5k_gather_copy", &[], [n_rows, 1, 1], &[&src, &dst, &ids, &(row_bytes as u32), &(dst_row0 as u32)])?;
+        Ok(true)
+    }
+    fn gemvn_f16x(&self, w: &GpuTensor, x16: u64, y: u64, ys: usize, nt: usize) -> anyhow::Result<bool> {
+        if nt == 0 || nt > 4 || !w.soa || !matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0)
+            || !w.cols.is_multiple_of(256) || (x16 & 7) != 0 || (y & 3) != 0 || (w.ptr & 15) != 0 || w.scale != 1.0 {
+            return Ok(false);
+        }
+        let (kname, rpw) = match (w.ty, nt) {
+            (GgmlType::Q6K, 1..=2) => ("gemvn_q6k_f16_m2_soa", 16),
+            (GgmlType::Q6K, _) => ("gemvn_q6k_f16_m4_soa", 16),
+            (GgmlType::Q8_0, 1..=2) => ("gemvn_q8_f16_m2_soa", 16),
+            _ => return Ok(false),
+        };
+        self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1],
+            &[&w.ptr, &x16, &y, &(w.rows as u32), &(w.cols as u32), &(w.cols as u32), &(ys as u32), &(nt as u32), &w.scale])?;
+        Ok(true)
+    }
+    fn gemvn_relu_sqr(&self, w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize, nt: usize, lim: f32) -> anyhow::Result<bool> {
+        if std::env::var_os("STRATA_VK_NO_RELU_FUSE").is_some() { return Ok(false); }
+        if nt != 2 || !w.soa || !matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0) || !w.cols.is_multiple_of(256)
+            || (x & 15) != 0 || (xs & 3) != 0 || (w.ptr & 15) != 0 || (y & 3) != 0 || w.scale != 1.0 {
+            return Ok(false);
+        }
+        let (kname, rpw) = match w.ty {
+            GgmlType::Q6K if w.rows <= 4096 => ("gemvn_q6k_m2_lim_w256_soa", 32),
+            GgmlType::Q6K => ("gemvn_q6k_m2_lim_soa", 16),
+            _ => ("gemvn_q8_m2_lim_soa", 16),
+        };
+        self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1],
+            &[&w.ptr, &x, &y, &(w.rows as u32), &(w.cols as u32), &(xs as u32), &(ys as u32), &(nt as u32), &w.scale, &lim])?;
+        Ok(true)
+    }
+    fn gemvn_add(&self, w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize, add: u64, nt: usize) -> anyhow::Result<bool> {
+        if std::env::var_os("STRATA_VK_NO_ADD_FUSE").is_some() { return Ok(false); }
+        if nt != 2 || w.ty != GgmlType::Q8_0 || !w.soa || !w.cols.is_multiple_of(256)
+            || (x & 15) != 0 || (xs & 3) != 0 || (w.ptr & 15) != 0 || (y & 3) != 0 || (add & 3) != 0 || w.scale != 1.0 {
+            return Ok(false);
+        }
+        self.run("gemvn_q8_m2_add_soa", &[], [w.rows.div_ceil(16), 1, 1],
+            &[&w.ptr, &x, &y, &(w.rows as u32), &(w.cols as u32), &(xs as u32), &(ys as u32), &(nt as u32), &w.scale, &add])?;
+        Ok(true)
+    }
+    fn gemvn_pair(&self, wa: &GpuTensor, wb: &GpuTensor, x: u64, xs: usize, ya: u64, yb: u64,
+                  ysa: usize, ysb: usize, nt: usize) -> anyhow::Result<bool> {
+        if nt == 0 || nt > 2 || wa.ty != wb.ty || !matches!(wa.ty, GgmlType::Q6K | GgmlType::Q8_0)
+            || !wa.soa || !wb.soa || wa.cols == 0 || wa.cols != wb.cols || !wa.cols.is_multiple_of(256)
+            || (xs & 3) != 0 || (x & 15) != 0 || (wa.ptr & 15) != 0 || (wb.ptr & 15) != 0
+            || (ya & 3) != 0 || (yb & 3) != 0 || wa.scale != wb.scale || wa.rows + wb.rows == 0 {
+            return Ok(false);
+        }
+        let kname = if wa.ty == GgmlType::Q6K { "gemvn_q6k_pair_m2_soa" } else { "gemvn_q8_pair_m2_soa" };
+        self.run(kname, &[], [(wa.rows + wb.rows).div_ceil(16), 1, 1],
+            &[&x, &wa.ptr, &wb.ptr, &ya, &yb, &(wa.rows as u32), &(wb.rows as u32), &(wa.cols as u32), &(xs as u32),
+              &(ysa as u32), &(ysb as u32), &(nt as u32), &wa.scale])?;
+        Ok(true)
+    }
+    fn gemvn_bf16_pair(&self, wa: &GpuTensor, wb: &GpuTensor, x: u64, xs: usize, ya: u64, yb: u64,
+                       ysa: usize, ysb: usize, nt: usize) -> anyhow::Result<bool> {
+        if nt == 0 || nt > 4 || wa.ty != GgmlType::BF16 || wb.ty != GgmlType::BF16
+            || wa.cols == 0 || wa.cols != wb.cols || (wa.cols & 7) != 0 || (xs & 3) != 0
+            || (x & 15) != 0 || (wa.ptr & 15) != 0 || (wb.ptr & 15) != 0
+            || (ya & 3) != 0 || (yb & 3) != 0 || wa.scale != wb.scale || wa.rows + wb.rows == 0 {
+            return Ok(false);
+        }
+        let kname = if nt <= 2 { "gemvn_bf16_pair_m2" } else { "gemvn_bf16_pair_m4" };
+        self.run(kname, &[], [(wa.rows + wb.rows).div_ceil(4), 1, 1],
+            &[&x, &wa.ptr, &wb.ptr, &ya, &yb, &(wa.rows as u32), &(wb.rows as u32), &(wa.cols as u32), &(xs as u32),
+              &(ysa as u32), &(ysb as u32), &(nt as u32), &wa.scale])?;
+        Ok(true)
+    }
+    fn gemvn_approx(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
+        if nt >= 2 && self.try_fast_gemvn(w.ty, w.ptr, w.soa, w.rows, w.cols, w.scale, x, x_stride, y, y_stride, nt, true)? {
+            return Ok(());
+        }
+        self.gemvn(w, x, x_stride, y, y_stride, nt)
+    }
     fn gemvn_argmax_supported(&self, w: &GpuTensor, nt: usize) -> bool {
         nt == 4 && w.ty == GgmlType::Q5K && !w.soa && w.rows > 0 && w.cols.is_multiple_of(256)
             && (w.ptr & 15) == 0 && self.fast_float_gemv(w.ty)
@@ -2594,7 +2749,7 @@ impl Backend for Vk {
                     return self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &(w.rows as u32), &(w.cols as u32), &w.scale, &0.0f32]);
                 }
             }
-            if nt >= 2 && self.try_fast_gemvn(w.ty, w.ptr, w.soa, w.rows, w.cols, w.scale, x, x_stride, y, y_stride, nt)? {
+            if nt >= 2 && self.try_fast_gemvn(w.ty, w.ptr, w.soa, w.rows, w.cols, w.scale, x, x_stride, y, y_stride, nt, false)? {
                 return Ok(());
             }
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
@@ -2610,7 +2765,7 @@ impl Backend for Vk {
                 return self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1], &[&w.ptr, &x, &y, &(w.rows as u32), &nc, &w.scale, &0.0f32]);
             }
         }
-        if nt >= 2 && self.try_fast_gemvn(w.ty, w.ptr, w.soa, w.rows, w.cols, w.scale, x, x_stride, y, y_stride, nt)? {
+        if nt >= 2 && self.try_fast_gemvn(w.ty, w.ptr, w.soa, w.rows, w.cols, w.scale, x, x_stride, y, y_stride, nt, false)? {
             return Ok(());
         }
         let xq = if xq != 0 { xq } else {
@@ -2849,6 +3004,13 @@ impl Backend for Vk {
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
         self.run("rms_norm", &[self.0.llama, (res != 0) as u32, 0, 0], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
     }
+    fn rms_norm_f16(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, out16: u64,
+                    n: usize, rows: usize, eps: f32) -> anyhow::Result<bool> {
+        if out_stride != n || (out16 & 1) != 0 { return Ok(false); }
+        self.run("rms_norm_f16", &[self.0.llama, 0, 0, 0], [rows, 1, 1],
+            &[&x, &w, &out, &0u64, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &0u64, &0u64, &0u64, &0u64, &0u64, &out16])?;
+        Ok(true)
+    }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
     }
@@ -2872,6 +3034,87 @@ impl Backend for Vk {
         self.run("argmax_rows", &[0, 0], [64, rows, 1], &[&x, &part, &out, &(n as u32)])?;
         self.run("argmax_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32)])
     }
+    fn nemo_minp_auto(&self, x: u64, n: usize, rows: usize, min_p: f32, cap: usize) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
+        if rows == 0 || rows > 16 || cap == 0 || cap > 256 || n == 0 || (x & 3) != 0
+            || !(min_p > 0.0 && min_p <= 1.0) {
+            return Ok(None);
+        }
+        let out = self.1.addr();
+        let part_bytes = rows * 32 * 4;
+        let cutoff_off = part_bytes;
+        let count_off = cutoff_off + rows * 4;
+        let ids_off = (count_off + rows * 4 + 15) & !15;
+        let ids_bytes = rows * cap * 4;
+        let vals_off = ids_off + ids_bytes;
+        let total = vals_off + ids_bytes;
+        if total > XQ { return Ok(None); }
+        let part = out;
+        let cutoff = out + cutoff_off as u64;
+        let count = out + count_off as u64;
+        let ids = out + ids_off as u64;
+        let vals = out + vals_off as u64;
+        let add = min_p.ln();
+        self.run("nemo_minp_max", &[], [32, rows, 1], &[&x, &part, &(n as u32), &(rows as u32)])?;
+        self.run("nemo_minp_max_final", &[], [rows, 1, 1], &[&part, &cutoff, &count, &(rows as u32), &add])?;
+        self.run("nemo_minp_filter_ptr", &[], [32, rows, 1],
+            &[&x, &ids, &vals, &count, &cutoff, &(n as u32), &(cap as u32)])?;
+        let mut raw = vec![0u8; total];
+        self.dtoh(&self.1, 0, &mut raw)?;
+        let mut result = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let c = u32::from_le_bytes(raw[count_off + 4 * r..count_off + 4 * r + 4].try_into().unwrap()) as usize;
+            if c == 0 || c > cap { return Ok(None); }
+            let mut row = Vec::with_capacity(c);
+            for i in 0..c {
+                let oid = ids_off + (r * cap + i) * 4;
+                let ov = vals_off + (r * cap + i) * 4;
+                let id = u32::from_le_bytes(raw[oid..oid + 4].try_into().unwrap());
+                let v = f32::from_le_bytes(raw[ov..ov + 4].try_into().unwrap());
+                if id as usize >= n || !v.is_finite() { return Ok(None); }
+                row.push((id, v));
+            }
+            result.push(row);
+        }
+        Ok(Some(result))
+    }
+    fn nemo_minp_filter(&self, x: u64, n: usize, rows: usize, cutoffs: &[f32], cap: usize) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
+        if rows == 0 || rows > 16 || cap == 0 || cap > 256 || n == 0 || cutoffs.len() != rows || (x & 3) != 0 {
+            return Ok(None);
+        }
+        let out = self.1.addr();
+        let entries = 64usize;
+        let stride = cap * 8;
+        if entries + rows * stride > XQ { return Ok(None); }
+        self.memset(&Buf::new(out, 4 * rows, self.1.clone()))?;
+        for (r, &cutoff) in cutoffs.iter().enumerate() {
+            let cnt = out + 4 * r as u64;
+            let ids = out + (entries + r * stride) as u64;
+            let vals = ids + 4 * cap as u64;
+            let xr = x + 4 * n as u64 * r as u64;
+            self.run("nemo_minp_filter", &[], [32, 1, 1],
+                &[&xr, &ids, &vals, &cnt, &(n as u32), &(cap as u32), &cutoff])?;
+        }
+        let mut raw = vec![0u8; entries + rows * stride];
+        self.dtoh(&self.1, 0, &mut raw)?;
+        let mut result = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let c = u32::from_le_bytes(raw[4 * r..4 * r + 4].try_into().unwrap()) as usize;
+            if c == 0 || c > cap { return Ok(None); }
+            let base = entries + r * stride;
+            let ids = &raw[base..base + 4 * cap];
+            let vals = &raw[base + 4 * cap..base + 8 * cap];
+            let mut row = Vec::with_capacity(c);
+            for i in 0..c {
+                let id = u32::from_le_bytes(ids[4 * i..4 * i + 4].try_into().unwrap());
+                let v = f32::from_le_bytes(vals[4 * i..4 * i + 4].try_into().unwrap());
+                if id as usize >= n || !v.is_finite() { return Ok(None); }
+                row.push((id, v));
+            }
+            result.push(row);
+        }
+        Ok(Some(result))
+    }
+
     fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         const PARTS: usize = 32;
         const MAX_K: usize = 32;
@@ -2920,6 +3163,22 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn nemo_moe_lat_fused(&self, w: &GpuTensor, down: u64, wts: u64, rnorm: u64, shared: u64, out: u64,
+                          ys: usize, nl: usize, k: usize, eps: f32) -> anyhow::Result<bool> {
+        if w.ty != GgmlType::Q8_0 || !w.soa || w.scale != 1.0 || nl != 768 || w.cols != nl
+            || w.rows == 0 || !w.cols.is_multiple_of(32) || (w.ptr & 15) != 0 || (out & 3) != 0
+            || (shared & 3) != 0 || (down & 3) != 0 || (wts & 3) != 0 || (rnorm & 3) != 0 || ys < w.rows {
+            return Ok(false);
+        }
+        self.run("nemo_moe_lat_fused", &[], [w.rows.div_ceil(32), 1, 1],
+            &[&down, &wts, &rnorm, &shared, &out, &w.ptr, &(w.rows as u32), &(w.cols as u32),
+              &(ys as u32), &(nl as u32), &(k as u32), &2u32, &eps])?;
+        Ok(true)
+    }
+    fn swiglu_f16(&self, g: u64, u: u64, out16: u64, n: usize) -> anyhow::Result<bool> {
+        self.run("swiglu_f16", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &out16])?;
+        Ok(true)
+    }
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("relu_sqr", &[], [n.div_ceil(256), 1, 1], &[&x, &(n as u32), &lim]) }
     fn nemo_read(&self, x: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32) -> anyhow::Result<()> {
         self.run("nemo_read", &[], [1, 1, 1], &[&x, &w, &norm, &o, &(n as u32), &eps])
@@ -2954,6 +3213,21 @@ impl Backend for Vk {
     }
     fn nemo_write_batch(&self, x: u64, mix: u64, wr: u64, u: u64, n: usize, nt: usize) -> anyhow::Result<()> {
         self.run("nemo_write_batch", &[], [n.div_ceil(256), nt, 1], &[&x, &mix, &wr, &u, &(n as u32)])
+    }
+    fn nemo_write_read(&self, x: u64, mix: u64, wr: u64, u: u64, w: u64, norm: u64, o: u64, n: usize, eps: f32, nt: usize) -> anyhow::Result<()> {
+        if n <= 4096 {
+            return self.run("nemo_write_read", &[], [1, nt, 1], &[&x, &mix, &wr, &u, &w, &norm, &o, &(n as u32), &eps]);
+        }
+        self.nemo_write_batch(x, mix, wr, u, n, nt)?;
+        self.nemo_read_batch(x, w, norm, o, n, eps, nt)
+    }
+    fn nemo_write_read_pair(&self, x: u64, mix: u64, wr: u64, u: u64, reads: [[u64; 3]; 2], n: usize, eps: f32, nt: usize) -> anyhow::Result<()> {
+        if n <= 4096 {
+            return self.run("nemo_write_read_pair", &[], [1, nt, 1],
+                &[&x, &mix, &wr, &u, &reads[0][0], &reads[0][1], &reads[0][2], &reads[1][0], &reads[1][1], &reads[1][2], &(n as u32), &eps]);
+        }
+        self.nemo_write_batch(x, mix, wr, u, n, nt)?;
+        self.nemo_read_pair(x, reads, n, eps, nt)
     }
     fn nemo_kv(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
         anyhow::ensure!(id <= 256, "nemo_kv: indexer width {id} is over 256");
@@ -3007,6 +3281,16 @@ impl Backend for Vk {
     fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
         self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), 1, 1], &[&qkv, &st, &0u64, &0u64, &(ch as u32), &(nt as u32), &0u32, &1u32])
     }
+    fn nemo_conv_chunk_state(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize,
+                             prev_state: u64, snap_qkv: u64) -> anyhow::Result<bool> {
+        if ch == 0 || nt == 0 || (qkv & 3) != 0 || (st & 3) != 0 || (w & 3) != 0 || (y & 3) != 0
+            || (prev_state != 0 && (prev_state & 3) != 0) || (snap_qkv != 0 && (snap_qkv & 3) != 0) {
+            return Ok(false);
+        }
+        self.run("nemo_conv_chunk_state", &[], [ch.div_ceil(128), 1, 1],
+            &[&qkv, &st, &w, &y, &prev_state, &snap_qkv, &(ch as u32), &(nt as u32), &(nn as u32)])?;
+        Ok(true)
+    }
     fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
                      h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
@@ -3020,6 +3304,24 @@ impl Backend for Vk {
         self.run("nemo_gdp_scan_snap", &[], [h, dv.div_ceil(32), 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o, &snap_st,
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
+    }
+
+
+    fn nemo_gdp_conv_scan_norm(&self, qkv: u64, conv_state: u64, conv_w: u64, norm_w: u64,
+                               al: u64, be: u64, gt: u64, dtb: u64, a: u64, state: u64, o: u64,
+                               prev_conv: u64, snap_qkv: u64, snap_st: u64,
+                               h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize,
+                               scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<bool> {
+        if dk != 128 || dv != 64 || r != 3 || nt == 0 || nt > 4 || ch != h * (dk + r * (dk + dv)) {
+            return Ok(false);
+        }
+        let dm = dmin.unwrap_or(0.0);
+        let hm = dmin.is_some() as u32;
+        self.run("nemo_gdp_scan_fused", &[], [h, 1, 1],
+            &[&qkv, &conv_state, &conv_w, &norm_w, &al, &dtb, &a, &state, &o,
+              &prev_conv, &snap_qkv, &snap_st,
+              &(ch as u32), &(h as u32), &(dv as u32), &(nt as u32), &scale, &eps, &dm, &hm])?;
+        Ok(true)
     }
     fn hy4_attn(&self, qn: u64, q: u64, kv: u64, sink: u64, idx: u64, out: u64, nh: usize, nt: usize) -> anyhow::Result<()> {
         self.run("hy4_attn", &[], [nh, nt, 1], &[&qn, &q, &kv, &sink, &idx, &out])
@@ -3223,11 +3525,23 @@ impl Backend for Vk {
         self.run("conv_seq", &[], [(t * ch).div_ceil(256), 1, 1], &[&qkv, &state, &w, &y, &(ch as u32), &(kw as u32), &(t as u32)])?;
         self.run("conv_state", &[], [ch.div_ceil(256), 1, 1], &[&qkv, &state, &snap, &(ch as u32), &(kw as u32), &(t as u32), &(nsnap as u32)])
     }
+    fn dflash2_conv_add(&self, x: u64, dyn_w: u64, base: u64, res: u64, out: u64, h: usize, gs: usize, k: usize, t: usize) -> anyhow::Result<()> {
+        self.run("dflash2_conv_add", &[], [h.div_ceil(256), t, 1],
+            &[&x, &dyn_w, &base, &res, &out, &(h as u32), &(gs as u32), &(k as u32), &(t as u32)])
+    }
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
         self.run("dflash2_conv", &[], [h.div_ceil(256), t, 1], &[&x, &dyn_w, &base, &out, &(h as u32), &(gs as u32), &(k as u32), &(t as u32), &(part as u32)])
     }
+    fn dflash2_conv_f16(&self, x: u64, dyn_w: u64, base: u64, out: u64, out16: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<bool> {
+        self.run("dflash2_conv_f16", &[], [h.div_ceil(256), t, 1], &[&x, &dyn_w, &base, &out, &(h as u32), &(gs as u32), &(k as u32), &(t as u32), &(part as u32), &out16])?;
+        Ok(true)
+    }
     fn dflash_fp8_qdq(&self, x: u64, o: u64, rows: usize, cols: usize) -> anyhow::Result<()> {
         self.run("dflash_fp8_qdq", &[], [rows, 1, 1], &[&x, &o, &(rows as u32), &(cols as u32)])
+    }
+    fn dflash_fp8_qdq_f16(&self, x: u64, o: u64, o16: u64, rows: usize, cols: usize) -> anyhow::Result<bool> {
+        self.run("dflash_fp8_qdq_f16", &[], [rows, 1, 1], &[&x, &o, &(rows as u32), &(cols as u32), &o16])?;
+        Ok(true)
     }
     fn dflash_qknorm_rope(&self, q: u64, k: u64, v: u64, qn: u64, kn: u64, kc: u64, vc: u64,
                           nh: usize, nkv: usize, hd: usize, pos0: usize, b_len: usize, do_rope: bool, eps: f32, theta: f32) -> anyhow::Result<()> {
@@ -3239,6 +3553,12 @@ impl Backend for Vk {
                    start: usize, b_len: usize, win: usize, swa: bool, scale: f32) -> anyhow::Result<()> {
         self.run("dflash_attn", &[], [nh, b_len, 1], &[&q, &kc, &vc, &o,
                  &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(b_len as u32), &(win as u32), &(swa as u32), &scale])
+    }
+    fn dflash_attn_f16(&self, q: u64, kc: u64, vc: u64, o: u64, o16: u64, nh: usize, nkv: usize, hd: usize,
+                       start: usize, b_len: usize, win: usize, swa: bool, scale: f32) -> anyhow::Result<bool> {
+        self.run("dflash_attn_f16", &[], [nh, b_len, 1], &[&q, &kc, &vc, &o,
+                 &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(b_len as u32), &(win as u32), &(swa as u32), &scale, &o16])?;
+        Ok(true)
     }
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", 256 => "attn_prefill_256",
@@ -3881,6 +4201,51 @@ mod tests {
         for final_pass in [0u32, 1] {
             let smem = spv_smem::shared_bytes("topk_rows", &[0, final_pass], 0).unwrap();
             assert!(smem <= 16384, "topk_rows pass {final_pass} needs {smem} bytes of shared memory");
+        }
+    }
+
+    #[test]
+    fn vulkan_q4_dflash_soa_matches_cpu() {
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        let (rows, cols, nt) = (32usize, 256usize, 2usize);
+        let nb = cols / 32;
+        let n = rows * nb;
+        let mut raw = vec![0u8; n * 18];
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..n {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            let d = half::f16::from_f32(((s & 0xff) as f32 - 128.0) / 64.0);
+            raw[i * 16..i * 16 + 16].copy_from_slice(&(s as u128).to_le_bytes()[..16]);
+            raw[n * 16 + i * 2..n * 16 + i * 2 + 2].copy_from_slice(&d.to_le_bytes());
+        }
+        let x: Vec<f32> = (0..nt * cols).map(|i| ((i % 23) as f32 - 11.0) * 0.03125).collect();
+        let x16: Vec<u8> = x.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
+        let wb = vk.alloc(raw.len()).unwrap();
+        vk.htod(&raw, &wb, 0).unwrap();
+        let xb = vk.alloc(x16.len()).unwrap();
+        vk.htod(&x16, &xb, 0).unwrap();
+        let yb = vk.alloc(nt * rows * 4).unwrap();
+        let (wp, xp, yp) = (wb.addr(), xb.addr(), yb.addr());
+        vk.run("gemvn_q4_f16_m2_soa", &[], [rows / 16, 1, 1],
+            &[&wp, &xp, &yp, &(rows as u32), &(cols as u32), &(cols as u32), &(rows as u32), &(nt as u32), &1.0f32]).unwrap();
+        let mut out = vec![0f32; nt * rows];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), nt * rows * 4) };
+        vk.dtoh(&yb, 0, bytes).unwrap();
+        for m in 0..nt {
+            for row in 0..rows {
+                let mut want = 0f32;
+                for b in 0..nb {
+                    let i = row * nb + b;
+                    let d = half::f16::from_le_bytes([raw[n * 16 + i * 2], raw[n * 16 + i * 2 + 1]]).to_f32();
+                    for j in 0..32 {
+                        let back = raw[i * 16 + (j & 15)];
+                        let q = if j < 16 { back & 15 } else { back >> 4 };
+                        want += ((q as i32 - 8) as f32 * d) * x[m * cols + b * 32 + j];
+                    }
+                }
+                let got = out[m * rows + row];
+                assert!((got - want).abs() <= 0.05 * want.abs().max(1.0), "row {row} m {m}: got {got}, want {want}");
+            }
         }
     }
 
