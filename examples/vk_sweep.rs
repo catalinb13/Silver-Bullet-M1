@@ -282,7 +282,7 @@ fn main() {
                 if let Some(f) = scale { push_f32(&mut pc, f); }
                 let path = if name.ends_with(".spv") { name.to_owned() } else { format!("src/vulkan/spv/{name}.spv") };
                 let pipe = ctx.load_pipe(&path, &[]);
-                let dt = ctx.run_timed(pipe, &pc, x as u32, y as u32, 6, 3);
+                let dt = ctx.run_timed(pipe, &pc, x as u32, y as u32, if nt > 16 { 2 } else { 6 }, 3);
                 println!("{name}: {:.1} us", dt * 1e6);
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }
             };
@@ -290,11 +290,16 @@ fn main() {
             let mut reference = Vec::new();
             for name in args[4..].iter().map(String::as_str).chain(["nemo_scores"]) {
                 unsafe { std::ptr::write_bytes(sp, 0xff, nt*n*4); }
-                run(name, &inputs, &[nt,n], Some(512f32.sqrt().recip()), n.div_ceil(8), nt);
+                let mut spec = name.split(':');
+                let path = spec.next().unwrap();
+                let keys = spec.next().unwrap_or("8").parse::<usize>().unwrap();
+                let queries = spec.next().unwrap_or("1").parse::<usize>().unwrap();
+                run(path, &inputs, &[nt,n], Some(512f32.sqrt().recip()), n.div_ceil(keys), nt.div_ceil(queries));
                 let current = unsafe { std::slice::from_raw_parts(sp.cast::<u32>(), nt*n) };
                 if reference.is_empty() { reference.extend_from_slice(current); }
                 else { assert!(reference == current, "different score bits for {name}"); }
             }
+            if std::env::var_os("STRATA_SWEEP_SCORES_ONLY").is_some() { return; }
             if let Ok(pattern) = std::env::var("STRATA_SWEEP_TIES") {
                 let data = unsafe { std::slice::from_raw_parts_mut(sp.cast::<u32>(), nt*n) };
                 for (i, v) in data.iter_mut().enumerate() {
@@ -327,7 +332,7 @@ fn main() {
                 let got = unsafe { std::slice::from_raw_parts(ip.cast::<u32>(), nt*2048) };
                 assert!(got == expected, "causal top-k mismatch for {name}");
             }
-            if nt > 16 { return; } // Large sweeps isolate prefill selection.
+            if nt > 16 && std::env::var_os("STRATA_SWEEP_ATTEND").is_none() { return; }
             run("nemo_attend", &[input(nt*4096), input(n*256), input(n*256), ids, input(nt*4096)],
                 &[n-nt,16], Some(1.0/16.0), 16, nt);
         }
