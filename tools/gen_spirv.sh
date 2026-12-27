@@ -58,7 +58,9 @@ for spec in "iq3s 21 64 2 2" "iq3xxs 18 64 2 2"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DFAST_ROWS=$4 -DMAX_M=$5 -o "$out/moe_gemm_u2_$1.spv" moe_gemm_small.comp
 done
-for spec in "iq3s 21 64 2" "iq3xxs 18 64 2"; do
+# u=4 IQ3: one warp per workgroup over 4 rows (FAST_WG=32 FAST_ROWS=4) is 10-12% faster than two warps over
+# two rows at nt=4 (768x4096, 40 experts: 0.99 -> 0.87 ms for IQ3_S, 1.03 -> 0.90 ms for IQ3_XXS).
+for spec in "iq3s 21 32 4" "iq3xxs 18 32 4"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DFAST_ROWS=$4 -DMAX_M=4 -o "$out/moe_gemm_u4_$1.spv" moe_gemm_small.comp
 done

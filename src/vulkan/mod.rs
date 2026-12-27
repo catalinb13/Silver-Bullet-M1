@@ -1641,19 +1641,20 @@ impl Vk {
                 }
             }
             if self.0.coop8 && tiles != 0 && matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) && (x & 15) == 0 && (x_stride & 3) == 0 && cols.is_multiple_of(256) {
-                let kname = match (small_bm, ty, soa_ok) {
-                    (Some(1), GgmlType::IQ3S, false) => "moe_gemm_u1_iq3s",
-                    (Some(1), GgmlType::IQ3XXS, false) => "moe_gemm_u1_iq3xxs",
-                    (Some(2), GgmlType::IQ3S, false) => "moe_gemm_u2_iq3s",
-                    (Some(2), GgmlType::IQ3XXS, false) => "moe_gemm_u2_iq3xxs",
-                    (Some(4), GgmlType::IQ3S, false) => "moe_gemm_u4_iq3s",
-                    (Some(4), GgmlType::IQ3XXS, false) => "moe_gemm_u4_iq3xxs",
-                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3S, true) => "moe_gemm_u4_iq3s_soa",
-                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3XXS, true) => "moe_gemm_u4_iq3xxs_soa",
-                    _ => "",
+                // The u4 kernels run one warp over 4 rows (FAST_ROWS=4), the u1/u2 kernels two warps over 2.
+                let (kname, rpw) = match (small_bm, ty, soa_ok) {
+                    (Some(1), GgmlType::IQ3S, false) => ("moe_gemm_u1_iq3s", 2),
+                    (Some(1), GgmlType::IQ3XXS, false) => ("moe_gemm_u1_iq3xxs", 2),
+                    (Some(2), GgmlType::IQ3S, false) => ("moe_gemm_u2_iq3s", 2),
+                    (Some(2), GgmlType::IQ3XXS, false) => ("moe_gemm_u2_iq3xxs", 2),
+                    (Some(4), GgmlType::IQ3S, false) => ("moe_gemm_u4_iq3s", 4),
+                    (Some(4), GgmlType::IQ3XXS, false) => ("moe_gemm_u4_iq3xxs", 4),
+                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3S, true) => ("moe_gemm_u4_iq3s_soa", 2),
+                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3XXS, true) => ("moe_gemm_u4_iq3xxs_soa", 2),
+                    _ => ("", 2),
                 };
                 if !kname.is_empty() {
-                    return self.run(kname, &spec, [rows.div_ceil(2), n_tiles, 1], &args);
+                    return self.run(kname, &spec, [rows.div_ceil(rpw), n_tiles, 1], &args);
                 }
             }
             if self.0.coop8 && tiles != 0 && small_bm == Some(4) && (x & 15) == 0 && (x_stride & 3) == 0 && cols.is_multiple_of(256) {
