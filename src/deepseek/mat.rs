@@ -2830,6 +2830,9 @@ pub(crate) mod dev {
         }
         /// Device prefill MoE stage 2: grouped expert GEMMs on the device latent `x`, combine into `combined`, then
         /// RMSNorm, `lat_up` and the shared-expert add into `out`. `pairs[i]` are the token uses of `ups[i]`.
+        /// Missing expert matrices may be marked `STAGED`: they are uploaded into one bounded, reusable GPU buffer
+        /// in expert batches while every projection, route, combine and finish stays on the device. None when a
+        /// batch cannot fit or the matrices have inconsistent layouts (the caller falls back).
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_moe_chunk_experts_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize,
             lim: f32, combined_addr: u64, act_exp: u64, down_exp: u64, lat_up: &Mat, rnorm: u64, shared: u64, out: u64, eps: f32) -> Option<()> {
@@ -2837,12 +2840,11 @@ pub(crate) mod dev {
             let p = self.parts.first()?;
             let d = self.part_of(ups.first()?)?;
             if ups.len() != downs.len() || ups.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0
-                || m.gpu.is_none() || m.gpu == Some(STAGED)) { return None; }
+                || m.gpu.is_none()) { return None; }
             let (n, np) = (ups.len(), pairs.iter().map(|v| v.len()).sum::<usize>());
             let (nf, nl) = (downs[0].cols, downs[0].rows);
             if nt == 0 || n == 0 || np == 0 || ups.iter().zip(downs).any(|(u, dn)| u.cols != nl || u.rows != nf || dn.rows != nl || dn.cols != nf) { return None; }
             let sides = [ups, downs];
-            let ptrs = self.stage_weights(p, &sides, &p.x, 0)?;
             // Adaptive expert tile buckets on Apple coop8:
             //   MXFP4: u=1 -> TILES1, u=2 -> TILES2, u=3..8 -> XM8, <=16 -> XM16, <=32 -> XM32, >32 -> XM64
             //   IQ3_S/IQ3_XXS: <=4 -> u4 float-x GEMM, <=8 -> XM8, <=16 -> XM16, <=32 -> XM32, >32 -> XM64
@@ -2856,46 +2858,28 @@ pub(crate) mod dev {
             let mat_soa = |m: &Mat| m.gpu.filter(|&t| t != STAGED)
                 .and_then(|t| p.ts.get((t & ((1 << SHIFT) - 1)) as usize))
                 .is_some_and(|gt| gt.soa);
-            let up_soa = mat_soa(&ups[0]);
-            let dn_soa = mat_soa(&downs[0]);
-            let bucket_of = |ty: GgmlType, len: usize, is_down: bool| if adaptive {
+            let staged = |m: &Mat| m.gpu == Some(STAGED);
+            let bucket_of = |ty: GgmlType, len: usize, is_down: bool, soa: bool| if adaptive {
                 if len == 1 && (ty == GgmlType::MXFP4 || matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS)) { 0 }
                 else if len == 2 && (ty == GgmlType::MXFP4 || matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS)) { 1 }
-                else if len <= 4 && (matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) || (ty == GgmlType::MXFP4 && if is_down { dn_soa } else { up_soa })) { 2 }
+                else if len <= 4 && (matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) || (ty == GgmlType::MXFP4 && soa)) { 2 }
                 else if len <= 8 { 3 }
                 else if len <= 16 { 4 }
                 else if len <= 32 || !matches!(ty, GgmlType::MXFP4 | GgmlType::IQ3S | GgmlType::IQ3XXS) { 5 }
                 else { 6 }
             } else { 0 };
-            let mut tiles: Vec<u64> = vec![];
-            let mut xrow: Vec<i32> = vec![];
-            let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
             let mut shape = [(GgmlType::F32, 0, 0); 2];
-            // ranges[side][bucket] = (u64 offset in tiles, n_tiles)
-            let mut ranges = [[(0usize, 0usize); 7]; 2];
+            let mut pair_start = vec![0usize; n + 1];
             for (side, mats) in sides.iter().enumerate() {
-                let mut m_starts = vec![0usize; mats.len()];
-                let mut cur = 0usize;
                 for (i, (m, ps)) in mats.iter().zip(pairs).enumerate() {
                     if i > 0 && shape[side] != (m.ty, m.rows, m.cols) { return None; }
                     shape[side] = (m.ty, m.rows, m.cols);
-                    m_starts[i] = cur;
-                    cur += ps.len();
-                }
-                let sty = shape[side].0;
-                for b in 0..bms.len() {
-                    let bm = bms[b];
-                    let off = tiles.len();
-                    for (i, ps) in pairs.iter().enumerate() {
-                        if bucket_of(sty, ps.len(), side == 1) != b { continue; }
-                        let m0 = m_starts[i];
-                        for at in (0..ps.len()).step_by(bm) {
-                            tiles.extend([ptrs[side * n + i], (m0 + at) as u64 | (bm.min(ps.len() - at) as u64) << 32]);
-                        }
-                    }
-                    ranges[side][b] = (off, (tiles.len() - off) / 2);
+                    if side == 0 { pair_start[i + 1] = pair_start[i] + ps.len(); }
                 }
             }
+            // Global pair layout: xrow[i] is the token of global pair slot i, and inv[t*k+j] its slot.
+            let mut xrow: Vec<i32> = Vec::with_capacity(np);
+            let (mut wts, mut inv) = (vec![0f32; nt * k], vec![0i32; nt * k]);
             for ps in pairs {
                 for &(t, j, w) in ps {
                     let slot = xrow.len();
@@ -2903,36 +2887,118 @@ pub(crate) mod dev {
                     xrow.push(t as i32);
                 }
             }
-            let ints = 2 * tiles.len();
-            if ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
-            let mut meta = Vec::with_capacity(4 * (ints + np + 2 * nt * k));
-            meta.extend_from_slice(bytes_of(&tiles));
+            // Bounded reusable staging buffer: only missing matrices are copied, in expert batches.
+            let cap: usize = std::env::var("STRATA_NEMO_STAGE_MB").ok().and_then(|v| v.parse::<usize>().ok())
+                .map_or(192 << 20, |mb| mb << 20);
+            let need = |m: &Mat| if staged(m) { m.data.len().next_multiple_of(64) } else { 0 };
+            let mut needs = vec![0usize; n];
+            for i in 0..n { needs[i] = need(&ups[i]) + need(&downs[i]); }
+            let mut batches: Vec<(usize, usize)> = Vec::new();
+            let (mut i0, mut max_batch) = (0usize, 0usize);
+            while i0 < n {
+                let (start, mut bytes) = (i0, 0usize);
+                while i0 < n {
+                    if needs[i0] > cap { return None; }
+                    if i0 > start && bytes + needs[i0] > cap { break; }
+                    bytes += needs[i0];
+                    i0 += 1;
+                }
+                max_batch = max_batch.max(bytes);
+                batches.push((start, i0));
+            }
+            // p.y layout: [tile descriptors | xrow | wts | inv]. Worst case one tile per pair and side.
+            let tile_words = 8 * np;
+            let total_words = tile_words + np + 2 * nt * k;
+            if total_words > p.y.len() / 4 { return None; }
+            let xrow_a = p.y.addr() + 4 * tile_words as u64;
+            let wts_a = xrow_a + 4 * np as u64;
+            let inv_a = wts_a + 4 * (nt * k) as u64;
+            let mut meta = Vec::with_capacity(4 * (np + 2 * nt * k));
             meta.extend_from_slice(bytes_of(&xrow));
             meta.extend_from_slice(bytes_of(&wts));
             meta.extend_from_slice(bytes_of(&inv));
-            p.be.htod(&meta, &p.y, 0).ok()?;
+            p.be.htod(&meta, &p.y, 4 * tile_words).ok()?;
             p.be.memset(&Buf::new(combined_addr, 4 * nt * nl, p.x.clone())).ok()?;
-            let (ia, xrow_a) = (|i: usize| p.y.addr() + 4 * i as u64, p.y.addr() + 4 * ints as u64);
             let [(ut, ur, uc), (dt, dr, dc)] = shape;
-            if ups.iter().any(|m| mat_soa(m) != up_soa) || downs.iter().any(|m| mat_soa(m) != dn_soa) { return None; }
-            let up_sf = if up_soa { crate::backend::SOA_W } else { 0 };
-            let dn_sf = if dn_soa { crate::backend::SOA_W } else { 0 };
-            p.be.batch(&mut || {
-                for (b, &bm) in bms.iter().enumerate() {
-                    let (off, n_t) = ranges[0][b];
-                    if n_t > 0 { p.be.gemm(ut, ur, uc, ia(2 * off), n_t, x, uc, nt, xrow_a, act_exp, nf, flag_of(bm) | up_sf)?; }
+            let resident_ptr = |m: &Mat| m.gpu.filter(|&t| t != STAGED).and_then(|t| p.resident_ptr(t)).unwrap_or(0);
+            let mut up_ptr: Vec<u64> = (0..n).map(|i| resident_ptr(&ups[i])).collect();
+            let mut dn_ptr: Vec<u64> = (0..n).map(|i| resident_ptr(&downs[i])).collect();
+            let mut slots = p.slots.lock().unwrap();
+            if slots.len() < max_batch { *slots = p.be.alloc(max_batch.next_multiple_of(256)).ok()?; }
+            let mut groups: Vec<Vec<u64>> = vec![Vec::new(); 2 * 2 * 7];
+            for (bi, &(s, e)) in batches.iter().enumerate() {
+                // Upload this batch's missing matrices into the reusable buffer.
+                let mut off = 0usize;
+                for i in s..e {
+                    for (side, m) in [(0usize, &ups[i]), (1usize, &downs[i])] {
+                        if !staged(m) { continue; }
+                        p.be.htod(m.data, &slots, off).ok()?;
+                        let ptr = slots.addr() + off as u64;
+                        if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
+                        off += m.data.len().next_multiple_of(64);
+                    }
                 }
-                Ok(())
-            }).ok()?;
-            p.be.relu_sqr(act_exp, np * nf, lim).ok()?;
-            p.be.batch(&mut || {
-                for (b, &bm) in bms.iter().enumerate() {
-                    let (off, n_t) = ranges[1][b];
-                    if n_t > 0 { p.be.gemm(dt, dr, dc, ia(2 * off), n_t, act_exp, nf, np, 0, down_exp, nl, flag_of(bm) | dn_sf)?; }
+                for g in &mut groups { g.clear(); }
+                for i in s..e {
+                    let ps = &pairs[i];
+                    let m0 = pair_start[i];
+                    for side in 0..2 {
+                        let m = if side == 0 { &ups[i] } else { &downs[i] };
+                        let soa = mat_soa(m);
+                        let b = bucket_of(m.ty, ps.len(), side == 1, soa);
+                        let bm = bms[b];
+                        let ptr = if side == 0 { up_ptr[i] } else { dn_ptr[i] };
+                        if ptr == 0 { return None; }
+                        let g = &mut groups[(side * 2 + usize::from(soa)) * 7 + b];
+                        for at in (0..ps.len()).step_by(bm) {
+                            g.push(ptr);
+                            g.push((m0 + at) as u64 | (bm.min(ps.len() - at) as u64) << 32);
+                        }
+                    }
                 }
-                Ok(())
-            }).ok()?;
-            p.be.moe_combine_seq(combined_addr, down_exp, ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
+                let mut tiles: Vec<u64> = Vec::new();
+                let mut ranges = [[[(0usize, 0usize); 7]; 2]; 2];
+                for side in 0..2 {
+                    for soa_i in 0..2 {
+                        for b in 0..bms.len() {
+                            let g = &groups[(side * 2 + soa_i) * 7 + b];
+                            let toff = tiles.len();
+                            tiles.extend_from_slice(g);
+                            ranges[side][soa_i][b] = (toff, g.len() / 2);
+                        }
+                    }
+                }
+                if tiles.len() > tile_words / 2 { return None; }
+                if !tiles.is_empty() { p.be.htod(bytes_of(&tiles), &p.y, 0).ok()?; }
+                p.be.batch(&mut || {
+                    for (b, &bm) in bms.iter().enumerate() {
+                        for soa_i in 0..2 {
+                            let (toff, n_t) = ranges[0][soa_i][b];
+                            if n_t == 0 { continue; }
+                            let sf = if soa_i == 1 { crate::backend::SOA_W } else { 0 };
+                            p.be.gemm(ut, ur, uc, p.y.addr() + 8 * toff as u64, n_t, x, uc, nt, xrow_a, act_exp, nf, flag_of(bm) | sf)?;
+                        }
+                    }
+                    Ok(())
+                }).ok()?;
+                let (ps0, ps1) = (pair_start[s], pair_start[e]);
+                p.be.relu_sqr(act_exp + 4 * (ps0 * nf) as u64, (ps1 - ps0) * nf, lim).ok()?;
+                p.be.batch(&mut || {
+                    for (b, &bm) in bms.iter().enumerate() {
+                        for soa_i in 0..2 {
+                            let (toff, n_t) = ranges[1][soa_i][b];
+                            if n_t == 0 { continue; }
+                            let sf = if soa_i == 1 { crate::backend::SOA_W } else { 0 };
+                            p.be.gemm(dt, dr, dc, p.y.addr() + 8 * toff as u64, n_t, act_exp, nf, np, 0, down_exp, nl, flag_of(bm) | sf)?;
+                        }
+                    }
+                    Ok(())
+                }).ok()?;
+                // The next batch reuses the staging buffer and tile area: wait for this batch's readers.
+                if bi + 1 < batches.len() { p.be.sync().ok()?; }
+            }
+            drop(slots);
+            p.be.moe_combine_seq(combined_addr, down_exp, wts_a, inv_a, k, 0, 0, nl, nt).ok()?;
             // The latent buffer is free now; reuse it for the normalized latent.
             p.be.rms_norm(combined_addr, nl, rnorm, x, nl, nl, nt, eps).ok()?;
             let (owned, ts) = self.tensors(p, &[&[ *lat_up ][..]])?;

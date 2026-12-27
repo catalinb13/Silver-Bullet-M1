@@ -1137,9 +1137,15 @@ impl<'a> NemoModel<'a> {
             let Some((_, _, Ffn::Moe { up_exps, down_exps, lat_up, .. })) = &l.ffn else { return false; };
             let (mut ups, mut downs, mut pairs) = (Vec::with_capacity(by_e.len()), Vec::with_capacity(by_e.len()), Vec::with_capacity(by_e.len()));
             let resident = |m: &Mat| m.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
+            let stage_dev = std::env::var_os("STRATA_NEMO_NO_DEV_STAGE").is_none();
             for (&e, uses) in &by_e {
-                let (up, dn) = (up_exps.expert_opt(e, cfg.n_expert, false), down_exps.expert_opt(e, cfg.n_expert, false));
-                if !resident(&up) || !resident(&dn) { return false; }
+                let (mut up, mut dn) = (up_exps.expert_opt(e, cfg.n_expert, false), down_exps.expert_opt(e, cfg.n_expert, false));
+                if !resident(&up) || !resident(&dn) {
+                    if !stage_dev { return false; }
+                    // Keep missing matrices for the bounded device staging path instead of abandoning the GPU job.
+                    if !resident(&up) { up = up.staged(); }
+                    if !resident(&dn) { dn = dn.staged(); }
+                }
                 ups.push(up);
                 downs.push(dn);
                 pairs.push(uses.iter().map(|&(t, j)| (t, j, sels[t][j].1)).collect());
