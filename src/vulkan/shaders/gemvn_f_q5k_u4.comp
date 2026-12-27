@@ -17,7 +17,13 @@ layout(local_size_x = FAST_WG) in;
 #ifdef F16_X
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+#ifdef ARGMAX
+layout(push_constant) uniform P { uint64_t w; H4 x; F32 y; uint rows; uint cols; uint xs; uint ys; uint nt; float sc; I32 o; } p;
+shared float sv[4u * 16u];
+shared int si[4u * 16u];
+#else
 layout(push_constant) uniform P { uint64_t w; H4 x; F32 y; uint rows; uint cols; uint xs; uint ys; uint nt; float sc; } p;
+#endif
 void dot4_f16(uint q, uint h, f16vec4 ds, f16vec4 dm, uint xv, uint xs4, inout float acc[MAX_M]) {
     // w stays f16 (the per-block scales are small), but the four-element dot is accumulated in f32:
     // dot(f16vec4, f16vec4) returns f16 and turns into inf/nan once a product passes 65504, which
@@ -82,6 +88,44 @@ void main() {
             }
         }
     }
+#ifdef ARGMAX
+    // Per-workgroup tile maxima for the four token rows. Rows are contiguous in the grid, so a
+    // workgroup's 16 rows form one tile; the final kernel reduces tiles with smaller-index tie-breaks.
+    [[unroll]] for (uint m = 0u; m < 4u; m++) {
+        float v = acc[m];
+        if (uint(LPR) >= 32u) v += subgroupShuffleXor(v, 16u);
+        if (uint(LPR) >= 16u) v += subgroupShuffleXor(v, 8u);
+        if (uint(LPR) >= 8u)  v += subgroupShuffleXor(v, 4u);
+        if (uint(LPR) >= 4u)  v += subgroupShuffleXor(v, 2u);
+        if (uint(LPR) >= 2u)  v += subgroupShuffleXor(v, 1u);
+        if (l_in_row == 0u) {
+            if (row < p.rows) {
+                sv[m * 16u + r_in_wg] = v * p.sc;
+                si[m * 16u + r_in_wg] = int(row);
+            } else {
+                sv[m * 16u + r_in_wg] = uintBitsToFloat(0xff800000u);
+                si[m * 16u + r_in_wg] = 0x7fffffff;
+            }
+        }
+    }
+    barrier();
+    if (tid < 4u) {
+        uint m = tid;
+        float bv = uintBitsToFloat(0xff800000u);
+        int bi = 0x7fffffff;
+        [[unroll]] for (uint rp = 0u; rp < 16u; rp++) {
+            float v = sv[m * 16u + rp];
+            int i = si[m * 16u + rp];
+            if (i != 0x7fffffff && !isnan(v)) {
+                if (bi == 0x7fffffff || v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+            }
+        }
+        uint tiles = (p.rows + 15u) / 16u;
+        uint dst = m * tiles + gl_WorkGroupID.x;
+        p.o.v[2u * dst] = bi == 0x7fffffff ? int(0xff800000u) : floatBitsToInt(bv);
+        p.o.v[2u * dst + 1u] = bi;
+    }
+#else
     [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
         float v = acc[m];
         if (uint(LPR) >= 32u) v += subgroupShuffleXor(v, 16u);
@@ -91,6 +135,7 @@ void main() {
         if (uint(LPR) >= 2u)  v += subgroupShuffleXor(v, 1u);
         if (l_in_row == 0u && row < p.rows && m < p.nt) p.y.v[m * p.ys + row] = v * p.sc;
     }
+#endif
 }
 #else
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };

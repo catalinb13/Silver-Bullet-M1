@@ -438,6 +438,13 @@ pub trait Backend: Send {
     /// y[t] = W x[t] for t < nt (1 to 4; x[t] at x + 4 * t * x_stride bytes, y[t] at y + 4 * t * y_stride); each
     /// weight block is read once for all nt.
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
+    /// Whether `gemvn_argmax` can fuse a four-row projection and exact per-row argmax.
+    fn gemvn_argmax_supported(&self, _w: &GpuTensor, _nt: usize) -> bool { false }
+    /// Fused four-row GEMV + exact argmax: write `[nt, 2]` (value bits, row index) pairs at `out`,
+    /// using `tile_pairs` as scratch (`[4, ceil(rows/16), 2]` i32s). Returns false when unsupported.
+    fn gemvn_argmax(&self, _w: &GpuTensor, _x: u64, _x_stride: usize, _tile_pairs: u64, _out: u64, _nt: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// `gemvn` that reads x pre-quantized by `quant_xq` at `xq` (0 = quantize x itself; float weights read x).
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
     /// `gemvq` of `a` into `ya` and of `b` into `yb` on the same x (columns alike; output rows `a.rows` / `b.rows` apart).
@@ -503,6 +510,26 @@ pub trait Backend: Send {
         let _ = soa;
         self.moe_gemv_unique_relu(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, lim)
     }
+    /// Build GPU expert-scheduler descriptor lists for a small verification batch (`np = nt * k` slots, `nt <= 4`).
+    /// `desc` is the scheduler scratch buffer: three bucket counts followed by 8-word descriptors.
+    fn nemo_sched_build(&self, _ids: u64, _desc: u64, _np: usize, _k: usize, _ne: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: scheduled MoE routing is not implemented", self.name())
+    }
+    /// Multi-use MoE GEMV over the scheduler's compacted 1-, 2- and 3/4-use expert lists. `x` has `slot / xg` input rows;
+    /// every slot writes its output row at `y + slot * rows * 4` bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_sched_gemv(&self, _ty: GgmlType, _rows: usize, _cols: usize, _w: u64, _stride: usize, _desc: u64, _np: usize,
+                       _x: u64, _x_stride: usize, _xg: usize, _y: u64, _lim: f32, _soa: bool) -> anyhow::Result<()> {
+        anyhow::bail!("{}: scheduled MoE GEMV is not implemented", self.name())
+    }
+    /// Build the scheduler and run one MoE layer's up and down expert GEMVs on the device (no host readback).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_sched_experts(&self, _up_ty: GgmlType, _up_rows: usize, _up_cols: usize, _up_w: u64, _up_stride: usize, _up_soa: bool,
+                          _dn_ty: GgmlType, _dn_rows: usize, _dn_cols: usize, _dn_w: u64, _dn_stride: usize, _dn_soa: bool,
+                          _ids: u64, _desc: u64, _np: usize, _k: usize, _ne: usize,
+                          _latent: u64, _act: u64, _proj: u64, _lim: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: scheduled MoE layer is not implemented", self.name())
+    }
     /// True when this backend can repack quantized weights into in-place matrix-level SoA layout.
     fn supports_soa(&self) -> bool { false }
     /// Repack `n_mats` contiguous matrices (`rows x cols`, `ty`, `stride` bytes each) from AoS `src` to matrix-level SoA `dst`.
@@ -511,7 +538,11 @@ pub trait Backend: Send {
         anyhow::bail!("{}: repack_soa not implemented", self.name())
     }
     /// Fused `memset + moe_combine + rms_norm` for single-token MoE (`nl <= 1024`).
-    fn nemo_moe_combine_norm(&self, _down: u64, _wts: u64, _rnorm: u64, _y: u64, _nl: usize, _k: usize, _eps: f32) -> anyhow::Result<()> {
+    fn nemo_moe_combine_norm(&self, down: u64, wts: u64, rnorm: u64, y: u64, nl: usize, k: usize, eps: f32) -> anyhow::Result<()> {
+        self.nemo_moe_combine_norm_batch(down, wts, rnorm, y, nl, k, eps, 1)
+    }
+    /// Token-major expert slots with identity routing indices and shared RMS weights.
+    fn nemo_moe_combine_norm_batch(&self, _down: u64, _wts: u64, _rnorm: u64, _y: u64, _nl: usize, _k: usize, _eps: f32, _nt: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_moe_combine_norm not implemented", self.name())
     }
     /// `moe_gemv` in about `blocks` thread blocks (more rows a warp): for weights read over PCIe (the host share),
@@ -607,6 +638,22 @@ pub trait Backend: Send {
     fn nemo_conv_chunk(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _nt: usize, _nn: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_conv_chunk not implemented", self.name())
     }
+    /// Four-token conv, state advance and rollback copies. False leaves all buffers untouched.
+    fn nemo_conv_verify4(&self, _buffers: [u64; 6], _ch: usize, _nn: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Restore the last three rows of [previous conv, accepted QKV] and
+    /// the accepted delta state. All destinations are disjoint within a batch.
+    fn nemo_restore_prefix(&self, src: [&Buf; 3], dst: [&Buf; 2], ch: usize, state_len: usize, accepted: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(accepted > 0, "empty verification prefix");
+        let [prev, qkv, snapshots] = src;
+        let [conv, state] = dst;
+        let row = 4 * ch;
+        let keep = 3usize.saturating_sub(accepted);
+        if keep != 0 { self.dtod(prev, accepted * row, conv, 0, keep * row)?; }
+        self.dtod(qkv, accepted.saturating_sub(3) * row, conv, keep * row, (3 - keep) * row)?;
+        self.dtod(snapshots, (accepted - 1) * 4 * state_len, state, 0, 4 * state_len)
+    }
     /// After `nemo_conv_chunk`: the conv state `st` becomes the last three rows of [state, qkv].
     fn nemo_conv_state(&self, _qkv: u64, _st: u64, _ch: usize, _nt: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_conv_state not implemented", self.name())
@@ -628,6 +675,13 @@ pub trait Backend: Send {
     /// (`n` floats each).
     fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
     fn nemo_read_batch(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_batch not implemented", self.name()) }
+    /// Compute independent attention and router readouts from the same three streams.
+    fn nemo_read_pair(&self, x: u64, reads: [[u64; 3]; 2], n: usize, eps: f32, nt: usize) -> anyhow::Result<()> {
+        self.batch(&mut || {
+            for [w, norm, o] in reads { self.nemo_read_batch(x, w, norm, o, n, eps, nt)?; }
+            Ok(())
+        })
+    }
     /// Same weighted stream readout as `nemo_read_batch`, but raw: no RMSNorm and no affine (`o = w . x`).
     fn nemo_read_raw(&self, _x: u64, _w: u64, _o: u64, _n: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read_raw not implemented", self.name()) }
     /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).

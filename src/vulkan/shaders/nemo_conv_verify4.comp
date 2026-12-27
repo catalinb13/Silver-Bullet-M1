@@ -1,0 +1,31 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 128) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 qkv; F32 state; F32 w; F32 y; F32 prev; F32 snap; uint ch; uint nn; } p;
+// Each invocation owns one channel through all four time steps.
+void main() {
+    uint c = gl_GlobalInvocationID.x, ch = p.ch;
+    float x[7];
+    if (c < ch) {
+        for (uint i = 0; i < 3; i++) {
+            x[i] = p.state.v[i * ch + c];
+            p.prev.v[i * ch + c] = x[i];
+        }
+        for (uint t = 0; t < 4; t++) {
+            x[t + 3] = p.qkv.v[t * ch + c];
+            p.snap.v[t * ch + c] = x[t + 3];
+        }
+        for (uint i = 0; i < 3; i++) p.state.v[i * ch + c] = x[i + 4];
+    }
+    for (uint t = 0; t < 4; t++) {
+        float v = 0.0;
+        if (c < ch) {
+            float acc = 0.0;
+            for (uint k = 0; k < 4; k++) acc += p.w.v[c * 4 + k] * x[t + k];
+            v = silu(acc);
+        }
+        if (gl_WorkGroupID.x < p.nn) v *= fdiv(1.0, sqrt_(block_sum(v * v) + 1e-6));
+        if (c < ch) p.y.v[t * ch + c] = v;
+    }
+}

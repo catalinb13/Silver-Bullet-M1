@@ -134,14 +134,18 @@ impl VkCtx {
         p
     }
     fn run_timed(&self, pipe: vk::Pipeline, pc: &[u8], gx: u32, gy: u32, iters: usize, reps: usize) -> f64 {
+        self.run_group(pipe, &[pc], gx, gy, iters, reps, false)
+    }
+
+    fn run_group(&self, pipe: vk::Pipeline, pcs: &[&[u8]], gx: u32, gy: u32, iters: usize, reps: usize, independent: bool) -> f64 {
         let cb = unsafe { self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)).unwrap()[0] };
         let fence = unsafe { self.dev.create_fence(&vk::FenceCreateInfo::default(), None).unwrap() };
         let record = |n: usize| {
             unsafe {
                 self.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).unwrap();
-                self.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
+                self.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
                 self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
-                self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, pcs[0]);
                 let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
                 let nobar = std::env::var_os("STRATA_SWEEP_NOBAR").is_some();
                 // `STRATA_SWEEP_BAR`: which barrier to time between the dispatches - 0 the backend's
@@ -164,7 +168,13 @@ impl VkCtx {
                     }
                 };
                 for i in 0..n {
-                    self.dev.cmd_dispatch(cb, gx, gy, 1);
+                    for (j, pc) in pcs.iter().enumerate() {
+                        if pcs.len() > 1 {
+                            self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
+                        }
+                        self.dev.cmd_dispatch(cb, gx, gy, 1);
+                        if !independent && j + 1 < pcs.len() { bar_cmd(cb); }
+                    }
                     if i + 1 < n && !nobar { bar_cmd(cb); }
                 }
                 self.dev.end_command_buffer(cb).unwrap();
@@ -235,6 +245,56 @@ fn main() {
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }
             }
         }
+        "verify4" => {
+            // Width-four independent Q6 projections. Stream a bank larger than cache,
+            // sharing activations but using disjoint weights and outputs per projection.
+            // verify4 <rows> <cols> <bank size> <iterations>
+            let [rows, cols, count, iters] = std::array::from_fn(|i| args[i + 2].parse::<usize>().unwrap());
+            assert!(rows > 0 && rows % 16 == 0 && cols > 0 && cols % 256 == 0 && count >= 2 && iters > 0);
+            assert!(std::env::var_os("STRATA_SWEEP_NOBAR").is_none());
+            let blocks = rows * (cols / 256);
+            let stride = blocks * 210;
+            let mut weights = make_bytes(stride * count, 999, 0, 0, false);
+            for matrix in weights.chunks_exact_mut(stride) {
+                for scale in matrix[208 * blocks..].chunks_exact_mut(2) {
+                    scale.copy_from_slice(&0x3000u16.to_le_bytes());
+                }
+            }
+            let wa = ctx.alloc_host(weights.len(), Some(&weights)).2;
+            drop(weights);
+            let x: Vec<u8> = (0..4 * cols).flat_map(|i|
+                half::f16::from_f32(((i % 17) as f32 - 8.0) / 16.0).to_le_bytes()).collect();
+            let xa = ctx.alloc_host(x.len(), Some(&x)).2;
+            let len = count * 4 * rows;
+            let (_, _, ya, yp) = ctx.alloc_host(len * 4, None);
+            assert!(!yp.is_null());
+            let pcs: Vec<_> = (0..count).map(|i| {
+                let mut pc = Vec::new();
+                push_u64(&mut pc, wa + (i * stride) as u64);
+                push_u64(&mut pc, xa);
+                push_u64(&mut pc, ya + (i * rows * 16) as u64);
+                for dim in [rows, cols, cols, rows, 4] { push_u32(&mut pc, dim as u32); }
+                push_f32(&mut pc, 1.0);
+                pc
+            }).collect();
+            let refs: Vec<_> = pcs.iter().map(Vec::as_slice).collect();
+            let pipe = ctx.load_pipe("src/vulkan/spv/gemvn_q6k_f16_m4_soa.spv", &[]);
+            let mut reference = Vec::new();
+            for independent in [false, true, true, false] {
+                unsafe { std::ptr::write_bytes(yp.cast::<u8>(), 0xff, len * 4); }
+                let dt = ctx.run_group(pipe, &refs, (rows / 16) as u32, 1, iters, 3, independent);
+                let out = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), len) };
+                assert!(out.iter().all(|v| v.is_finite()));
+                if reference.is_empty() {
+                    reference.extend(out.iter().map(|v| v.to_bits()));
+                } else {
+                    assert!(out.iter().map(|v| v.to_bits()).eq(reference.iter().copied()));
+                }
+                println!("independent={independent} bank={:.3} ms {:.1} GB/s checked={len}",
+                    dt * 1e3, (stride * count) as f64 / dt / 1e9);
+            }
+            unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+        }
         "gemvn" => {
             // gemvn <rows> <cols> <blk_bytes> <blk_elems> <nt> <iters> <f16x> <spv:rpw[:label]>...
             // SoA weight layout of gemvn_f_soa.comp (Q6_K: N*210, Q8_0: N*34 bytes, N = rows * cols/blk_elems);
@@ -247,31 +307,54 @@ fn main() {
             let iters: usize = args[7].parse().unwrap();
             let f16x: bool = args[8].parse::<usize>().unwrap() != 0;
             let wb = rows * (cols / be) * bb;
-            let wdata = make_bytes(wb, 999, bb, 0, bb == 17);
+            let mut wdata = make_bytes(wb, 999, bb, 0, bb == 17);
+            // SoA Q6_K and Q8_0 store all fp16 scales together at the end.
+            if matches!((bb, be), (210, 256) | (34, 32)) {
+                let scales = 2 * rows * (cols / be);
+                for d in wdata[wb - scales..].chunks_exact_mut(2) {
+                    d.copy_from_slice(&0x3000u16.to_le_bytes());
+                }
+            }
             let (_, _, wa, _) = ctx.alloc_host(wb, Some(&wdata));
+            // Exact in both precisions so the checksums can be compared.
+            let xdata: Vec<f32> = (0..nt * cols).map(|i| ((i % 17) as f32 - 8.0) / 16.0).collect();
             let xb = if f16x {
-                let n = nt * cols;
-                let data: Vec<u8> = vec![0x00u8, 0x3c].into_iter().cycle().take(n * 2).collect();
-                ctx.alloc_host(n * 2, Some(&data)).2
+                let data: Vec<u8> = xdata.iter().flat_map(|&x| half::f16::from_f32(x).to_le_bytes()).collect();
+                ctx.alloc_host(data.len(), Some(&data)).2
             } else {
-                let xdata: Vec<f32> = (0..nt * cols).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
                 ctx.alloc_host(nt * cols * 4, Some(unsafe { std::slice::from_raw_parts(xdata.as_ptr().cast(), nt * cols * 4) })).2
             };
-            let (_, _, ya, yp) = ctx.alloc_host(rows * 4, None);
+            let (_, _, ya, yp) = ctx.alloc_host(nt * rows * 4, None);
             let mut pc = vec![];
             push_u64(&mut pc, wa); push_u64(&mut pc, xb); push_u64(&mut pc, ya);
             push_u32(&mut pc, rows as u32); push_u32(&mut pc, cols as u32);
             push_u32(&mut pc, cols as u32); push_u32(&mut pc, rows as u32); push_u32(&mut pc, nt as u32);
             push_f32(&mut pc, 1.0);
+            // Check every element against the first pipeline outside the timed section.
+            let check = std::env::var("STRATA_SWEEP_EXACT").as_deref() == Ok("1");
+            let mut reference = Vec::new();
             for spec in &args[9..] {
                 let mut it = spec.split(':');
                 let spv = it.next().unwrap();
                 let rpw: u32 = it.next().unwrap().parse().unwrap();
                 let label = it.next().unwrap_or(spv);
+                if check {
+                    assert!(!yp.is_null());
+                    unsafe { std::ptr::write_bytes(yp.cast::<u8>(), 0xff, nt * rows * 4); }
+                }
                 let pipe = ctx.load_pipe(spv, &[]);
                 let dt = ctx.run_timed(pipe, &pc, (rows as u32).div_ceil(rpw), 1, iters, 3);
                 let sum: f64 = if yp.is_null() { 0.0 } else {
-                    let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), rows) };
+                    let y = unsafe { std::slice::from_raw_parts(yp.cast::<f32>(), nt * rows) };
+                    if check {
+                        assert!(y.iter().all(|v| v.is_finite()));
+                        if reference.is_empty() {
+                            reference.extend(y.iter().map(|v| v.to_bits()));
+                        } else {
+                            assert!(y.iter().map(|v| v.to_bits()).eq(reference.iter().copied()),
+                                "output differs from reference for {label}");
+                        }
+                    }
                     y.iter().map(|&v| v as f64).sum()
                 };
                 println!("{label:32} {:6.1} us ({:5.1} GB/s w) sum={sum:.3}", dt * 1e6, wb as f64 / dt / 1e9);

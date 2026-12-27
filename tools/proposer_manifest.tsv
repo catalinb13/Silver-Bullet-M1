@@ -1,0 +1,71 @@
+# split	doc_id	kind	target	offset	prefix_len	gen_len
+# Documents are split (fit / val / eval) before sampling windows; no doc_id appears in more than one split.
+# `file` tokenizes the repo file with BOS; `prompt` uses the escaped text as a raw task prompt.
+fit	benchmarks_md	file	docs/BENCHMARKS.md	0	192	64
+fit	benchmarks_md	file	docs/BENCHMARKS.md	0	448	64
+fit	models_md	file	docs/MODELS.md	0	192	64
+fit	models_md	file	docs/MODELS.md	0	448	64
+fit	usage_md	file	docs/USAGE.md	0	192	64
+fit	usage_md	file	docs/USAGE.md	0	448	64
+fit	hosting_md	file	docs/HOSTING.md	0	192	64
+fit	nemo_status_md	file	docs/NEMOCHONK_STATUS.md	0	192	64
+fit	nemo_status_md	file	docs/NEMOCHONK_STATUS.md	0	448	64
+fit	dc_nvidia_md	file	docs/datacenter-nvidia-results.md	0	256	64
+fit	amd_md	file	docs/AMD.md	0	128	64
+fit	calibration_md	file	docs/CALIBRATION.md	0	128	64
+fit	deepseek_l40s_md	file	docs/DEEPSEEK_L40S.md	0	128	64
+fit	lora_md	file	docs/LORA.md	0	128	64
+fit	rpc_md	file	docs/RPC.md	0	128	64
+fit	supported_gpus_md	file	docs/SUPPORTED_GPUS.md	0	128	64
+fit	vision_md	file	docs/VISION.md	0	128	64
+fit	m2_md	file	docs/m2-results.md	0	96	64
+fit	m4_md	file	docs/m4-results.md	0	96	64
+fit	m6_md	file	docs/m6-results.md	0	96	64
+fit	comparing_md	file	docs/COMPARING.md	0	128	64
+fit	consistency_py	file	tools/consistency.py	0	192	64
+fit	consistency_py	file	tools/consistency.py	0	384	64
+fit	convert_eagle3_py	file	tools/convert_eagle3_to_gguf.py	0	192	64
+fit	gen_chat_fixtures_py	file	tools/gen_chat_fixtures.py	0	192	64
+fit	kld_compare_py	file	tools/kld_compare.py	0	128	64
+fit	nemo_replay_py	file	tools/nemo_replay.py	0	128	64
+fit	parity_py	file	tools/parity.py	0	128	64
+fit	requant_mtp_py	file	tools/requant_mtp_q4_0.py	0	192	64
+fit	ncu_summary_py	file	tools/ncu_summary.py	0	128	64
+fit	test_kld_compare_py	file	tools/test_kld_compare.py	0	128	64
+fit	dflash_budget_py	file	tools/dflash_budget.py	0	128	64
+fit	dflash_rs	file	src/nemochonk/dflash.rs	0	192	64
+fit	dflash_rs	file	src/nemochonk/dflash.rs	0	384	64
+fit	nemo_mod_rs	file	src/nemochonk/mod.rs	0	192	64
+fit	nemo_dev_rs	file	src/nemochonk/dev.rs	0	192	64
+fit	chat_rs	file	src/nemochonk/chat.rs	0	192	64
+fit	sched_comp	file	src/vulkan/shaders/nemo_moe_sched.comp	0	64	64
+fit	moe_gemv_sched_comp	file	src/vulkan/shaders/moe_gemv_sched.comp	0	128	64
+fit	gemv_fast_comp	file	src/vulkan/shaders/gemv_f_fast.comp	0	128	64
+fit	topk_rows_comp	file	src/vulkan/shaders/topk_rows.comp	0	96	64
+fit	task_verify	prompt	Explain why speculative decoding must verify every drafted token.	0	0	64
+fit	task_bits	prompt	Write a Python function that returns the highest set bit of a positive integer.	0	0	64
+fit	task_moe	prompt	List five ways to reduce memory traffic in a GPU MoE kernel.	0	0	64
+fit	task_france	prompt	The capital of France is	0	0	64
+fit	task_quant	prompt	Explain the difference between Q8_0 and Q6_K block layouts in one paragraph.	0	0	64
+fit	task_rope	prompt	Summarize why rotary position embeddings encode relative position.	0	0	64
+val	intel_arc_md	file	docs/INTEL_ARC.md	0	128	64
+val	docs_readme_md	file	docs/README.md	0	128	64
+val	dflash_ranks_py	file	tools/dflash_ranks.py	0	128	64
+val	loadtest_py	file	tools/loadtest.py	0	128	64
+val	nemo_read_batch_comp	file	src/vulkan/shaders/nemo_read_batch.comp	0	64	64
+val	task_val1	prompt	Describe the tradeoff between a larger draft model and lower draft latency.	0	0	64
+val	task_val2	prompt	Write a Rust function that checks whether a slice is sorted.	0	0	64
+val	task_val3	prompt	Give three reasons a cached KV state can become stale in a speculative decoder.	0	0	64
+eval	arch_md	file	docs/NEMOCHONK_ARCHITECTURE.md	0	192	64
+eval	root_readme_md	file	README.md	0	192	64
+eval	hip_md	file	docs/HIP.md	0	192	64
+eval	dflash_coverage_py	file	tools/dflash_coverage.py	0	128	64
+eval	make_prompts_py	file	tools/make_prompts.py	0	128	64
+eval	forward_rs	file	src/nemochonk/forward.rs	0	192	64
+eval	ops_rs	file	src/ops.rs	0	192	64
+eval	task_bisect	prompt	Write a short Rust function that binary-searches a sorted slice.	0	0	64
+eval	task_rnn	prompt	Summarize the difference between a recurrent neural network and a transformer.	0	0	64
+eval	task_merge	prompt	Write a Python function that merges two sorted lists.	0	0	64
+eval	task_selector	prompt	Explain how a candidate selector picks among a short list of draft tokens.	0	0	64
+eval	task_bpe	prompt	Explain how a byte-level BPE tokenizer handles an unknown Unicode character.	0	0	64
+eval	task_quant_mem	prompt	Explain how minimizing duplicated expert fetches lowers verification cost.	0	0	64

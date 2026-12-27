@@ -7,6 +7,7 @@ glslc=${GLSLC:-glslc}
 cd "$(dirname "$0")/../src/vulkan/shaders"
 out=${1:-../spv}
 mkdir -p "$out"
+"$glslc" --target-env=vulkan1.3 -O -DPAIRED=1 -o "$out/nemo_read_pair.spv" nemo_read_batch.comp
 for f in *.comp; do "$glslc" --target-env=vulkan1.3 -O -o "$out/${f%.comp}.spv" "$f"; done
 # The kernels that use `double` again without it (`-DNO_FP64`, see common.glsl), for devices without shaderFloat64.
 for n in attn_merge ink_clip kv_store norm_gate qsa_pool quant_q8 quant_xq rms_norm rope_neox situ_q vit_rope; do
@@ -96,6 +97,21 @@ done
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=4 -DMAX_M=2 -o "$out/moe_gemv_u2_mxfp4_soa.spv" moe_gemv_um_mxfp4_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=2 -o "$out/moe_gemv_u2_mxfp4_dn_soa.spv" moe_gemv_um_mxfp4_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=64 -DLPR=4 -DMAX_M=4 -o "$out/moe_gemv_u4_mxfp4_soa.spv" moe_gemv_um_mxfp4_soa.comp
+# GPU expert scheduler and descriptor-driven multi-use verify GEMVs (1-, 2- and 3/4-use lists).
+# moe_gemv_sched.spv is the IQ3_S 1-use variant (defaults).
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=21 -DFAST_WG=64 -DFAST_ROWS=2 -DMAX_M=2 -o "$out/moe_gemv_sched_iq3s_m2.spv" moe_gemv_sched.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=21 -DFAST_WG=64 -DFAST_ROWS=2 -DMAX_M=4 -o "$out/moe_gemv_sched_iq3s_m4.spv" moe_gemv_sched.comp
+for m in 1 2 4; do
+    "$glslc" --target-env=vulkan1.3 -O -DFAST_T=18 -DFAST_WG=64 -DFAST_ROWS=4 -DMAX_M=$m -o "$out/moe_gemv_sched_iq3xxs_m${m}.spv" moe_gemv_sched.comp
+    "$glslc" --target-env=vulkan1.3 -O -DAOS_W=1 -DFAST_T=21 -DFAST_WG=64 -DFAST_ROWS=2 -DMAX_M=$m -o "$out/moe_gemv_sched_iq3s_aos_m${m}.spv" moe_gemv_sched.comp
+    "$glslc" --target-env=vulkan1.3 -O -DAOS_W=1 -DFAST_T=18 -DFAST_WG=64 -DFAST_ROWS=2 -DMAX_M=$m -o "$out/moe_gemv_sched_iq3xxs_aos_m${m}.spv" moe_gemv_sched.comp
+    "$glslc" --target-env=vulkan1.3 -O -DFAST_T=39 -DFAST_WG=64 -DLPR=4 -DMAX_M=$m -o "$out/moe_gemv_sched_mxfp4_m${m}.spv" moe_gemv_sched.comp
+done
+# Multi-use MXFP4 down keeps LPR=8 for direct parity but uses 64-thread workgroups for occupancy; the 1-use bucket keeps 256.
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=39 -DFAST_WG=256 -DLPR=8 -DMAX_M=1 -o "$out/moe_gemv_sched_mxfp4_dn_m1.spv" moe_gemv_sched.comp
+for m in 2 4; do
+    "$glslc" --target-env=vulkan1.3 -O -DFAST_T=39 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/moe_gemv_sched_mxfp4_dn_m${m}.spv" moe_gemv_sched.comp
+done
 "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DFAST_WG=64 -DFAST_ROWS=4 -DMAX_M=4 -o "$out/moe_gemv_u4_mxfp4_dn_soa.spv" moe_gemv_tiles_mxfp4.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=4 -o "$out/gemv_f_q5k_u4.spv" gemv_f_q5k_u4.comp
 for spec in "iq3s 21 64 2" "iq3xxs 18 64 2"; do
@@ -130,6 +146,7 @@ done
 # Few-row Q8_0 m4 GEMVs: the default LPR=8 puts only rows*8 threads on the GPU, so a 768x3072 latent projection
 # runs 48 WGs at 69 GB/s and a 256-row attn_k/v 16 WGs at 25 GB/s. LPR=32 (4 rows per workgroup) and LPR=16 with
 # a 256-thread workgroup fill the waves for rows <= 768 and rows <= 2048.
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=32 -DMAX_M=2 -o "$out/gemvn_q8_l32_m2_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=32 -DMAX_M=4 -o "$out/gemvn_q8_l32_m4_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=256 -DLPR=16 -DMAX_M=4 -o "$out/gemvn_q8_l16_m4_soa.spv" gemvn_f_soa.comp
 # Few-row F32/BF16 m4 GEMVs (routers, ssm_alpha/beta): one workgroup per row or two needs more lanes per
@@ -138,6 +155,8 @@ done
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=32 -DMAX_M=4 -o "$out/gemvn_bf16_l32_m4.spv" gemvn_f_soa.comp
 # F16-activation multi-row GEMVs (1.5-2.1x faster on Q5_K/Q6_K/Q8_0 small-batch verify and DFlash2 drafting).
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=4 -o "$out/gemvn_q6k_f16_m4_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=2 -o "$out/gemvn_q5k_f16_m2.spv" gemvn_f_q5k_u4.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=4 -o "$out/gemvn_q5k_f16_m4.spv" gemvn_f_q5k_u4.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DARGMAX=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=4 -o "$out/gemvn_q5k_f16_m4_argmax.spv" gemvn_f_q5k_u4.comp
 # NemoChonk GDN scan with per-token state snapshots for speculative verify rollback.
 "$glslc" --target-env=vulkan1.3 -O -DSNAP_STATE=1 -o "$out/nemo_gdp_scan_snap.spv" nemo_gdp_scan.comp

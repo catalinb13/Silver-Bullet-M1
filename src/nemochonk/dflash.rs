@@ -48,6 +48,7 @@ struct DfSelector<'a> {
 pub struct NemoDFlash<'a> {
     pub block_size: usize,
     pub mask_token_id: u32,
+    mask_proxy: Option<Vec<f32>>,
     pub target_layers: Vec<usize>,
     pub kv_cap: usize,
     pub pos: usize,
@@ -105,6 +106,37 @@ fn load_dev<'a>(g: &'a Gguf, d: &mut Dev, name: &str) -> Result<Mat<'a>> {
 
 fn up_f32(d: &Dev, v: &[f32], name: &str) -> Result<Buf> {
     d.small_f32(v).with_context(|| format!("dflash: failed to upload f32 vector {name}"))
+}
+
+// A tiny reserved-token embedding can underflow every fp16 Q6_K scale.
+// The signed zero still encodes the orientation of each block. Recover an
+// approximate direction with unit block magnitudes and normalize globally.
+fn mask_direction(row: &[u8], cols: usize) -> Option<Vec<f32>> {
+    if cols == 0 || cols % 256 != 0 || row.len() != cols / 256 * 210 { return None; }
+    let mut raw = row.to_vec();
+    for block in raw.chunks_exact_mut(210) {
+        if block[208] != 0 || block[209] & 127 != 0 { return None; }
+        block[209] |= 0x3c; // fp16 +0/-0 -> +1/-1
+    }
+    let mut v = vec![0f32; cols];
+    crate::quant::dequant_row(GgmlType::Q6K, &raw, &mut v);
+    let rms = (v.iter().map(|x| x*x).sum::<f32>() / cols as f32).sqrt();
+    if rms == 0.0 { return None; }
+    for x in &mut v { *x /= rms; }
+    Some(v)
+}
+
+#[test]
+fn signed_zero_mask_direction() {
+    let mut row = vec![0u8; 420];
+    for block in row.chunks_exact_mut(210) { block[192..208].fill(1); }
+    row[419] = 128;
+    let v = mask_direction(&row, 512).unwrap();
+    assert!(v[..256].iter().all(|&x| x == -1.0));
+    assert!(v[256..].iter().all(|&x| x == 1.0));
+    row[208] = 1;
+    assert!(mask_direction(&row, 512).is_none());
+    assert!(mask_direction(&[0; 210], 256).is_none());
 }
 
 impl<'a> NemoDFlash<'a> {
@@ -236,13 +268,38 @@ impl<'a> NemoDFlash<'a> {
             n_layer
         );
         Ok(Self {
-            block_size, mask_token_id, target_layers, kv_cap, pos: 0,
+            block_size, mask_token_id, mask_proxy: None, target_layers, kv_cap, pos: 0,
             n_embd, n_ff, n_head, n_head_kv, head_dim, eps, rope_theta,
             conv_k, conv_gs, swa_window, fc, hidden_norm, out_norm, layers, selector,
             x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, tq, max_commit,
             no_selector: std::env::var_os("STRATA_DFLASH_NO_SELECTOR").is_some(),
             qdq: std::env::var_os("STRATA_DFLASH_NO_FP8_QDQ").is_none(),
         })
+    }
+
+    pub fn configure_mask(&mut self, target: &Gguf, rms: f32) -> Result<()> {
+        self.mask_proxy = None;
+        if rms == 0.0 { return Ok(()); }
+        ensure!(rms.is_finite() && rms > 0.0 && rms <= 0.001, "invalid draft mask RMS");
+        let mat = Mat::load_host(target, "token_embd.weight")?;
+        ensure!(mat.cols == self.n_embd && (self.mask_token_id as usize) < mat.rows,
+            "incompatible target embedding shape");
+        if mat.ty == GgmlType::Q6K {
+            let rb = mat.ty.row_bytes(mat.cols as u64);
+            let off = self.mask_token_id as usize * rb;
+            if let Some(mut v) = mask_direction(&mat.data[off..off+rb], mat.cols) {
+                for x in &mut v { *x *= rms; }
+                self.mask_proxy = Some(v);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn configure_mask_env(&mut self, target: &Gguf) -> Result<()> {
+        if let Ok(value) = std::env::var("STRATA_DFLASH_MASK_RMS") {
+            self.configure_mask(target, value.parse()?)?;
+        }
+        Ok(())
     }
 
     pub fn reset(&mut self) { self.pos = 0; }
@@ -313,7 +370,11 @@ impl<'a> NemoDFlash<'a> {
         let mut x_host = vec![0f32; b_len * ne];
         embed_fn(anchor, &mut x_host[..ne]);
         let mut mask_emb = vec![0f32; ne];
-        embed_fn(self.mask_token_id, &mut mask_emb);
+        if let Some(proxy) = self.mask_proxy.as_ref().filter(|_| smp.temp <= 0.0) {
+            mask_emb.copy_from_slice(proxy);
+        } else {
+            embed_fn(self.mask_token_id, &mut mask_emb);
+        }
         for t in 1..b_len {
             x_host[t * ne..(t + 1) * ne].copy_from_slice(&mask_emb);
         }
@@ -407,6 +468,12 @@ impl<'a> NemoDFlash<'a> {
     ) -> Result<(Vec<u32>, Vec<Vec<(usize, f32)>>)> {
         let rank = sel.rank;
         let rb = sel.pred_ty.row_bytes(rank as u64);
+        let sb = sel.succ_ty.row_bytes(rank as u64);
+        // Greedy proposals only. The target still verifies each selected token.
+        let gain = if smp.temp <= 0.0 {
+            std::env::var("STRATA_DFLASH_SELECTOR_GAIN").ok()
+                .and_then(|v| v.parse::<f32>().ok()).filter(|v| (0.0..=4.0).contains(v)).unwrap_or(1.0)
+        } else { 1.0 };
         let mut pred = anchor;
         let mut pred_vec = vec![0f32; rank];
         let mut succ_vec = vec![0f32; rank];
@@ -427,17 +494,23 @@ impl<'a> NemoDFlash<'a> {
             let mut best_i = 0usize;
             let mut best_s = f32::NEG_INFINITY;
             for (j, &(idx, u)) in cands.iter().enumerate() {
-                let soff = idx as usize * rb;
-                if soff + rb <= sel.succ_data.len() {
-                    crate::quant::dequant_row(sel.succ_ty, &sel.succ_data[soff..soff + rb], &mut succ_vec);
+                let soff = idx as usize * sb;
+                if soff + sb <= sel.succ_data.len() {
+                    crate::quant::dequant_row(sel.succ_ty, &sel.succ_data[soff..soff + sb], &mut succ_vec);
                 } else {
                     succ_vec.fill(0.0);
                 }
                 let mut dot = 0.0f32;
                 for r in 0..rank { dot += q_vec[r] * succ_vec[r]; }
-                let s = u + dot;
+                let s = u + gain * dot;
                 scores[j] = s;
                 if s > best_s { best_s = s; best_i = j; }
+            }
+            if std::env::var_os("STRATA_DFLASH_RANKS").is_some() && smp.temp <= 0.0 {
+                let mut order: Vec<_> = (0..k_top).collect();
+                order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                let ids: Vec<_> = order.iter().map(|&i| cands[i].0).collect();
+                eprintln!("df_rank pos={pos} raw={} ids={ids:?}", cands[0].0);
             }
             if smp.temp <= 0.0 {
                 pred = cands[best_i].0;

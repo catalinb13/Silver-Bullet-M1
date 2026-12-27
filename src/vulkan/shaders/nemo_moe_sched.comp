@@ -1,0 +1,77 @@
+#version 460
+#pragma use_vulkan_memory_model
+// GPU-only expert scheduler for small verification batches (up to 4 tokens).
+// One workgroup builds a 512-entry expert-to-token bit mask and inverse slot
+// map, then compacts active experts by popcount into 1-, 2- and 3/4-use
+// descriptor lists. The following multi-use GEMV kernels read `desc`.
+//
+// desc layout (u32 words):
+//   0..2: active count of each bucket (1-use, 2-use, 3/4-use)
+//   3:    reserved
+//   4..12: three up-side VkDispatchIndirectCommand structs (or written by nemo_sched_cmds)
+//   13..21: three down-side VkDispatchIndirectCommand structs
+//   24 + i*8: expert id, use count, slot[4], reserved[2]
+// Bucket capacities are np, np/2 and np/3, with bases 0, np and np + np/2.
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P {
+    I32 ids; U32 desc; uint np; uint k; uint ne;
+    uint xu0; uint xu1; uint xu2; uint xd0; uint xd1; uint xd2;
+} p;
+
+shared uint smask[512];
+shared uint scnt[512];
+shared uint sinv[2048];
+shared uint sb[3];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint ne = min(p.ne, 512u);
+    for (uint e = tid; e < ne; e += 256u) {
+        smask[e] = 0u;
+        scnt[e] = 0u;
+    }
+    if (tid < 3u) sb[tid] = 0u;
+    barrier();
+
+    for (uint s = tid; s < p.np; s += 256u) {
+        int ei = p.ids.v[s];
+        if (ei < 0 || uint(ei) >= ne) continue;
+        uint e = uint(ei), t = s / p.k;
+        atomicOr(smask[e], 1u << t);
+        uint pos = atomicAdd(scnt[e], 1u);
+        if (pos < 4u) sinv[e * 4u + pos] = s;
+    }
+    barrier();
+
+    uint cap1 = p.np, cap2 = p.np / 2u, cap34 = p.np / 3u;
+    uint base2 = cap1, base34 = cap1 + cap2;
+    for (uint e = tid; e < ne; e += 256u) {
+        uint u = bitCount(smask[e]);
+        if (u == 0u || u > 4u) continue;
+        uint bucket = u == 1u ? 0u : u == 2u ? 1u : 2u;
+        uint base = bucket == 0u ? 0u : bucket == 1u ? base2 : base34;
+        uint cap = bucket == 0u ? cap1 : bucket == 1u ? cap2 : cap34;
+        uint idx = atomicAdd(sb[bucket], 1u);
+        if (idx >= cap) continue;
+        uint dw = 24u + (base + idx) * 8u;
+        p.desc.v[dw] = e;
+        p.desc.v[dw + 1u] = u;
+        [[unroll]] for (uint m = 0u; m < 4u; m++)
+            p.desc.v[dw + 2u + m] = m < u ? sinv[e * 4u + m] : sinv[e * 4u];
+    }
+    barrier();
+    if (tid == 0u) {
+        if (p.xu0 != 0u || p.xu1 != 0u || p.xu2 != 0u) {
+            p.desc.v[4] = p.xu0;  p.desc.v[5] = sb[0]; p.desc.v[6] = 1u;
+            p.desc.v[7] = p.xu1;  p.desc.v[8] = sb[1]; p.desc.v[9] = 1u;
+            p.desc.v[10] = p.xu2; p.desc.v[11] = sb[2]; p.desc.v[12] = 1u;
+        }
+        if (p.xd0 != 0u || p.xd1 != 0u || p.xd2 != 0u) {
+            p.desc.v[13] = p.xd0; p.desc.v[14] = sb[0]; p.desc.v[15] = 1u;
+            p.desc.v[16] = p.xd1; p.desc.v[17] = sb[1]; p.desc.v[18] = 1u;
+            p.desc.v[19] = p.xd2; p.desc.v[20] = sb[2]; p.desc.v[21] = 1u;
+        }
+    }
+    if (tid < 3u) p.desc.v[tid] = sb[tid];
+}

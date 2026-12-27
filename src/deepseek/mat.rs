@@ -9,6 +9,10 @@ use std::sync::{LazyLock, Mutex};
 /// STRATA_DS_BACKEND (cuda or vulkan; unset: CUDA if it loads, else Vulkan) and STRATA_DS_DEVICES (such as 0,1) pick the GPUs; with several,
 /// the weights fill them in order and the expert budget is divided in proportion to free VRAM.
 pub(crate) mod dev {
+    thread_local! {
+        pub(crate) static REPLAY_FUSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        pub(crate) static REPLAY_CONV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
     mod prefill_chain { include!("prefill_chain.rs"); }
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
@@ -132,6 +136,12 @@ pub(crate) mod dev {
         pub fn conv_buf(&self) -> &Buf { &self.conv }
         pub fn state_buf(&self) -> &Buf { &self.state }
     }
+    pub enum NemoRoutes {
+        Host(Vec<i32>, Vec<f32>),
+        Device { ids: u64, wts: u64, inv: u64, sched: u64 },
+    }
+    pub type NemoJob = (NemoRoutes, u64, u64, [u64; 3]);
+
     #[derive(Default)]
     pub struct Dev {
         pub(crate) parts: Vec<Part>,
@@ -2676,25 +2686,37 @@ pub(crate) mod dev {
             Some(())
         }
         /// Device prefill MoE stage 1: projections from device addresses `xr`, `xc`, then `nemo_route`; returns the
-        /// host ids and weights (only `2*nt*k` values) plus device addresses for the latent, shared and stage-2 buffers.
+        /// device slots or host ids and weights plus device addresses for the latent, shared and stage-2 buffers.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_moe_chunk_proj_route_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64,
-                                              nt: usize, lim: f32, bias: u64, k: usize, norm: bool, scale: f32, nf: usize) -> Option<(Vec<i32>, Vec<f32>, u64, u64, [u64; 3])> {
+                                              nt: usize, lim: f32, bias: u64, k: usize, norm: bool, scale: f32, nf: usize,
+                                              direct: Option<(&Mat, &Mat)>) -> Option<NemoJob> {
             let p = self.parts.first()?;
             let all = [*gate, *lat, *up_sh, *down_sh];
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (ne, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
             if nt == 0 || k == 0 || k > 32 || bias == 0 || lat.cols != gate.cols || up_sh.cols != gate.cols || down_sh.cols != nu { return None; }
             let np = nt * k;
-            let words = [nt * ne, nt * nl, nt * nu, nt * nd, np, np, np, nt * nl, np * nf, np * nl];
+            // GPU expert scheduler: bucket counts, 6 indirect commands (up/down), then 8-word descriptors.
+            let sched_words = 24 + (np + np / 2 + np / 3) * 8;
+            // Keep the expert activations 16-byte aligned even for odd
+            // verification widths (10 slots/token). Pad after the inverse
+            // map so the host fallback can still read ids and weights together.
+            // Restrict to explicit direct verification experiments while
+            // comparing the fast path against the previous host fallback.
+            let inv_words = if np % 4 != 0 && direct.is_some()
+                && std::env::var_os("STRATA_NEMO_ALIGN_EXPERTS").is_some() {
+                (3 * np).next_multiple_of(4) - 2 * np
+            } else { np };
+            let words = [nt * ne, nt * nl, nt * nu, nt * nd, np, np, inv_words, nt * nl, np * nf, np * nl, sched_words];
             let total: usize = words.iter().sum();
             let mut sc = self.nemo_scratch.lock().unwrap();
             if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
             let base = sc.as_ref()?.addr();
-            let mut at = [0u64; 10];
+            let mut at = [0u64; 11];
             let mut off = 0u64;
             for (i, w) in words.iter().enumerate() { at[i] = base + 4 * off; off += *w as u64; }
-            let [lg, latent, upact, shared, ids, wts, inv, combined, act_exp, down_exp] = at;
+            let [lg, latent, upact, shared, ids, wts, inv, combined, act_exp, down_exp, sched] = at;
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
             p.be.batch(&mut || {
                 p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0)?;
@@ -2708,12 +2730,61 @@ pub(crate) mod dev {
                 Ok(())
             }).ok()?;
             p.be.gemm_dense(&ts[3], nt, upact, nu, shared, nd, 0).ok()?;
+            // Small batches can consume the router's token-major slots directly.
+            // Only bulk-resident experts have a common base and stride.
+            if let Some((up, down)) = direct
+                && self.parts.len() == 1 && p.be.supports_soa()
+                && matches!(up.ty, GgmlType::MXFP4 | GgmlType::IQ3S | GgmlType::IQ3XXS)
+                && matches!(down.ty, GgmlType::MXFP4 | GgmlType::IQ3S | GgmlType::IQ3XXS)
+                && [up, down].iter().all(|m| m.scale == 1.0 && p.be.fast_float_gemv(m.ty)
+                    && self.nemo_bulk.contains_key(&(m.data.as_ptr() as usize)))
+                && up.cols == nl && down.cols == nf && up.rows == ne * nf && down.rows == ne * nl {
+                return Some((NemoRoutes::Device { ids, wts, inv, sched }, latent, shared, [combined, act_exp, down_exp]));
+            }
             let v = p.be.get::<u32>(sc.as_ref()?, (ids - base) as usize / 4, 2 * np).ok()?;
             drop(owned);
             let ids_out: Vec<i32> = v[..np].iter().map(|&x| x as i32).collect();
             let wts_out: Vec<f32> = v[np..].iter().map(|&x| f32::from_bits(x)).collect();
             drop(sc);
-            Some((ids_out, wts_out, latent, shared, [combined, act_exp, down_exp]))
+            Some((NemoRoutes::Host(ids_out, wts_out), latent, shared, [combined, act_exp, down_exp]))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn nemo_direct_experts(&self, up: &Mat, down: &Mat, lat_up: &Mat, nt: usize, k: usize,
+            ids: u64, wts: u64, inv: u64, sched: u64, latent: u64, shared: u64, bufs: [u64; 3], rnorm: u64,
+            out: u64, lim: f32, eps: f32) -> Option<()> {
+            let p = self.parts.first()?;
+            let (_, uw, us, uso) = self.nemo_bulk.get(&(up.data.as_ptr() as usize))?;
+            let (_, dw, ds, dso) = self.nemo_bulk.get(&(down.data.as_ptr() as usize))?;
+            let [combined, act, proj] = bufs;
+            let (nl, nf, np) = (up.cols, down.cols, nt * k);
+            let mut scheduled = false;
+            // First build covers the four-position verifier; scheduled GEMVs read SoA MXFP4 and either IQ3 layout.
+            let sched_ty = |ty: GgmlType, soa: bool| matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) || (ty == GgmlType::MXFP4 && soa);
+            if sched != 0 && nt == 4 && sched_ty(up.ty, *uso) && sched_ty(down.ty, *dso)
+                && std::env::var_os("STRATA_NEMO_SCHED_VERIFY").is_some()
+            {
+                let ne = up.rows / nf;
+                scheduled = p.be.nemo_sched_experts(up.ty, nf, nl, *uw, *us, *uso, down.ty, nl, nf, *dw, *ds, *dso,
+                    ids, sched, np, k, ne, latent, act, proj, lim).is_ok();
+            }
+            if !scheduled {
+                // Each token shares one latent across k slots. Down reads one activation per slot.
+                p.be.moe_gemv_unique_relu_soa(up.ty, nf, nl, *uw, *us, ids, np, latent, nl, k, act, lim, *uso).ok()?;
+                p.be.moe_gemv_unique_soa(down.ty, nl, nf, *dw, *ds, ids, np, act, nf, 1, proj, None, 0, *dso).ok()?;
+            }
+            // Fusion can change rounding near greedy ties. Keep verification opt-in.
+            if nl <= 1024 && REPLAY_FUSE.get().unwrap_or_else(|| std::env::var("STRATA_NEMO_FUSE_VERIFY").as_deref() == Ok("1")) {
+                p.be.nemo_moe_combine_norm_batch(proj, wts, rnorm, latent, nl, k, eps, nt).ok()?;
+            } else {
+                p.be.memset(&Buf::new(combined, 4 * nt * nl, p.x.clone())).ok()?;
+                p.be.moe_combine_seq(combined, proj, wts, inv, k, 0, 0, nl, nt).ok()?;
+                p.be.rms_norm(combined, nl, rnorm, latent, nl, nl, nt, eps).ok()?;
+            }
+            let (_owned, ts) = self.tensors(p, &[&[*lat_up][..]])?;
+            p.be.gemm_dense(&ts[0], nt, latent, nl, out, lat_up.rows, 0).ok()?;
+            p.be.add(out, shared, nt * lat_up.rows).ok()?;
+            Some(())
         }
         /// Device prefill MoE stage 2: grouped expert GEMMs on the device latent `x`, combine into `combined`, then
         /// RMSNorm, `lat_up` and the shared-expert add into `out`. `pairs[i]` are the token uses of `ups[i]`.
@@ -2879,18 +2950,26 @@ pub(crate) mod dev {
                 }
                 Ok(())
             }).ok()?;
-            // The conv step and the rollback snapshots all only read `qkv` and the pre-step conv state (the conv state
-            // update runs after them), so they share one batch instead of three barriers. The scan pair stays out of
-            // batches: its norm reads the scan's output.
-            p.be.batch(&mut || {
-                p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r))?;
-                if let Some((prev_conv, snap_qkv, _)) = snap {
-                    p.be.dtod(&g.conv, 0, prev_conv, 0, 4 * 3 * ch)?;
-                    p.be.dtod(sc_buf, 0, snap_qkv, 0, 4 * nt * ch)?;
-                }
-                Ok(())
-            }).ok()?;
-            p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+            let fused = if nt == 4 && let Some((prev, saved, _)) = snap
+                && REPLAY_CONV.get().unwrap_or_else(|| std::env::var_os("STRATA_NEMO_CONV4").is_some())
+            {
+                p.be.nemo_conv_verify4([qkv, g.conv.addr(), g.conv_w.addr(), mixed, prev.addr(), saved.addr()],
+                    ch, h * (1 + r)).ok()?
+            } else { false };
+            if !fused {
+                // The conv step and the rollback snapshots all only read `qkv` and the pre-step conv state (the conv state
+                // update runs after them), so they share one batch instead of three barriers. The scan pair stays out of
+                // batches: its norm reads the scan's output.
+                p.be.batch(&mut || {
+                    p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r))?;
+                    if let Some((prev_conv, snap_qkv, _)) = snap {
+                        p.be.dtod(&g.conv, 0, prev_conv, 0, 4 * 3 * ch)?;
+                        p.be.dtod(sc_buf, 0, snap_qkv, 0, 4 * nt * ch)?;
+                    }
+                    Ok(())
+                }).ok()?;
+                p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
+            }
             if let Some((_, _, snap_st)) = snap {
                 p.be.nemo_gdp_scan_snap(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snap_st.addr(),
                                         h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
@@ -2902,17 +2981,6 @@ pub(crate) mod dev {
             rr.ok()?;
             drop(owned);
             drop(sc);
-            Some(())
-        }
-        /// Roll back one recurrent layer's conv and delta-net state to the end of token `accepted - 1` (`1 <= accepted <= nt`).
-        #[allow(clippy::too_many_arguments)]
-        pub fn nemo_gdp_rollback(&self, g: &NemoGdp, prev_conv: &Buf, snap_qkv: &Buf, snap_st: &Buf,
-                                 ch: usize, state_len: usize, accepted: usize) -> Option<()> {
-            let p = self.parts.first()?;
-            if accepted == 0 { return None; }
-            p.be.dtod(prev_conv, 0, &g.conv, 0, 4 * 3 * ch).ok()?;
-            p.be.nemo_conv_state(snap_qkv.addr(), g.conv.addr(), ch, accepted).ok()?;
-            p.be.dtod(snap_st, (accepted - 1) * 4 * state_len, &g.state, 0, 4 * state_len).ok()?;
             Some(())
         }
         /// NemoChonk attention layer on a chunk of `nt` tokens, all on device: q/k/v/idx_k projections from `x`,

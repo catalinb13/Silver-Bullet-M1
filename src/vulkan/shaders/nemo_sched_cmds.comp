@@ -1,0 +1,15 @@
+#version 460
+#pragma use_vulkan_memory_model
+// Fill the three VkDispatchIndirectCommand structs for one projection side.
+// Scheduler counts live at desc[0..3]; commands start at desc word 4, three
+// words each: groupCountX (row tiles, host push constant), groupCountY (active
+// experts in the bucket), groupCountZ = 1.
+layout(local_size_x = 1) in;
+#include "common.glsl"
+layout(push_constant) uniform P { U32 desc; uint x0; uint x1; uint x2; } p;
+void main() {
+    uint c0 = p.desc.v[0], c1 = p.desc.v[1], c2 = p.desc.v[2];
+    p.desc.v[4] = p.x0; p.desc.v[5] = c0; p.desc.v[6] = 1u;
+    p.desc.v[7] = p.x1; p.desc.v[8] = c1; p.desc.v[9] = 1u;
+    p.desc.v[10] = p.x2; p.desc.v[11] = c2; p.desc.v[12] = 1u;
+}

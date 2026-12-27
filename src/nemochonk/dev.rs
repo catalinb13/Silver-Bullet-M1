@@ -271,6 +271,20 @@ impl NemoDev {
         Some(())
     }
 
+    /// Batched head with a fused exact argmax for four rows. Returns `Some(true)` when the fused
+    /// path ran, `Some(false)` when unsupported (caller falls back to `head_batch_dev`).
+    pub fn head_batch_argmax_dev(&self, d: &Dev, xs_addr: u64, cur_buf: &Buf, out_w: &Mat, nt: usize, eps: f32,
+                                 tile_pairs: &Buf, out_pairs: &Buf) -> Option<bool> {
+        if !resident(d, &[out_w]) || nt != 4 { return Some(false); }
+        let p = &d.parts[0];
+        let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
+        if !p.be.gemvn_argmax_supported(&ts[0], nt) { return Some(false); }
+        p.be.nemo_read_batch(xs_addr, Self::a(&self.head_read), Self::a(&self.out_norm), cur_buf.addr(), self.n, eps, nt).ok()?;
+        let ok = p.be.gemvn_argmax(&ts[0], cur_buf.addr(), out_w.cols, tile_pairs.addr(), out_pairs.addr(), nt).ok()?;
+        drop(owned);
+        Some(ok)
+    }
+
     /// Rows `0..rows` of layer `il`'s caches: K, V, indexer keys.
     pub fn kv_down(&self, d: &Dev, il: usize, rows: usize, dims: AttnDims) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         let kv = self.layers[il].kv.as_ref()?;

@@ -445,19 +445,31 @@ fn nemo_read_write_add_and_combine_norm_match_host() {
             assert!(rel(&got, &want) < 1e-6, "{bk} nemo_write_add u2={use_u2} rel err {:e}", rel(&got, &want));
         }
         // nemo_moe_combine_norm with nl = 768 and 1024, including zero weights
-        for nl in [768usize, 1024] {
+        for (nl, nt) in [(768usize, 1usize), (1024, 1), (768, 4), (1024, 3)] {
             let k = 10usize;
-            let down = rand(k * nl, &mut s, 2.0);
-            let mut wts = rand(k, &mut s, 1.0);
+            let down = rand(nt * k * nl, &mut s, 2.0);
+            let mut wts = rand(nt * k, &mut s, 1.0);
             wts[2] = 0.0;
             wts[7] = 0.0;
             let rnorm = rand(nl, &mut s, 1.2);
-            let (db, wb, rb, yb) = (common::up(g, &down), common::up(g, &wts), common::up(g, &rnorm), g.zeros::<f32>(nl).unwrap());
-            g.nemo_moe_combine_norm(db.addr(), wb.addr(), rb.addr(), yb.addr(), nl, k, 1e-5).unwrap();
+            let (db, wb, rb, yb) = (common::up(g, &down), common::up(g, &wts), common::up(g, &rnorm), g.zeros::<f32>(nt * nl).unwrap());
+            g.nemo_moe_combine_norm_batch(db.addr(), wb.addr(), rb.addr(), yb.addr(), nl, k, 1e-5, nt).unwrap();
             let got: Vec<f32> = common::down(g, &yb);
-            let comb: Vec<f32> = (0..nl).map(|i| (0..k).map(|j| wts[j] * down[j * nl + i]).sum()).collect();
-            let inv = 1.0 / (comb.iter().map(|v| v * v).sum::<f32>() / nl as f32 + 1e-5).sqrt();
-            let want: Vec<f32> = comb.iter().zip(&rnorm).map(|(v, nw)| v * inv * nw).collect();
+            if nt > 1 && bk == "vulkan" {
+                let inv = common::up(g, &(0..(nt * k) as u32).collect::<Vec<_>>());
+                let tmp = g.zeros::<f32>(nt * nl).unwrap();
+                g.moe_combine_seq(tmp.addr(), db.addr(), wb.addr(), inv.addr(), k, 0, 0, nl, nt).unwrap();
+                g.rms_norm(tmp.addr(), nl, rb.addr(), yb.addr(), nl, nl, nt, 1e-5).unwrap();
+                let split = common::down::<f32>(g, &yb);
+                let diffs = got.iter().zip(&split).filter(|(x,y)| x.to_bits() != y.to_bits()).count();
+                assert_eq!(diffs, 0, "combine/norm nl={nl} nt={nt}");
+            }
+            let mut want = Vec::new();
+            for (weights, slots) in wts.chunks_exact(k).zip(down.chunks_exact(k * nl)) {
+                let comb: Vec<f32> = (0..nl).map(|i| (0..k).map(|j| weights[j] * slots[j * nl + i]).sum()).collect();
+                let inv = 1.0 / (comb.iter().map(|v| v * v).sum::<f32>() / nl as f32 + 1e-5).sqrt();
+                want.extend(comb.iter().zip(&rnorm).map(|(v, nw)| v * inv * nw));
+            }
             assert!(rel(&got, &want) < 1e-5, "{bk} nemo_moe_combine_norm nl={nl} rel err {:e}", rel(&got, &want));
         }
     }
@@ -944,6 +956,181 @@ fn soa_repack_gemv_and_gemm_match_host() {
 }
 
 #[test]
+fn nemo_sched_gemv_matches_direct_slots() {
+    use rusting_strata::quant::GgmlType;
+    let _guard = common::gpu_lock();
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        if !g.supports_soa() { continue; }
+        let mut s = 0x5C4E_D01E_1234_5678u64;
+        let repack = |ty: GgmlType, rows: usize, cols: usize, n_mats: usize, w: &[u8]| {
+            let stride = ty.row_bytes(cols as u64) * rows;
+            assert_eq!(w.len(), stride * n_mats);
+            let src = g.alloc(w.len()).unwrap();
+            let dst = g.alloc(w.len()).unwrap();
+            g.htod(w, &src, 0).unwrap();
+            g.repack_soa(ty, rows, cols, n_mats, stride, src.addr(), dst.addr()).unwrap();
+            g.sync().unwrap();
+            (dst, stride)
+        };
+        // Route patterns: all unique, all shared, mixed 1/2/3/4 uses, and the smaller batch capacities.
+        let patterns: Vec<(&str, usize, usize, Vec<i32>)> = vec![
+            ("unique", 4, 10, (0..40).map(|i| (i * 3 % 61) as i32).collect()),
+            ("shared", 4, 10, (0..4).flat_map(|_| 0..10).collect()),
+            ("mixed", 4, 10, vec![
+                0, 1, 2, 4, 5, 6, 7, 8, 9, 10,
+                0, 1, 2, 11, 12, 13, 14, 15, 16, 17,
+                0, 1, 3, 18, 19, 20, 21, 22, 23, 24,
+                0, 3, 25, 26, 27, 28, 29, 30, 31, 32,
+            ]),
+            ("shared2", 2, 10, (0..2).flat_map(|_| 0..10).collect()),
+            ("unique1", 1, 10, (0..10).map(|i| i * 2).collect()),
+        ];
+        let n_exp = 64usize;
+        for &(ty, rows, cols, soa) in &[
+            (GgmlType::MXFP4, 136usize, 768usize, true),
+            (GgmlType::MXFP4, 136, 2048, true),
+            (GgmlType::IQ3S, 136, 512, true),
+            (GgmlType::IQ3XXS, 136, 512, true),
+            (GgmlType::IQ3S, 136, 512, false),
+            (GgmlType::IQ3XXS, 136, 512, false),
+            // Real NemoChonk expert matrix shapes: up 4096x768, down 768x4096.
+            (GgmlType::MXFP4, 4096, 768, true),
+            (GgmlType::MXFP4, 768, 4096, true),
+            (GgmlType::IQ3S, 768, 4096, true),
+            (GgmlType::IQ3XXS, 768, 4096, true),
+            (GgmlType::IQ3S, 768, 4096, false),
+            (GgmlType::IQ3XXS, 768, 4096, false),
+            (GgmlType::IQ3S, 4096, 768, true),
+            (GgmlType::IQ3XXS, 4096, 768, true),
+            (GgmlType::IQ3S, 4096, 768, false),
+            (GgmlType::IQ3XXS, 4096, 768, false),
+        ] {
+            let w = make_quant_bytes(ty, n_exp * rows, cols, &mut s);
+            let (dst, ebytes) = if soa {
+                repack(ty, rows, cols, n_exp, &w)
+            } else {
+                let stride = ty.row_bytes(cols as u64) * rows;
+                assert_eq!(w.len(), stride * n_exp);
+                let dst = g.alloc(w.len()).unwrap();
+                g.htod(&w, &dst, 0).unwrap();
+                (dst, stride)
+            };
+            for (name, nt, k, ids) in &patterns {
+                let (nt, k) = (*nt, *k);
+                let np = ids.len();
+                assert_eq!(nt * k, np);
+                let mut freq = vec![0usize; n_exp];
+                for &e in ids { freq[e as usize] += 1; }
+                let mut want_counts = [0u32; 3];
+                for c in freq {
+                    if c == 1 { want_counts[0] += 1; }
+                    else if c == 2 { want_counts[1] += 1; }
+                    else if c >= 3 { want_counts[2] += 1; }
+                }
+                let desc = g.zeros::<u32>(24 + (np + np / 2 + np / 3) * 8).unwrap();
+                let idsb = common::up(g, &ids);
+                for &(xg, lim) in &[(k, 16.0f32), (1usize, 0.0f32)] {
+                    let x = rand((np / xg) * cols, &mut s, 0.8);
+                    let xb = common::up(g, &x);
+                    let yd = g.zeros::<f32>(np * rows).unwrap();
+                    let ys = g.zeros::<f32>(np * rows).unwrap();
+                    if lim > 0.0 {
+                        g.moe_gemv_unique_relu_soa(ty, rows, cols, dst.addr(), ebytes, idsb.addr(), np, xb.addr(), cols, xg, yd.addr(), lim, soa).unwrap();
+                    } else {
+                        g.moe_gemv_unique_soa(ty, rows, cols, dst.addr(), ebytes, idsb.addr(), np, xb.addr(), cols, xg, yd.addr(), None, 0, soa).unwrap();
+                    }
+                    g.nemo_sched_build(idsb.addr(), desc.addr(), np, k, n_exp).unwrap();
+                    g.batch(&mut || g.nemo_sched_gemv(ty, rows, cols, dst.addr(), ebytes, desc.addr(), np, xb.addr(), cols, xg, ys.addr(), lim, soa)).unwrap();
+                    g.sync().unwrap();
+                    let head: Vec<u32> = g.get(&desc, 0, 3).unwrap();
+                    assert_eq!(head, want_counts, "{bk} sched counts {name} {ty:?} {rows}x{cols} soa={soa}");
+                    let (gd, gs): (Vec<f32>, Vec<f32>) = (common::down(g, &yd), common::down(g, &ys));
+                    assert!(gd.iter().chain(&gs).all(|v| v.is_finite()), "{bk} sched non-finite {name} {ty:?} soa={soa}");
+                    let diffs = gd.iter().zip(&gs).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    let err = rel(&gs, &gd);
+                    eprintln!("{bk} sched {name:7} {ty:?} {rows}x{cols} soa={soa} xg={xg} lim={lim}: rel={err:e} diffs={diffs}/{}", gd.len());
+                    assert_eq!(diffs, 0, "{bk} sched {name} {ty:?} {rows}x{cols} soa={soa} xg={xg} lim={lim} differs from direct slots: rel err {err:e}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nemo_sched_experts_matches_direct_layer() {
+    use rusting_strata::quant::GgmlType;
+    let _guard = common::gpu_lock();
+    for (bk, gpu) in common::backends() {
+        let g = &*gpu;
+        if !g.supports_soa() { continue; }
+        let mut s = 0x5C4E_D01E_F00D_1234u64;
+        let repack = |ty: GgmlType, rows: usize, cols: usize, n_mats: usize, w: &[u8]| {
+            let stride = ty.row_bytes(cols as u64) * rows;
+            let src = g.alloc(w.len()).unwrap();
+            let dst = g.alloc(w.len()).unwrap();
+            g.htod(w, &src, 0).unwrap();
+            g.repack_soa(ty, rows, cols, n_mats, stride, src.addr(), dst.addr()).unwrap();
+            g.sync().unwrap();
+            (dst, stride)
+        };
+        let (n_exp, nt, k, nl, nf) = (64usize, 4usize, 10usize, 768usize, 4096usize);
+        let up_ty = GgmlType::MXFP4;
+        let up_w = make_quant_bytes(up_ty, n_exp * nf, nl, &mut s);
+        let (upw, up_stride) = repack(up_ty, nf, nl, n_exp, &up_w);
+        let patterns: [(&str, Vec<i32>); 3] = [
+            ("unique", (0..40).map(|i| (i * 3 % 61) as i32).collect()),
+            ("shared", (0..4).flat_map(|_| 0..10).collect()),
+            ("mixed", vec![
+                0, 1, 2, 4, 5, 6, 7, 8, 9, 10,
+                0, 1, 2, 11, 12, 13, 14, 15, 16, 17,
+                0, 1, 3, 18, 19, 20, 21, 22, 23, 24,
+                0, 3, 25, 26, 27, 28, 29, 30, 31, 32,
+            ]),
+        ];
+        for &(dn_ty, dn_soa) in &[
+            (GgmlType::MXFP4, true),
+            (GgmlType::IQ3S, false),
+            (GgmlType::IQ3XXS, false),
+        ] {
+            let dn_w = make_quant_bytes(dn_ty, n_exp * nl, nf, &mut s);
+            let (dnw, dn_stride) = if dn_soa {
+                repack(dn_ty, nl, nf, n_exp, &dn_w)
+            } else {
+                let stride = dn_ty.row_bytes(nf as u64) * nl;
+                let dst = g.alloc(dn_w.len()).unwrap();
+                g.htod(&dn_w, &dst, 0).unwrap();
+                (dst, stride)
+            };
+            for (name, ids) in &patterns {
+                let np = nt * k;
+                let idsb = common::up(g, &ids);
+                let latent = common::up(g, &rand(nt * nl, &mut s, 0.8));
+                let (ad, as_) = (g.zeros::<f32>(np * nf).unwrap(), g.zeros::<f32>(np * nf).unwrap());
+                let (pd, ps) = (g.zeros::<f32>(np * nl).unwrap(), g.zeros::<f32>(np * nl).unwrap());
+                let desc = g.zeros::<u32>(24 + (np + np / 2 + np / 3) * 8).unwrap();
+                let lim = 16.0f32;
+                g.moe_gemv_unique_relu_soa(up_ty, nf, nl, upw.addr(), up_stride, idsb.addr(), np,
+                    latent.addr(), nl, k, ad.addr(), lim, true).unwrap();
+                g.moe_gemv_unique_soa(dn_ty, nl, nf, dnw.addr(), dn_stride, idsb.addr(), np,
+                    ad.addr(), nf, 1, pd.addr(), None, 0, dn_soa).unwrap();
+                g.nemo_sched_experts(up_ty, nf, nl, upw.addr(), up_stride, true,
+                    dn_ty, nl, nf, dnw.addr(), dn_stride, dn_soa,
+                    idsb.addr(), desc.addr(), np, k, n_exp, latent.addr(), as_.addr(), ps.addr(), lim).unwrap();
+                g.sync().unwrap();
+                let (gad, gas, gpd, gps): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) =
+                    (common::down(g, &ad), common::down(g, &as_), common::down(g, &pd), common::down(g, &ps));
+                for (label, want, got) in [("act", &gad, &gas), ("proj", &gpd, &gps)] {
+                    let diffs = want.iter().zip(got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    let err = rel(got, want);
+                    assert_eq!(diffs, 0, "{bk} sched layer {name} {dn_ty:?} soa={dn_soa} {label} differs: rel err {err:e}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn soa_vs_aos_exact_and_mxfp4_extremes() {
     use rusting_strata::backend::{GpuTensor, SOA_W, TILES1, TILES2, TILES4};
     use rusting_strata::quant::GgmlType;
@@ -1139,6 +1326,23 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                 let yb = g.zeros::<f32>(nt * rows).unwrap();
                 g.gemvn(&gt, xb.addr(), cols, yb.addr(), rows, nt).unwrap();
                 let got: Vec<f32> = common::down(g, &yb);
+                if nt == 4 && ty == GgmlType::Q6K {
+                    // Reuse only within a batch. Replacing the source, then
+                    // rewriting it at the same address must invalidate the pack.
+                    let zero = g.zeros::<f32>(nt * cols).unwrap();
+                    let outputs: Vec<_> = (0..4).map(|_| g.zeros::<f32>(nt * rows).unwrap()).collect();
+                    g.batch(&mut || {
+                        for (src, dst) in [&xb, &xb, &zero, &xb].iter().zip(&outputs) {
+                            g.gemvn(&gt, src.addr(), cols, dst.addr(), rows, nt)?;
+                        }
+                        Ok(())
+                    }).unwrap();
+                    for i in [0, 1, 3] { assert_eq!(common::down::<f32>(g, &outputs[i]), got); }
+                    assert_eq!(common::down::<f32>(g, &outputs[2]), vec![0.0; nt * rows]);
+                    g.put(&vec![0.0f32; nt * cols], &xb, 0).unwrap();
+                    g.batch(&mut || g.gemvn(&gt, xb.addr(), cols, yb.addr(), rows, nt)).unwrap();
+                    assert_eq!(common::down::<f32>(g, &yb), vec![0.0; nt * rows]);
+                }
                 let mut want = Vec::with_capacity(nt * rows);
                 for t in 0..nt { want.extend(mat_ref_dot(ty, &raw, rows, cols, &x[t * cols..(t + 1) * cols])); }
                 let err = rel(&got, &want);
@@ -1148,7 +1352,7 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
         }
         // 1b. Q8_0 picks its lane count from the row count (`gemvn_q8_l32_m4_soa` <= 768, `gemvn_q8_l16_m4_soa`
         // <= 2048, the LPR=8 kernel above): every branch must reproduce the host dot.
-        for &(rows, cols) in &[(256usize, 3072usize), (768, 3072), (1536, 3072), (3072, 3072)] {
+        for &(rows, cols) in &[(256usize, 3072usize), (768, 3072), (1536, 3072), (3072, 3072), (767, 3072), (769, 3072)] {
             let raw = make_quant_bytes(GgmlType::Q8_0, rows, cols, &mut s);
             let wb = common::up(g, &raw);
             let dst = g.alloc(raw.len()).unwrap();
@@ -1167,7 +1371,7 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
             }
         }
         // 2. dflash_qknorm_rope (with and without RoPE) + dflash_attn (with and without SWA)
-        let (nh, nkv, hd, start, b_len, win, eps, theta) = (4usize, 2usize, 128usize, 6usize, 4usize, 5usize, 1e-6f32, 10000.0f32);
+        let (nh, nkv, hd, start, b_len, win, eps, theta) = (4usize, 2usize, 128usize, 65usize, 4usize, 5usize, 1e-6f32, 10000.0f32);
         let qn = rand(hd, &mut s, 1.0);
         let kn = rand(hd, &mut s, 1.0);
         let (qnb, knb) = (common::up(g, &qn), common::up(g, &kn));
@@ -1262,6 +1466,15 @@ fn nemo_read_batch_matches_host() {
                 for e in 0..n { want[t * n + e] = sum[e] * inv * norm[e]; }
             }
             assert!(rel(&got, &want) < 1e-5, "nemo_read_batch n={n} nt={nt} rel err {:e}", rel(&got, &want));
+            let rw = common::up(g, &rand(3, &mut s, 1.0));
+            let rn = common::up(g, &rand(n, &mut s, 1.5));
+            let ro = g.zeros::<f32>(nt * n).unwrap();
+            g.nemo_read_batch(xb.addr(), rw.addr(), rn.addr(), ro.addr(), n, 1e-5, nt).unwrap();
+            let routed: Vec<f32> = common::down(g, &ro);
+            // Swap destinations so a missing write cannot pass.
+            g.nemo_read_pair(xb.addr(), [[wb.addr(), nb.addr(), ro.addr()], [rw.addr(), rn.addr(), ob.addr()]], n, 1e-5, nt).unwrap();
+            assert!(common::down::<f32>(g, &ro) == got);
+            assert!(common::down::<f32>(g, &ob) == routed);
         }
     }
 }
@@ -1300,6 +1513,96 @@ fn gemvn_q5k_f16_m4_extreme_values_stay_finite() {
                 let err = rel(&got, &want);
                 assert!(err < 1e-3, "Q5_K d={dv} |x|<={xmax} nt={nt}: rel err {err:e}");
             }
+        }
+    }
+}
+
+#[test]
+fn gemvn_argmax_fused_matches_logits_topk() {
+    use rusting_strata::backend::GpuTensor;
+    use rusting_strata::quant::GgmlType;
+    for (_, gpu) in common::backends_except(&["cuda", "hip"]) {
+        let g: &dyn Backend = &*gpu;
+        if !g.supports_soa() { continue; }
+        let mut s = 91u64;
+        let (rows, cols) = (1000usize, 512usize); // not a multiple of the 16-row tile: exercises the tail
+        let raw = make_quant_bytes(GgmlType::Q5K, rows, cols, &mut s);
+        let wb = common::up(g, &raw);
+        let gt = GpuTensor::new(GgmlType::Q5K, rows, cols, wb);
+        if !g.gemvn_argmax_supported(&gt, 4) { eprintln!("backend {}: fused argmax unsupported, skip", g.name()); continue; }
+        let tiles = rows.div_ceil(16);
+        let tile_pairs = g.alloc(4 * 2 * tiles * 4).unwrap();
+        let out_pairs = g.alloc(4 * 2 * 4).unwrap();
+        for zero in [false, true] {
+            let x = if zero { vec![0f32; 4 * cols] } else { rand(4 * cols, &mut s, 1.0) };
+            let xb = common::up(g, &x);
+            let yb = g.zeros::<f32>(4 * rows).unwrap();
+            g.gemvn(&gt, xb.addr(), cols, yb.addr(), rows, 4).unwrap();
+            let logits: Vec<f32> = common::down(g, &yb);
+            assert!(g.gemvn_argmax(&gt, xb.addr(), cols, tile_pairs.addr(), out_pairs.addr(), 4).unwrap());
+            let pairs: Vec<i32> = common::down(g, &out_pairs);
+            assert_eq!(pairs.len(), 8);
+            for t in 0..4 {
+                let row = &logits[t * rows..(t + 1) * rows];
+                let mut bi = 0usize;
+                for i in 1..rows {
+                    if row[i] > row[bi] || (row[i] == row[bi] && i < bi) { bi = i; }
+                }
+                assert_eq!(pairs[2 * t + 1] as usize, bi, "argmax index mismatch row {t} zero={zero}");
+                assert_eq!(f32::from_bits(pairs[2 * t] as u32).to_bits(), row[bi].to_bits(),
+                    "argmax value mismatch row {t} zero={zero}");
+                if zero { assert_eq!(bi, 0, "all-zero logits must pick the first index"); }
+            }
+        }
+    }
+}
+
+#[test]
+fn verify4_conv_matches_split_and_snapshots() {
+    for (name, gpu) in common::backends() {
+        let g = &*gpu;
+        let mut seed = 724;
+        for ch in [2816, 2853] {
+            let state = rand(3 * ch, &mut seed, 1.0);
+            let input = rand(4 * ch, &mut seed, 2.0);
+            let q = common::up(g, &input);
+            let w = common::up(g, &rand(4 * ch, &mut seed, 0.7));
+            let st = common::up(g, &state);
+            let expected = common::up(g, &state);
+            let prev = g.zeros::<f32>(3 * ch).unwrap();
+            let saved = g.zeros::<f32>(4 * ch).unwrap();
+            let y = g.zeros::<f32>(4 * ch).unwrap();
+            let reference = g.zeros::<f32>(4 * ch).unwrap();
+            let ran = g.nemo_conv_verify4([q.addr(), st.addr(), w.addr(), y.addr(), prev.addr(), saved.addr()], ch, 16).unwrap();
+            if !ran { assert_ne!(name, "vulkan"); continue; }
+            g.nemo_conv_chunk(q.addr(), expected.addr(), w.addr(), reference.addr(), ch, 4, 16).unwrap();
+            g.nemo_conv_state(q.addr(), expected.addr(), ch, 4).unwrap();
+            for (buf, want) in [(&y, common::down::<f32>(g, &reference)), (&st, common::down(g, &expected)),
+                                (&prev, state), (&saved, input)] {
+                let got = common::down::<f32>(g, buf);
+                assert!(got.iter().map(|x| x.to_bits()).eq(want.iter().map(|x| x.to_bits())));
+            }
+        }
+    }
+}
+#[test]
+fn verify_restore_every_prefix() {
+    for (_, gpu) in common::backends() {
+        let g = &*gpu;
+        let (ch, len) = (128, 512);
+        let mut seed = 127;
+        let rows = rand(19 * ch, &mut seed, 3.);
+        let states = rand(16 * len, &mut seed, 2.);
+        let prev = common::up(g, &rows[..3 * ch]);
+        let qkv = common::up(g, &rows[3 * ch..]);
+        let snapshots = common::up(g, &states);
+        let conv = g.zeros::<f32>(3 * ch).unwrap();
+        let state = g.zeros::<f32>(len).unwrap();
+        for accepted in 1..=16 {
+            g.batch(&mut || g.nemo_restore_prefix([&prev, &qkv, &snapshots], [&conv, &state],
+                ch, len, accepted)).unwrap();
+            assert_eq!(common::down::<f32>(g, &conv), rows[accepted * ch..(accepted + 3) * ch]);
+            assert_eq!(common::down::<f32>(g, &state), states[(accepted - 1) * len..accepted * len]);
         }
     }
 }

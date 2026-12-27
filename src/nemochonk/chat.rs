@@ -273,6 +273,49 @@ fn show(s: &str) -> bool {
     std::io::stdout().flush().is_ok()
 }
 
+fn copy_min() -> Option<usize> {
+    std::env::var("STRATA_DFLASH_COPY_MIN").ok()?.parse().ok()
+        .filter(|n| (2..=64).contains(n))
+}
+
+fn snap_width(blk: usize) -> usize {
+    if copy_min().is_some() { blk.max(4) } else { blk }
+}
+
+// Match the committed suffix plus the pending anchor. Prefer recent ties.
+// Overlapping continuations repeat the known period ending at the anchor.
+fn copy_draft(history: &[u32], anchor: u32, min: usize) -> Option<[u32; 3]> {
+    let n = history.len();
+    let mut best = min - 1;
+    let mut result = None;
+    for j in (best..n).rev() {
+        if history[j] != anchor { continue; }
+        let mut len = 1;
+        while len <= j && len < 64 && history[j - len] == history[n - len] {
+            len += 1;
+        }
+        if len > best {
+            best = len;
+            result = Some(std::array::from_fn(|i| {
+                history.get(j + 1 + i % (n - j)).copied().unwrap_or(anchor)
+            }));
+            if len == 64 { break; }
+        }
+    }
+    result
+}
+
+#[test]
+fn copy_draft_suffix() {
+    assert_eq!(copy_draft(&[], 2, 2), None);
+    assert_eq!(copy_draft(&[1,2,1], 2, 3), None);
+    assert_eq!(copy_draft(&[1,2,1], 2, 2), Some([1,2,1]));
+    assert_eq!(copy_draft(&[7,7,7], 7, 3), Some([7;3]));
+    let h = [9,1,2,3,4,5,1,2,6,7,8,9,1];
+    assert_eq!(copy_draft(&h, 2, 3), Some([3,4,5]));
+    assert_eq!(copy_draft(&h[1..], 2, 2), Some([6,7,8]));
+}
+
 /// Speculative decode loop using NemoChonk's GPU DFlash2 drafter (`df`).
 /// Preserves exact lossless output: greedy argmax at `temp <= 0`, Leviathan residual rejection sampling at `temp > 0`.
 #[allow(clippy::too_many_arguments)]
@@ -294,6 +337,13 @@ fn spec_decode(
     think_or_grammar(smp, tok, steer.think_open);
     let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
     let prof = std::env::var_os("STRATA_DFLASH_PROF").is_some();
+    // A measured local plain-decode rate makes the decision portable. Once we
+    // stop capturing taps, the draft KV is stale for the rest of this request.
+    let plain_rate = std::env::var("STRATA_DFLASH_PLAIN_TPS").ok()
+        .and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+    let mut fallback = false;
+    let mut plain_steps = 0usize;
+    let decode_start = std::time::Instant::now();
     let (mut rounds, mut tot_draft, mut tot_acc) = (0usize, 0usize, 0usize);
     let (mut t_draft, mut t_verify, mut t_rb, mut t_commit) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
@@ -305,6 +355,8 @@ fn spec_decode(
     let d_arc = dev::get().context("dflash: GPU device missing")?;
     let pure_greedy = smp.temp <= 0.0 && smp.presence == 0.0 && smp.frequency == 0.0
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
+    let copy_threshold = copy_min().filter(|_| pure_greedy && blk <= 4);
+    let (mut copies, mut hits) = (0usize, 0usize);
     let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
 
@@ -322,8 +374,19 @@ fn spec_decode(
 
         let room = df.kv_cap.min(super::dev::CTX).saturating_sub(m.toks.len() + 1);
         let k_eff = (blk - 1).min(n - i).min(room);
-        if k_eff == 0 || !can_spec {
+        // Compare complete rounds only. Require a 5% deficit to avoid switching
+        // on timing noise. The next anchor already belongs to the target.
+        if !fallback && rounds >= 16 && rounds % 8 == 0 && k_eff == blk - 1
+            && let Some(rate) = plain_rate {
+            let elapsed = t_draft + t_verify + t_rb + t_commit;
+            fallback = ((rounds + tot_acc) as f64) < 0.95 * rate * elapsed;
+            if prof && fallback {
+                crate::say!("dflash2: switching to plain after {rounds} rounds (baseline {rate:.2} tok/s)");
+            }
+        }
+        if k_eff == 0 || !can_spec || fallback {
             logits = m.step(next);
+            plain_steps += 1;
             next = match steer.next(i, parts.part, &mut logits) {
                 Some(t) => { smp.note(t as usize); t }
                 None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
@@ -332,20 +395,35 @@ fn spec_decode(
         }
 
         let t0 = std::time::Instant::now();
-        let (draft, _qdists) = {
+        let copied = copy_threshold.filter(|_| room >= 3 && n - i >= 3)
+            .and_then(|min| copy_draft(&m.toks, next, min));
+        let (draft, _qdists) = if let Some(ids) = copied {
+            (ids.to_vec(), None)
+        } else {
             let d = d_arc.lock().unwrap();
             df.draft_block(&d, next, k_eff, |t, dst| m.embed_tok(t, dst), m.out_w(), smp)?
         };
         t_draft += t0.elapsed().as_secs_f64();
 
+        let k_eff = draft.len();
         let mut vtoks = Vec::with_capacity(k_eff + 1);
         vtoks.push(next);
         vtoks.extend_from_slice(&draft);
         let t1 = std::time::Instant::now();
-        let p0 = m.verify_block(&vtoks, snap, &df.target_layers)?;
+        let use_argmax = pure_greedy && vtoks.len() == 4;
+        let (p0, fused_argmax) = if use_argmax {
+            m.verify_block_argmax(&vtoks, snap, &df.target_layers)?
+        } else {
+            (m.verify_block(&vtoks, snap, &df.target_layers)?, false)
+        };
         let (n_match, corr) = if pure_greedy {
-            let top1 = m.read_verify_logits_topk(snap, vtoks.len(), 1)?
-                .context("nemochonk verify: topk_rows returned None")?;
+            let top1 = if fused_argmax {
+                m.read_verify_argmax(snap, vtoks.len())?
+                    .context("nemochonk verify: fused argmax returned None")?
+            } else {
+                m.read_verify_logits_topk(snap, vtoks.len(), 1)?
+                    .context("nemochonk verify: topk_rows returned None")?
+            };
             let mut matched = 0usize;
             let mut c = top1[0].0;
             for j in 0..k_eff {
@@ -357,6 +435,9 @@ fn spec_decode(
                     c = want;
                     break;
                 }
+            }
+            if std::env::var_os("STRATA_DFLASH_RANKS").is_some() {
+                eprintln!("df_target matched={matched} correction={c}");
             }
             (matched, c)
         } else {
@@ -399,6 +480,10 @@ fn spec_decode(
         rounds += 1;
         tot_draft += k_eff;
         tot_acc += n_match;
+        if copied.is_some() {
+            copies += 1;
+            hits += n_match;
+        }
         if std::env::var_os("STRATA_DFLASH_TRACE").is_some() && rounds <= 8 {
             crate::say!("  round {rounds}: anchor={next:?} draft={draft:?} matched={n_match}/{k_eff} corr={corr:?}");
         }
@@ -416,6 +501,11 @@ fn spec_decode(
         next = corr;
     }
     if prof && rounds > 0 {
+        let blk = if copies > 0 { 4 } else { blk };
+        if copy_threshold.is_some() {
+            crate::say!("dflash2: {copies} copy rounds, accepted {hits}/{} copy drafts", copies * 3);
+        }
+        let wall = decode_start.elapsed().as_secs_f64();
         let tot_ms = (t_draft + t_verify + t_rb + t_commit) * 1e3;
         crate::say!(
             "dflash2: {} rounds, avg_acc={:.2} tok/rd (accepted {tot_acc}/{tot_draft} drafts, {:.1}%), blk={blk}, draft={:.1}ms ({:.2}ms/rd), verify={:.1}ms ({:.2}ms/rd), rollback={:.1}ms, commit={:.1}ms, total={:.1}ms ({:.2} tok/s)",
@@ -425,8 +515,10 @@ fn spec_decode(
             t_draft * 1e3, t_draft * 1e3 / rounds as f64,
             t_verify * 1e3, t_verify * 1e3 / rounds as f64,
             t_rb * 1e3, t_commit * 1e3, tot_ms,
-            out.len() as f64 / (tot_ms * 1e-3).max(1e-9),
+            (tot_acc + rounds) as f64 / (tot_ms * 1e-3).max(1e-9),
         );
+        crate::say!("dflash2: {plain_steps} plain steps, decode wall {:.2} tok/s (excluding initial token)",
+            out.len().saturating_sub(1) as f64 / wall.max(1e-9));
     }
     Ok((out, eof, (tot_draft, tot_acc)))
 }
@@ -443,8 +535,120 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
     let out = if let Some(dg) = draft {
         let kv_cap = super::dev::CTX.min(max_ctx);
         let mut df = super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, kv_cap)?;
+        // Teacher-forced draft diagnostic. Only the reference suffix is scored.
+        // Drafting overwrites temporary KV rows, so inject each real row before
+        // advancing. No reference successor is supplied to the proposal code.
+        if let Ok(start) = std::env::var("STRATA_DFLASH_REPLAY_START") {
+            let start: usize = start.parse()?;
+            let width = std::env::var("STRATA_DFLASH_REPLAY_WIDTH").ok()
+                .map(|w| w.parse::<usize>()).transpose()?.unwrap_or(4);
+            ensure!((2..=df.block_size).contains(&width) && smp.temp <= 0.0 && start > 0
+                && start <= ids.len().saturating_sub(width) && ids.len() <= kv_cap, "invalid greedy draft replay bounds");
+            let (_, taps) = m.prefill_with_taps_all(&ids, &df.target_layers)?;
+            let stride = m.cfg.n_embd * df.target_layers.len();
+            let device = crate::deepseek::mat::dev::get().context("missing device")?;
+            let d = device.lock().unwrap();
+            let buf = d.small_f32(&taps).context("draft replay tap upload")?;
+            for rms in [0.0f32, 1e-5, 2e-5, 3e-5, 4e-5, 5e-5, 6e-5] {
+                df.configure_mask(g, rms)?;
+                df.reset();
+                let mut hits = vec![0usize; width - 1];
+                let mut histogram = vec![0usize; width];
+                let mut prefix = 0;
+                let mut rounds = 0;
+                for pos in start..=ids.len() - width {
+                    let off = df.pos;
+                    df.commit_ctx_dev(&d, buf.addr() + (4 * stride * off) as u64, pos - off)?;
+                    let (draft, _) = df.draft_block(&d, ids[pos], width - 1, |t, dst| m.embed_tok(t, dst), m.out_w(), &mut smp)?;
+                    let want = &ids[pos + 1..pos + width];
+                    for j in 0..want.len() { hits[j] += usize::from(draft[j] == want[j]); }
+                    let n = draft.iter().zip(want).take_while(|(a,b)| a == b).count();
+                    histogram[n] += 1;
+                    prefix += n;
+                    rounds += 1;
+                }
+                eprintln!("draft_replay mask_rms={rms} width={width} rounds={rounds} prefix_hist={histogram:?} hits={hits:?} mean={:.3}",
+                    1.0 + prefix as f64 / rounds as f64);
+            }
+            return Ok(());
+        }
+        df.configure_mask_env(g)?;
+        // Teacher-forced verifier benchmark only. No draft, sampling or generated output.
+        // Rotate widths over the same passage. Advancing one real token keeps prefix
+        // state comparable even when a wider branch would have been rejected.
+        if std::env::var_os("STRATA_NEMO_VERIFY_REPLAY").is_some() {
+            let widths: Vec<usize> = std::env::var("STRATA_NEMO_VERIFY_REPLAY_WIDTHS").ok()
+                .and_then(|s| {
+                    let v: Vec<usize> = s.split(',').filter_map(|x| x.trim().parse().ok()).filter(|&w| (2..=16).contains(&w)).collect();
+                    (!v.is_empty()).then_some(v)
+                })
+                .unwrap_or_else(|| vec![2, 4, 8, 16]);
+            let ab_modes: Option<Vec<String>> = std::env::var("STRATA_NEMO_VERIFY_REPLAY_AB").ok()
+                .map(|s| s.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty());
+            ensure!(df.block_size >= 16 && ids.len() >= 32 && ids.len() <= kv_cap,
+                "verify replay requires block size >=16 and 32..={kv_cap} prompt tokens");
+            let snap = m.init_verify_snap(16, df.target_layers.len())?;
+            let taps = df.target_layers.clone();
+            m.prefill_with_taps(&ids[..4], &taps, |d, addr, nt| df.commit_ctx_dev(d, addr, nt))?;
+            let device = crate::deepseek::mat::dev::get().context("missing device")?;
+            device.lock().unwrap().parts[0].be.sync()?;
+            struct ResetReplay;
+            impl Drop for ResetReplay {
+                fn drop(&mut self) {
+                    crate::deepseek::mat::dev::REPLAY_CONV.set(None);
+                    crate::deepseek::mat::dev::REPLAY_FUSE.set(None);
+                }
+            }
+            let _reset = ResetReplay;
+            for (iter, pos) in (4..=ids.len() - 16).enumerate() {
+                let width = widths[iter % widths.len()];
+                let ab_tag = if let Some(modes) = &ab_modes {
+                    // off, on, on, off: adjacent pairs cancel any linear drift with context length.
+                    let on = matches!(iter % 4, 1 | 2);
+                    if modes.iter().any(|m| m == "conv4") {
+                        crate::deepseek::mat::dev::REPLAY_CONV.set(Some(on));
+                    }
+                    if modes.iter().any(|m| m == "combine") {
+                        crate::deepseek::mat::dev::REPLAY_FUSE.set(Some(on));
+                    }
+                    for (flag, name) in [
+                        ("STRATA_VK_NO_HEAD_ARGMAX", "head"),
+                        ("STRATA_NEMO_NO_VERIFY_SCRATCH", "scratch"),
+                    ] {
+                        if modes.iter().any(|m| m == "all" || m == name) {
+                            // Replay runs single-threaded; gating reads these per dispatch.
+                            unsafe {
+                                if on { std::env::remove_var(flag); } else { std::env::set_var(flag, "1"); }
+                            }
+                        }
+                    }
+                    if on { "on" } else { "off" }
+                } else { "" };
+                let start = std::time::Instant::now();
+                let (p0, fused_argmax) = if width == 4 {
+                    m.verify_block_argmax(&ids[pos..pos + width], &snap, &taps)?
+                } else {
+                    (m.verify_block(&ids[pos..pos + width], &snap, &taps)?, false)
+                };
+                if fused_argmax {
+                    let _ = m.read_verify_argmax(&snap, width)?.context("missing argmax")?;
+                } else {
+                    let _ = m.read_verify_logits_topk(&snap, width, 1)?.context("missing topk")?;
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                m.rollback_verify(&snap, p0, 1);
+                device.lock().unwrap().parts[0].be.sync()?;
+                if !ab_tag.is_empty() {
+                    eprintln!("nemo_verify ab={ab_tag} pos={pos} width={width} ms={ms:.4}");
+                } else if pos >= 8 {
+                    eprintln!("nemo_verify pos={pos} width={width} ms={ms:.4}");
+                }
+            }
+            return Ok(());
+        }
         let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
-        let snap = m.init_verify_snap(blk, df.target_layers.len())?;
+        let snap = m.init_verify_snap(snap_width(blk), df.target_layers.len())?;
         let taps = df.target_layers.clone();
         let logits = m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_ctx_dev(d, addr, nt))?;
         let (out, _, _) = spec_decode(&mut m, &mut df, &snap, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
@@ -550,13 +754,17 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     let max_ctx = m.cfg.n_ctx;
     // The drafter is loaded here with the target and lives as long as it: the target keeps advancing its context.
     let mut df = match draft {
-        Some(dg) => Some(super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, super::dev::CTX.min(max_ctx))?),
+        Some(dg) => {
+            let mut df = super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, super::dev::CTX.min(max_ctx))?;
+            df.configure_mask_env(g)?;
+            Some(df)
+        }
         None => None,
     };
     let snap = match df.as_ref() {
         Some(d) => {
             let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, d.block_size);
-            Some(m.init_verify_snap(blk, d.target_layers.len())?)
+            Some(m.init_verify_snap(snap_width(blk), d.target_layers.len())?)
         }
         None => None,
     };

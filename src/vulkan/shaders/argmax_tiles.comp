@@ -1,0 +1,50 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Final reduction for the fused four-row head argmax: one workgroup per token reduces the per-tile
+// (value bits, row index) pairs. Ties break by the smaller row index; NaN/invalid rows are skipped.
+layout(push_constant) uniform P { I32 part; I32 o; uint tiles; uint rows; } p;
+
+shared float sv[8];
+shared int si[8];
+
+bool is_better(float a, int ia, float b, int ib, uint n) {
+    if (ia < 0 || uint(ia) >= n || isnan(a)) return false;
+    if (ib < 0 || uint(ib) >= n || isnan(b)) return true;
+    return a > b || (a == b && ia < ib);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint token = gl_WorkGroupID.x;
+    float bv = uintBitsToFloat(0xff800000u);
+    int bi = -1;
+    uint base = token * p.tiles;
+    for (uint i = t; i < p.tiles; i += 256u) {
+        float v = intBitsToFloat(p.part.v[2u * (base + i)]);
+        int idx = p.part.v[2u * (base + i) + 1u];
+        if (is_better(v, idx, bv, bi, p.rows)) { bv = v; bi = idx; }
+    }
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+        float ov = subgroupShuffleXor(bv, o);
+        int oi = subgroupShuffleXor(bi, o);
+        if (is_better(ov, oi, bv, bi, p.rows)) { bv = ov; bi = oi; }
+    }
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint w = gl_LocalInvocationID.x >> 5u;
+    if (lane == 0u) { sv[w] = bv; si[w] = bi; }
+    barrier();
+    if (w == 0u) {
+        float wv = lane < 8u ? sv[lane] : uintBitsToFloat(0xff800000u);
+        int wi = lane < 8u ? si[lane] : -1;
+        for (uint o = 16u; o > 0u; o >>= 1u) {
+            float ov = subgroupShuffleXor(wv, o);
+            int oi = subgroupShuffleXor(wi, o);
+            if (is_better(ov, oi, wv, wi, p.rows)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0u) {
+            p.o.v[2u * token] = wi < 0 ? int(0xff800000u) : floatBitsToInt(wv);
+            p.o.v[2u * token + 1u] = wi;
+        }
+    }
+}

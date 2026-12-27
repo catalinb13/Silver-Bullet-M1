@@ -1,24 +1,31 @@
 #version 460
 layout(local_size_x = 256) in;
 #include "common.glsl"
-// Fused memset + moe_combine + rms_norm for NemoChonk decode MoE (single token, latent width nl <= 1024).
+// Fused memset + moe_combine + rms_norm for NemoChonk decode MoE (one workgroup per token, latent width nl <= 1024).
 // y = rms_norm(sum_{j < k} wts[j] * down[j * nl + i]) * rnorm[i].
 layout(push_constant) uniform P { F32 down; F32 wts; F32 rnorm; F32 y; uint nl; uint k; float eps; } p;
+// Verification must match moe_combine_seq followed by rms_norm.
+layout(constant_id = 1) const bool VERIFY = false;
 shared float red_buf[1024];
 void main() {
     uint tid = gl_LocalInvocationID.x, nl = p.nl, k = p.k;
+    uint t = gl_WorkGroupID.x;
     float ss = 0.0;
     for (uint i = tid; i < nl; i += 256u) {
         precise float acc = 0.0;
         for (uint j = 0u; j < k; j++) {
-            float w = p.wts.v[j];
-            if (w != 0.0) acc = fma(w, p.down.v[j * nl + i], acc);
+            float w = p.wts.v[t * k + j];
+            if (VERIFY || w != 0.0) acc = fma(w, p.down.v[(t * k + j) * nl + i], acc);
         }
-        red_buf[i] = acc;
-        ss = fma(acc, acc, ss);
+        float x = VERIFY ? 0.0 + acc : acc;
+        red_buf[i] = x;
+        if (VERIFY) ss += x * x;
+        else ss = fma(x, x, ss);
     }
-    float inv = inversesqrt(block_sum(ss) / float(nl) + p.eps);
+    float total = block_sum(ss);
+    float inv = VERIFY ? fdiv(1.0, sqrt_(fdiv(total, float(nl)) + p.eps))
+                       : inversesqrt(total / float(nl) + p.eps);
     for (uint i = tid; i < nl; i += 256u) {
-        p.y.v[i] = red_buf[i] * inv * p.rnorm.v[i];
+        p.y.v[t * nl + i] = red_buf[i] * inv * p.rnorm.v[i];
     }
 }

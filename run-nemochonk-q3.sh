@@ -11,6 +11,19 @@ export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
 # 54 GB explicit weight budget (all 14,336 expert pairs + dense weights fit the 52.85 GiB Borealis heap).
 if [ -z "${STRATA_DS_GPU_EXPERTS:-}" ]; then export STRATA_DS_GPU_EXPERTS=54; fi
+# The Q3 target's Q6_K mask row has signed zero scales. Only greedy
+# proposals use this estimate, and only when every block scale is zero.
+# Set STRATA_DFLASH_MASK_RMS=0 to use the original embedding.
+if [[ ${1:-} == generate ]]; then
+    prev=
+    for arg in "$@"; do
+        if [[ $arg =~ ^--temp=0(\.0+)?$ || ( $prev == --temp && $arg =~ ^0(\.0+)?$ ) ]]; then
+            export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-2}"
+            export STRATA_DFLASH_MASK_RMS="${STRATA_DFLASH_MASK_RMS:-0.00003}"
+        fi
+        prev="$arg"
+    done
+fi
 # Inject the default model unless the caller passed one.
 has_model=0
 for a in "$@"; do case "$a" in --model|--model=*) has_model=1;; esac; done
