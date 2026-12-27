@@ -1,15 +1,32 @@
 #version 460
-layout(local_size_x = 256) in;
+layout(local_size_x = 1024) in;
 #include "common.glsl"
 // NemoChonk block input for a chunk of tokens: grid [1, nt, 1], token t = gl_WorkGroupID.y.
 // o[t, i] = rms_norm(w[0] x[t,0,i] + w[1] x[t,1,i] + w[2] x[t,2,i]) * norm[i].
+// The grid is a single workgroup per token, so the launch is latency-bound: 1024 invocations per token
+// (32 warps) instead of 256, and for n <= 4096 the mixed row stays in registers so the three streams are
+// read once instead of twice.
 layout(push_constant) uniform P { F32 x; F32 w; F32 norm; F32 o; uint n; float eps; } p;
 void main() {
     uint n = p.n, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
     uint xb = t * 3 * n, ob = t * n;
     float w0 = p.w.v[0], w1 = p.w.v[1], w2 = p.w.v[2];
+    if (n <= 4096u) {
+        uint i1 = tid + 1024u, i2 = tid + 2048u, i3 = tid + 3072u;
+        float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+        if (tid < n) v0 = w0 * p.x.v[xb + tid] + w1 * p.x.v[xb + n + tid] + w2 * p.x.v[xb + 2u * n + tid];
+        if (i1 < n) v1 = w0 * p.x.v[xb + i1] + w1 * p.x.v[xb + n + i1] + w2 * p.x.v[xb + 2u * n + i1];
+        if (i2 < n) v2 = w0 * p.x.v[xb + i2] + w1 * p.x.v[xb + n + i2] + w2 * p.x.v[xb + 2u * n + i2];
+        if (i3 < n) v3 = w0 * p.x.v[xb + i3] + w1 * p.x.v[xb + n + i3] + w2 * p.x.v[xb + 2u * n + i3];
+        float inv = fdiv(1.0, sqrt_(block_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3) / float(n) + p.eps));
+        if (tid < n) p.o.v[ob + tid] = v0 * inv * p.norm.v[tid];
+        if (i1 < n) p.o.v[ob + i1] = v1 * inv * p.norm.v[i1];
+        if (i2 < n) p.o.v[ob + i2] = v2 * inv * p.norm.v[i2];
+        if (i3 < n) p.o.v[ob + i3] = v3 * inv * p.norm.v[i3];
+        return;
+    }
     float s = 0.0;
-    for (uint i = tid; i < n; i += 256) { float v = w0 * p.x.v[xb + i] + w1 * p.x.v[xb + n + i] + w2 * p.x.v[xb + 2 * n + i]; s += v * v; }
+    for (uint i = tid; i < n; i += 1024u) { float v = w0 * p.x.v[xb + i] + w1 * p.x.v[xb + n + i] + w2 * p.x.v[xb + 2u * n + i]; s += v * v; }
     float inv = fdiv(1.0, sqrt_(block_sum(s) / float(n) + p.eps));
-    for (uint i = tid; i < n; i += 256) { float v = w0 * p.x.v[xb + i] + w1 * p.x.v[xb + n + i] + w2 * p.x.v[xb + 2 * n + i]; p.o.v[ob + i] = v * inv * p.norm.v[i]; }
+    for (uint i = tid; i < n; i += 1024u) { float v = w0 * p.x.v[xb + i] + w1 * p.x.v[xb + n + i] + w2 * p.x.v[xb + 2u * n + i]; p.o.v[ob + i] = v * inv * p.norm.v[i]; }
 }

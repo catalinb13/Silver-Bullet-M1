@@ -1030,10 +1030,13 @@ impl<'a> NemoModel<'a> {
                     let b = &*d.parts[0].be;
                     let nd = self.ndev.as_ref().unwrap();
                     let nl = &nd.layers[il];
-                    b.nemo_read_batch(xs_dev.addr(), nl.attn_hc.read(), nl.attn_norm.addr(), curs_dev.addr(), n, eps, nt).expect("nemochonk: prefill mixer input");
-                    if let Some(Some((rw, rn))) = nl.ffn.as_ref().map(|f| f.route.as_ref()) {
-                        b.nemo_read_batch(xs_dev.addr(), rw.addr(), rn.addr(), routed_dev.addr(), n, eps, nt).expect("nemochonk: prefill route input");
-                    }
+                    b.batch(&mut || {
+                        b.nemo_read_batch(xs_dev.addr(), nl.attn_hc.read(), nl.attn_norm.addr(), curs_dev.addr(), n, eps, nt)?;
+                        if let Some(Some((rw, rn))) = nl.ffn.as_ref().map(|f| f.route.as_ref()) {
+                            b.nemo_read_batch(xs_dev.addr(), rw.addr(), rn.addr(), routed_dev.addr(), n, eps, nt)?;
+                        }
+                        Ok(())
+                    }).expect("nemochonk: prefill mixer input");
                     let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
                     if let Some(vs) = snap {
                         d.nemo_gdp_chunk_snap_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min,
@@ -1100,10 +1103,13 @@ impl<'a> NemoModel<'a> {
                     let b = &*d.parts[0].be;
                     let nd = self.ndev.as_ref().unwrap();
                     let nl = &nd.layers[il];
-                    b.nemo_read_batch(xs_dev.addr(), nl.attn_hc.read(), nl.attn_norm.addr(), curs_dev.addr(), n, eps, nt).expect("nemochonk: prefill attention input");
-                    if let Some(Some((rw, rn))) = nl.ffn.as_ref().map(|f| f.route.as_ref()) {
-                        b.nemo_read_batch(xs_dev.addr(), rw.addr(), rn.addr(), routed_dev.addr(), n, eps, nt).expect("nemochonk: prefill attention route input");
-                    }
+                    b.batch(&mut || {
+                        b.nemo_read_batch(xs_dev.addr(), nl.attn_hc.read(), nl.attn_norm.addr(), curs_dev.addr(), n, eps, nt)?;
+                        if let Some(Some((rw, rn))) = nl.ffn.as_ref().map(|f| f.route.as_ref()) {
+                            b.nemo_read_batch(xs_dev.addr(), rw.addr(), rn.addr(), routed_dev.addr(), n, eps, nt)?;
+                        }
+                        Ok(())
+                    }).expect("nemochonk: prefill attention input");
                     let Mixer::Attn { q, k, v, o, idx_k, .. } = &self.layers[il].mixer else { unreachable!() };
                     let kv = nl.kv.as_ref().unwrap();
                     let dims = self.attn_dims();

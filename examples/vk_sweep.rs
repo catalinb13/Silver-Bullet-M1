@@ -143,9 +143,10 @@ impl VkCtx {
                 self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
                 self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
                 let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                let nobar = std::env::var_os("STRATA_SWEEP_NOBAR").is_some();
                 for i in 0..n {
                     self.dev.cmd_dispatch(cb, gx, gy, 1);
-                    if i + 1 < n { self.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]); }
+                    if i + 1 < n && !nobar { self.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]); }
                 }
                 self.dev.end_command_buffer(cb).unwrap();
             }
@@ -295,6 +296,32 @@ fn main() {
                     y.iter().map(|&v| v as f64).sum()
                 };
                 println!("{label:32} {:6.1} us ({:5.1} GB/s w) sum={sum:.3}", dt * 1e6, wb as f64 / dt / 1e9);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            }
+        }
+        "rb" => {
+            // rb <n> <nt> <iters> <spv:label>...  Times nemo_read_batch (grid [1, nt, 1]) with a barrier per dispatch,
+            // the way the model runs it: the push constants are x, w (3 floats), norm, o, n, eps.
+            let n: usize = args[2].parse().unwrap();
+            let nt: usize = args[3].parse().unwrap();
+            let iters: usize = args[4].parse().unwrap();
+            let x: Vec<f32> = (0..nt * 3 * n).map(|i| ((i as f32 * 0.7).sin()) * (1.0 + (i % 13) as f32 * 0.1)).collect();
+            let w = [0.5f32, 0.25, 0.125];
+            let norm: Vec<f32> = (0..n).map(|i| 1.0 + (i as f32 * 0.01).cos() * 0.5).collect();
+            let (_, _, xa, _) = ctx.alloc_host(nt * 3 * n * 4, Some(unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), nt * 3 * n * 4) }));
+            let (_, _, wa, _) = ctx.alloc_host(12, Some(unsafe { std::slice::from_raw_parts(w.as_ptr().cast(), 12) }));
+            let (_, _, na, _) = ctx.alloc_host(n * 4, Some(unsafe { std::slice::from_raw_parts(norm.as_ptr().cast(), n * 4) }));
+            let (_, _, oa, _) = ctx.alloc_host(nt * n * 4, None);
+            let mut pc = vec![];
+            push_u64(&mut pc, xa); push_u64(&mut pc, wa); push_u64(&mut pc, na); push_u64(&mut pc, oa);
+            push_u32(&mut pc, n as u32); push_f32(&mut pc, 1e-5);
+            for spec in &args[5..] {
+                let mut it = spec.split(':');
+                let spv = it.next().unwrap();
+                let label = it.next().unwrap_or(spv);
+                let pipe = ctx.load_pipe(spv, &[]);
+                let dt = ctx.run_timed(pipe, &pc, 1, nt as u32, iters, 3);
+                println!("{label:24} {:7.2} us/dispatch", dt * 1e6);
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }
             }
         }

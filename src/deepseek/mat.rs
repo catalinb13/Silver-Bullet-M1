@@ -2879,11 +2879,17 @@ pub(crate) mod dev {
                 }
                 Ok(())
             }).ok()?;
-            p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r)).ok()?;
-            if let Some((prev_conv, snap_qkv, _)) = snap {
-                p.be.dtod(&g.conv, 0, prev_conv, 0, 4 * 3 * ch).ok()?;
-                p.be.dtod(sc_buf, 0, snap_qkv, 0, 4 * nt * ch).ok()?;
-            }
+            // The conv step and the rollback snapshots all only read `qkv` and the pre-step conv state (the conv state
+            // update runs after them), so they share one batch instead of three barriers. The scan pair stays out of
+            // batches: its norm reads the scan's output.
+            p.be.batch(&mut || {
+                p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r))?;
+                if let Some((prev_conv, snap_qkv, _)) = snap {
+                    p.be.dtod(&g.conv, 0, prev_conv, 0, 4 * 3 * ch)?;
+                    p.be.dtod(sc_buf, 0, snap_qkv, 0, 4 * nt * ch)?;
+                }
+                Ok(())
+            }).ok()?;
             p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
             if let Some((_, _, snap_st)) = snap {
                 p.be.nemo_gdp_scan_snap(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snap_st.addr(),

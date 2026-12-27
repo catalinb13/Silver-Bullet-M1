@@ -1220,3 +1220,28 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
         }
     }
 }
+
+#[test]
+fn nemo_read_batch_matches_host() {
+    // The prompt-chunk form of `nemo_read`: grid [1, nt, 1], one workgroup per token. Exercises the register-cached
+    // fast path (n <= 4096) and the plain loop of the larger n.
+    for (bk, gpu) in common::backends_except(&["cuda"]) { // CUDA has no NemoChonk kernels yet
+        eprintln!("backend {bk}");
+        let g: &dyn Backend = &*gpu;
+        let mut s = 33;
+        for (n, nt) in [(3072usize, 4usize), (3072, 1), (5000, 3)] {
+            let x = rand(nt * 3 * n, &mut s, 2.0);
+            let (w, norm) = (rand(3, &mut s, 1.0), rand(n, &mut s, 1.5));
+            let (xb, wb, nb, ob) = (common::up(g, &x), common::up(g, &w), common::up(g, &norm), g.zeros::<f32>(nt * n).unwrap());
+            g.nemo_read_batch(xb.addr(), wb.addr(), nb.addr(), ob.addr(), n, 1e-5, nt).unwrap();
+            let got: Vec<f32> = common::down(g, &ob);
+            let mut want = vec![0f32; nt * n];
+            for t in 0..nt {
+                let sum: Vec<f32> = (0..n).map(|e| (0..3).map(|i| w[i] * x[t * 3 * n + i * n + e]).sum()).collect();
+                let inv = 1.0 / (sum.iter().map(|v| v * v).sum::<f32>() / n as f32 + 1e-5).sqrt();
+                for e in 0..n { want[t * n + e] = sum[e] * inv * norm[e]; }
+            }
+            assert!(rel(&got, &want) < 1e-5, "nemo_read_batch n={n} nt={nt} rel err {:e}", rel(&got, &want));
+        }
+    }
+}
