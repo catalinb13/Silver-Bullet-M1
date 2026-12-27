@@ -239,6 +239,9 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
     }
 }
 
+/// How many drafts `spec_decode` proposed and how many of them the target model accepted, for the reply's `timings`.
+type Drafted = (usize, usize);
+
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
 /// model ended the reply itself (EOS).
@@ -283,7 +286,7 @@ fn spec_decode(
     mut logits: Vec<f32>,
     n: usize,
     mut piece: impl FnMut(Part, &str) -> bool,
-) -> Result<(Vec<u32>, bool)> {
+) -> Result<(Vec<u32>, bool, Drafted)> {
     use crate::deepseek::mat::dev;
     let eos = tok.eos_ids();
     let (mut parts, mut out) = (Parts::new(tok), Vec::new());
@@ -425,7 +428,7 @@ fn spec_decode(
             out.len() as f64 / (tot_ms * 1e-3).max(1e-9),
         );
     }
-    Ok((out, eof))
+    Ok((out, eof, (tot_draft, tot_acc)))
 }
 
 /// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
@@ -444,7 +447,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
         let snap = m.init_verify_snap(blk, df.target_layers.len())?;
         let taps = df.target_layers.clone();
         let logits = m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_ctx_dev(d, addr, nt))?;
-        let (out, _) = spec_decode(&mut m, &mut df, &snap, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
+        let (out, _, _) = spec_decode(&mut m, &mut df, &snap, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
         out
     } else {
         let logits = m.prefill(&ids);
@@ -536,14 +539,27 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
 /// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state and the
 /// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else
-/// the model starts over.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool) -> Result<crate::serve::Own<'a>> {
+/// the model starts over. A `draft` model (`--draft-model`) proposes tokens with DFlash2; its K/V has to sit at the same
+/// position as the cache, so a drifted drafter resets the cache it cannot follow.
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::new(g)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     m.hold_experts();
     let max_ctx = m.cfg.n_ctx;
+    // The drafter is loaded here with the target and lives as long as it: the target keeps advancing its context.
+    let mut df = match draft {
+        Some(dg) => Some(super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, super::dev::CTX.min(max_ctx))?),
+        None => None,
+    };
+    let snap = match df.as_ref() {
+        Some(d) => {
+            let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, d.block_size);
+            Some(m.init_verify_snap(blk, d.target_layers.len())?)
+        }
+        None => None,
+    };
     // numbers the call ids of a request, so they differ across the turns of a conversation
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
@@ -553,9 +569,23 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
+        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && df.as_ref().is_none_or(|d| d.pos == m.toks.len()) {
+            m.toks.len()
+        } else {
+            m.reset();
+            if let Some(d) = df.as_mut() { d.reset(); }
+            0
+        };
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+        let logits = match df.as_mut() {
+            Some(d) => {
+                let taps = d.target_layers.clone();
+                crate::serve::alive(c, q.stream, || -> Result<Vec<f32>> {
+                    Ok(m.prefill_with_taps(&ids[keep..], &taps, |dev, addr, nt| d.commit_ctx_dev(dev, addr, nt))?)
+                })?
+            }
+            None => crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..])),
+        };
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -563,21 +593,33 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut alive = std::time::Instant::now();
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
-        let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
-            Part::Think => {
-                reasoning += s;
-                !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
+        let mut piece = |p: Part, s: &str| -> bool {
+            match p {
+                Part::Think => {
+                    reasoning += s;
+                    !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
+                }
+                // held back until the reply ends: the calls go out parsed
+                Part::Call => {
+                    if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
+                    !q.stream || crate::serve::held(c, &mut alive)
+                }
+                Part::Text => {
+                    let t = hold.push(s);
+                    (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
+                }
             }
-            // held back until the reply ends: the calls go out parsed
-            Part::Call => {
-                if s.is_empty() { bodies.push(String::new()); } else { *bodies.last_mut().unwrap() += s; }
-                !q.stream || crate::serve::held(c, &mut alive)
+        };
+        let (out, stopped, drafted) = match (df.as_mut(), snap.as_ref()) {
+            (Some(d), Some(sn)) => {
+                let (out, eof, dr) = spec_decode(&mut m, d, sn, tok, &mut smp, &mut steer, logits, n, &mut piece)?;
+                (out, eof, Some(dr))
             }
-            Part::Text => {
-                let t = hold.push(s);
-                (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
+            _ => {
+                let (out, eof) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, &mut piece);
+                (out, eof, None)
             }
-        });
+        };
         let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();
@@ -591,7 +633,8 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 c
             }).collect()
         };
-        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
+        let drafted = drafted.filter(|(proposed, _)| *proposed > 0).map(|(proposed, accepted)| ("dflash2", proposed, accepted));
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: drafted };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {
