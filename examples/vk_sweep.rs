@@ -261,7 +261,7 @@ fn main() {
             // selection (including ties) against the actual GPU score bits.
             let n: usize = args[2].parse().unwrap();
             let nt: usize = args[3].parse().unwrap();
-            assert!((2048..=262144).contains(&n) && nt > 0 && nt <= 16 && n >= 2048 + nt);
+            assert!((2048..=262144).contains(&n) && nt > 0 && nt <= 1024 && n >= 2048 + nt && n * nt <= 16 << 20);
             let mut seed = 41u32;
             let mut input = |len: usize| {
                 let (_, _, addr, ptr) = ctx.alloc_host(4 * len, None);
@@ -295,15 +295,39 @@ fn main() {
                 if reference.is_empty() { reference.extend_from_slice(current); }
                 else { assert!(reference == current, "different score bits for {name}"); }
             }
-            run("nemo_select", &[scores, ids], &[nt,n], None, nt, 1);
+            if let Ok(pattern) = std::env::var("STRATA_SWEEP_TIES") {
+                let data = unsafe { std::slice::from_raw_parts_mut(sp.cast::<u32>(), nt*n) };
+                for (i, v) in data.iter_mut().enumerate() {
+                    *v = match pattern.as_str() {
+                        "equal" => 0,
+                        "mixed" => if i % 127 == 0 { u32::MAX } else { *v & 15 },
+                        _ => panic!("expected equal or mixed"),
+                    };
+                }
+            }
+            let mut expected = Vec::with_capacity(nt*2048);
             for t in 0..nt {
                 let row = unsafe { std::slice::from_raw_parts(sp.cast::<u32>().add(t*n), n-nt+t+1) };
-                let got = unsafe { std::slice::from_raw_parts(ip.cast::<u32>().add(t*2048), 2048) };
                 let mut order: Vec<_> = (0..row.len() as u32).collect();
                 order.select_nth_unstable_by_key(2047, |&j| (!row[j as usize], j));
                 order[..2048].sort_unstable();
-                assert_eq!(got, &order[..2048]);
+                expected.extend_from_slice(&order[..2048]);
             }
+            let mut props = vk::PhysicalDeviceVulkan11Properties::default();
+            let mut device = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+            unsafe { ctx.instance.get_physical_device_properties2(ctx.pd, &mut device); }
+            let limits = device.properties.limits;
+            for name in ["nemo_select", "nemo_select_wide"] {
+                if name == "nemo_select_wide" && (props.subgroup_size != 32
+                    || limits.max_compute_work_group_invocations < 1024
+                    || limits.max_compute_work_group_size[0] < 1024
+                    || limits.max_compute_shared_memory_size < 16648) { continue; }
+                unsafe { std::ptr::write_bytes(ip, 0xff, nt*2048*4); }
+                run(name, &[scores, ids], &[nt,n], None, nt, 1);
+                let got = unsafe { std::slice::from_raw_parts(ip.cast::<u32>(), nt*2048) };
+                assert!(got == expected, "causal top-k mismatch for {name}");
+            }
+            if nt > 16 { return; } // Large sweeps isolate prefill selection.
             run("nemo_attend", &[input(nt*4096), input(n*256), input(n*256), ids, input(nt*4096)],
                 &[n-nt,16], Some(1.0/16.0), 16, nt);
         }

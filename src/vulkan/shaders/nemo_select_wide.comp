@@ -1,0 +1,87 @@
+#version 460
+#pragma use_vulkan_memory_model
+// Long rows on Apple GPUs. Each 32-lane subgroup owns a contiguous range
+// during compaction. The two counts preserve ascending IDs and earliest ties.
+#define WG 1024
+#define BANKS 16
+layout(local_size_x = WG) in;
+#include "common.glsl"
+layout(push_constant) uniform P { U32 scores; U32 ids; uint nt; uint nk; } p;
+shared uint hist[BANKS*256], threshold, rank;
+shared uvec2 counts[32];
+void main() {
+    uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x, n = p.nk-p.nt+t+1;
+    uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    if (n <= 2048) {
+        for (uint j = i; j < n; j += WG) p.ids.v[t*2048+j] = j;
+        return;
+    }
+    if (i == 0) { threshold = 0; rank = 2048; }
+    uint mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint j = i; j < BANKS*256; j += WG) hist[j] = 0;
+        barrier();
+        for (uint j = i; j < n; j += WG) {
+            uint v = p.scores.v[t*p.nk+j];
+            if ((v & mask) == threshold)
+                atomicAdd(hist[(warp % BANKS)*256 + ((v >> shift) & 255)], 1u);
+        }
+        barrier();
+        if (i < 256) {
+            uint count = 0;
+            [[unroll]] for (uint j = 0; j < BANKS; ++j) count += hist[j*256+i];
+            hist[i] = count;
+        }
+        barrier();
+        // A lane owns eight consecutive bins in descending order.
+        // Only the lane containing the rank updates the shared prefix.
+        if (warp == 0) {
+            uint total = 0, high = 255 - 8*lane;
+            [[unroll]] for (uint b = 0; b < 8; ++b) total += hist[high-b];
+            uint before = subgroupExclusiveAdd(total);
+            uint r = subgroupShuffle(rank, 0) - before;
+            if (r > 0 && r <= total) {
+                for (uint b = 0; b < 8; ++b) {
+                    uint count = hist[high-b];
+                    if (r <= count) {
+                        threshold |= (high-b) << shift;
+                        rank = r;
+                        break;
+                    }
+                    r -= count;
+                }
+            }
+        }
+        mask |= 255u << shift;
+        barrier();
+    }
+    // Count winners and ties in coalesced tiles. Only one subgroup scans
+    // the range totals, then all subgroups scatter their winners in parallel.
+    uint start = n*warp/(WG/32), end = n*(warp+1)/(WG/32);
+    uvec2 c = uvec2(0);
+    for (uint j = start+lane; j < end; j += 32) {
+        uint v = p.scores.v[t*p.nk+j];
+        c += uvec2(v > threshold, v == threshold);
+    }
+    c = subgroupAdd(c);
+    if (lane == 0) counts[warp] = c;
+    barrier();
+    if (warp == 0) {
+        uvec2 own = counts[lane];
+        uvec2 before = subgroupExclusiveAdd(own);
+        counts[lane] = uvec2(before.x + min(before.y,rank), rank - min(before.y,rank));
+    }
+    barrier();
+    uvec2 state = counts[warp];
+    for (uint base = start; base < end; base += 32) {
+        uint j = base + lane;
+        uint v = j < end ? p.scores.v[t*p.nk+j] : 0;
+        uvec2 flags = uvec2(j < end && v > threshold, j < end && v == threshold);
+        uvec2 prev = subgroupExclusiveAdd(flags);
+        if (flags.x != 0 || (flags.y != 0 && prev.y < state.y))
+            p.ids.v[t*2048 + state.x + prev.x + min(prev.y,state.y)] = j;
+        uvec2 total = subgroupAdd(flags);
+        uint take = min(total.y,state.y);
+        state += uvec2(total.x + take, -take);
+    }
+}

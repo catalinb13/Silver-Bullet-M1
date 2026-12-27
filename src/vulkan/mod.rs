@@ -303,6 +303,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
+    ("nemo_select_wide", include_bytes!("spv/nemo_select_wide.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
     ("nemo_attn_rows", include_bytes!("spv/nemo_attn_rows.spv")),
@@ -476,6 +477,7 @@ struct Inner {
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
     mm: bool,
     nemo_rows: bool,
+    nemo_wide: bool,
     check_nemo_rows: bool,
     /// Subgroup size of gemmi_mm / gemm_f_mm (they use no subgroup operation).
     mm_sg: u32,
@@ -971,7 +973,10 @@ impl Vk {
         } else { None };
         let nemo_rows = tune_flag("STRATA_VK_NEMO_ROWS", dev_props.vendor_id == 0x106b);
         let check_nemo_rows = std::env::var("STRATA_VK_NEMO_ROWS").as_deref() == Ok("check");
-        let inner = Inner { nemo_rows, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
+        let nemo_wide = tune_flag("STRATA_VK_NEMO_WIDE", dev_props.vendor_id == 0x106b)
+            && !wave64 && limits.max_compute_work_group_invocations >= 1024
+            && limits.max_compute_work_group_size[0] >= 1024 && smem_limit >= 16648;
+        let inner = Inner { nemo_wide, nemo_rows, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -3322,7 +3327,8 @@ impl Backend for Vk {
     }
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         self.run("nemo_scores", &[], [nk.div_ceil(8), nt, 1], &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
-        self.run("nemo_select", &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
+        let select = if self.0.nemo_wide { "nemo_select_wide" } else { "nemo_select" };
+        self.run(select, &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
     }
 
     fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
