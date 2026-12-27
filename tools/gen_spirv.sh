@@ -94,7 +94,6 @@ done
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=4 -DMAX_M=2 -o "$out/moe_gemv_u2_mxfp4_soa.spv" moe_gemv_um_mxfp4_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=2 -o "$out/moe_gemv_u2_mxfp4_dn_soa.spv" moe_gemv_um_mxfp4_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=64 -DLPR=4 -DMAX_M=4 -o "$out/moe_gemv_u4_mxfp4_soa.spv" moe_gemv_um_mxfp4_soa.comp
-"$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DFAST_WG=128 -DFAST_ROWS=4 -DMAX_M=1 -o "$out/moe_gemv_u1_mxfp4_dn_soa.spv" moe_gemv_tiles_mxfp4.comp
 "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DFAST_WG=64 -DFAST_ROWS=4 -DMAX_M=4 -o "$out/moe_gemv_u4_mxfp4_dn_soa.spv" moe_gemv_tiles_mxfp4.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=4 -o "$out/gemv_f_q5k_u4.spv" gemv_f_q5k_u4.comp
 for spec in "iq3s 21 64 2" "iq3xxs 18 64 2"; do
@@ -117,7 +116,7 @@ for spec in "mxfp4 39 136" "iq3s 21 110" "iq3xxs 18 98" "q8 8 272"; do
     "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DXM_TILE=16 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8s16_${1}_soa.spv" gemm_f_a8s.comp
 done
 # Multi-row zero-barrier uvec4 SoA GEMVs for small-batch verify (pp 2..16) and DFlash2 drafting.
-for m in 2 4 8; do
+for m in 2 4; do
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_q6k_m${m}_soa.spv" gemvn_f_soa.comp
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_q8_m${m}_soa.spv" gemvn_f_soa.comp
 done
@@ -132,8 +131,6 @@ done
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=32 -DMAX_M=4 -o "$out/gemvn_bf16_l32_m4.spv" gemvn_f_soa.comp
 # F16-activation multi-row GEMVs (1.5-2.1x faster on Q5_K/Q6_K/Q8_0 small-batch verify and DFlash2 drafting).
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=4 -o "$out/gemvn_q6k_f16_m4_soa.spv" gemvn_f_soa.comp
-"$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=4 -o "$out/gemvn_q8_f16_m4_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=4 -o "$out/gemvn_q5k_f16_m4.spv" gemvn_f_q5k_u4.comp
-"$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_WG=256 -DLPR=4 -DMAX_M=8 -o "$out/gemvn_q5k_f16_m8.spv" gemvn_f_q5k_u4.comp
 # NemoChonk GDN scan with per-token state snapshots for speculative verify rollback.
 "$glslc" --target-env=vulkan1.3 -O -DSNAP_STATE=1 -o "$out/nemo_gdp_scan_snap.spv" nemo_gdp_scan.comp

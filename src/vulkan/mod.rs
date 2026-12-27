@@ -116,7 +116,6 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_gemv_f_iq3s_soa", include_bytes!("spv/moe_gemv_f_iq3s_soa.spv")),
     ("moe_gemv_f_iq3xxs_soa", include_bytes!("spv/moe_gemv_f_iq3xxs_soa.spv")),
     ("moe_gemv_u1_mxfp4_soa", include_bytes!("spv/moe_gemv_u1_mxfp4_soa.spv")),
-    ("moe_gemv_u1_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_u1_mxfp4_dn_soa.spv")),
     ("moe_gemv_u2_mxfp4_soa", include_bytes!("spv/moe_gemv_u2_mxfp4_soa.spv")),
     ("moe_gemv_u2_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_u2_mxfp4_dn_soa.spv")),
     ("moe_gemv_u4_mxfp4_soa", include_bytes!("spv/moe_gemv_u4_mxfp4_soa.spv")),
@@ -124,10 +123,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemv_f_q5k_u4", include_bytes!("spv/gemv_f_q5k_u4.spv")),
     ("gemvn_q6k_m2_soa", include_bytes!("spv/gemvn_q6k_m2_soa.spv")),
     ("gemvn_q6k_m4_soa", include_bytes!("spv/gemvn_q6k_m4_soa.spv")),
-    ("gemvn_q6k_m8_soa", include_bytes!("spv/gemvn_q6k_m8_soa.spv")),
     ("gemvn_q8_m2_soa", include_bytes!("spv/gemvn_q8_m2_soa.spv")),
     ("gemvn_q8_m4_soa", include_bytes!("spv/gemvn_q8_m4_soa.spv")),
-    ("gemvn_q8_m8_soa", include_bytes!("spv/gemvn_q8_m8_soa.spv")),
     ("gemvn_f32_m4", include_bytes!("spv/gemvn_f32_m4.spv")),
     ("gemvn_f32_m8", include_bytes!("spv/gemvn_f32_m8.spv")),
     ("gemvn_f32_l16_m4", include_bytes!("spv/gemvn_f32_l16_m4.spv")),
@@ -138,9 +135,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_q5k_m8", include_bytes!("spv/gemvn_q5k_m8.spv")),
 ("f32_to_f16", include_bytes!("spv/f32_to_f16.spv")),
 ("gemvn_q6k_f16_m4_soa", include_bytes!("spv/gemvn_q6k_f16_m4_soa.spv")),
-("gemvn_q8_f16_m4_soa", include_bytes!("spv/gemvn_q8_f16_m4_soa.spv")),
 ("gemvn_q5k_f16_m4", include_bytes!("spv/gemvn_q5k_f16_m4.spv")),
-("gemvn_q5k_f16_m8", include_bytes!("spv/gemvn_q5k_f16_m8.spv")),
     ("nemo_wr", include_bytes!("spv/nemo_wr.spv")),
     ("moe_gemm_u4_iq3s_soa", include_bytes!("spv/moe_gemm_u4_iq3s_soa.spv")),
     ("moe_gemm_u4_iq3xxs_soa", include_bytes!("spv/moe_gemm_u4_iq3xxs_soa.spv")),
@@ -1874,7 +1869,6 @@ impl Vk {
                              &[&xa, &x16, &(cols as u32), &(xs as u32), &(cnt as u32), &(pad_nt as u32)])?;
                     let (kname, rpw) = match ty {
                         Q6K => ("gemvn_q6k_f16_m4_soa", 16),
-                        Q8_0 => ("gemvn_q8_f16_m4_soa", 16),
                         Q5K => ("gemvn_q5k_f16_m4", 16),
                         _ => return Ok(false),
                     };
