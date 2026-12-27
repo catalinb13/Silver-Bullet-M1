@@ -125,6 +125,11 @@ for m in 4 8; do
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_bf16_m${m}.spv" gemvn_f_soa.comp
     "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=4 -DMAX_M=$m -o "$out/gemvn_q5k_m${m}.spv" gemvn_f_q5k_u4.comp
 done
+# Few-row Q8_0 m4 GEMVs: the default LPR=8 puts only rows*8 threads on the GPU, so a 768x3072 latent projection
+# runs 48 WGs at 69 GB/s and a 256-row attn_k/v 16 WGs at 25 GB/s. LPR=32 (4 rows per workgroup) and LPR=16 with
+# a 256-thread workgroup fill the waves for rows <= 768 and rows <= 2048.
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=32 -DMAX_M=4 -o "$out/gemvn_q8_l32_m4_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=256 -DLPR=16 -DMAX_M=4 -o "$out/gemvn_q8_l16_m4_soa.spv" gemvn_f_soa.comp
 # Few-row F32/BF16 m4 GEMVs (routers, ssm_alpha/beta): one workgroup per row or two needs more lanes per
 # row than the default LPR=8, which leaves a 512x3072 router at 32 WGs / 152 GB/s and a 24x3072 gate at 2 WGs.
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=0 -DFAST_WG=128 -DLPR=16 -DMAX_M=4 -o "$out/gemvn_f32_l16_m4.spv" gemvn_f_soa.comp

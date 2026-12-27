@@ -1146,6 +1146,26 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                 assert!(err < tol, "gemvn {ty:?} nt={nt} rel err {err:e}");
             }
         }
+        // 1b. Q8_0 picks its lane count from the row count (`gemvn_q8_l32_m4_soa` <= 768, `gemvn_q8_l16_m4_soa`
+        // <= 2048, the LPR=8 kernel above): every branch must reproduce the host dot.
+        for &(rows, cols) in &[(256usize, 3072usize), (768, 3072), (1536, 3072), (3072, 3072)] {
+            let raw = make_quant_bytes(GgmlType::Q8_0, rows, cols, &mut s);
+            let wb = common::up(g, &raw);
+            let dst = g.alloc(raw.len()).unwrap();
+            g.repack_soa(GgmlType::Q8_0, rows, cols, 1, raw.len(), wb.addr(), dst.addr()).unwrap();
+            let gt = GpuTensor::new(GgmlType::Q8_0, rows, cols, dst).with_soa(true);
+            for nt in [2usize, 4] {
+                let x = rand(nt * cols, &mut s, 1.0);
+                let xb = common::up(g, &x);
+                let yb = g.zeros::<f32>(nt * rows).unwrap();
+                g.gemvn(&gt, xb.addr(), cols, yb.addr(), rows, nt).unwrap();
+                let got: Vec<f32> = common::down(g, &yb);
+                let mut want = Vec::with_capacity(nt * rows);
+                for t in 0..nt { want.extend(mat_ref_dot(GgmlType::Q8_0, &raw, rows, cols, &x[t * cols..(t + 1) * cols])); }
+                let err = rel(&got, &want);
+                assert!(err < 1e-3, "gemvn Q8_0 {rows}x{cols} nt={nt} rel err {err:e}");
+            }
+        }
         // 2. dflash_qknorm_rope (with and without RoPE) + dflash_attn (with and without SWA)
         let (nh, nkv, hd, start, b_len, win, eps, theta) = (4usize, 2usize, 128usize, 6usize, 4usize, 5usize, 1e-6f32, 10000.0f32);
         let qn = rand(hd, &mut s, 1.0);

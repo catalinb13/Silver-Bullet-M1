@@ -144,9 +144,28 @@ impl VkCtx {
                 self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, pc);
                 let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
                 let nobar = std::env::var_os("STRATA_SWEEP_NOBAR").is_some();
+                // `STRATA_SWEEP_BAR`: which barrier to time between the dispatches - 0 the backend's
+                // COMPUTE_SHADER -> COMPUTE_SHADER one, 1 the same with BY_REGION, 2 dst SHADER_READ only,
+                // 3 BOTTOM_OF_PIPE -> TOP_OF_PIPE with MEMORY access, 4 dst MEMORY_READ|MEMORY_WRITE, 5 two in a row.
+                let bar: usize = std::env::var("STRATA_SWEEP_BAR").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let cs = vk::PipelineStageFlags::COMPUTE_SHADER;
+                let mem = |src: vk::AccessFlags, dst: vk::AccessFlags| vk::MemoryBarrier::default().src_access_mask(src).dst_access_mask(dst);
+                let bar_cmd = |cb: vk::CommandBuffer| {
+                    let empty = vk::DependencyFlags::empty();
+                    match bar {
+                        1 => self.dev.cmd_pipeline_barrier(cb, cs, cs, vk::DependencyFlags::BY_REGION, &[mb], &[], &[]),
+                        2 => self.dev.cmd_pipeline_barrier(cb, cs, cs, empty, &[mem(vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::SHADER_READ)], &[], &[]),
+                        3 => self.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::PipelineStageFlags::TOP_OF_PIPE, empty,
+                            &[mem(vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)], &[], &[]),
+                        4 => self.dev.cmd_pipeline_barrier(cb, cs, cs, empty,
+                            &[mem(vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)], &[], &[]),
+                        5 => { for _ in 0..2 { self.dev.cmd_pipeline_barrier(cb, cs, cs, empty, &[mb], &[], &[]) } }
+                        _ => self.dev.cmd_pipeline_barrier(cb, cs, cs, empty, &[mb], &[], &[]),
+                    }
+                };
                 for i in 0..n {
                     self.dev.cmd_dispatch(cb, gx, gy, 1);
-                    if i + 1 < n && !nobar { self.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[mb], &[], &[]); }
+                    if i + 1 < n && !nobar { bar_cmd(cb); }
                 }
                 self.dev.end_command_buffer(cb).unwrap();
             }

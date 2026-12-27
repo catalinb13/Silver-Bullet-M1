@@ -125,6 +125,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_q6k_m4_soa", include_bytes!("spv/gemvn_q6k_m4_soa.spv")),
     ("gemvn_q8_m2_soa", include_bytes!("spv/gemvn_q8_m2_soa.spv")),
     ("gemvn_q8_m4_soa", include_bytes!("spv/gemvn_q8_m4_soa.spv")),
+    ("gemvn_q8_l16_m4_soa", include_bytes!("spv/gemvn_q8_l16_m4_soa.spv")),
+    ("gemvn_q8_l32_m4_soa", include_bytes!("spv/gemvn_q8_l32_m4_soa.spv")),
     ("gemvn_f32_m4", include_bytes!("spv/gemvn_f32_m4.spv")),
     ("gemvn_f32_m8", include_bytes!("spv/gemvn_f32_m8.spv")),
     ("gemvn_f32_l16_m4", include_bytes!("spv/gemvn_f32_l16_m4.spv")),
@@ -1887,6 +1889,10 @@ impl Vk {
                 (Q6K, 1..=2) => ("gemvn_q6k_m2_soa", 16),
                 (Q6K, _) => ("gemvn_q6k_m4_soa", 16),
                 (Q8_0, 1..=2) => ("gemvn_q8_m2_soa", 16),
+                // Few-row Q8_0 matrices (attn_k/v 256 rows, ffn_latent_down 768, attn_gate 1536) leave the
+                // LPR=8 kernel with too few threads: 4 lanes per 32-element block, 32 of them per row, fills it.
+                (Q8_0, _) if rows <= 768 => ("gemvn_q8_l32_m4_soa", 4),
+                (Q8_0, _) if rows <= 2048 => ("gemvn_q8_l16_m4_soa", 16),
                 (Q8_0, _) => ("gemvn_q8_m4_soa", 16),
                 (Q5K, 1..=4) => ("gemvn_q5k_m4", 32),
                 (Q5K, _) => ("gemvn_q5k_m8", 32),
