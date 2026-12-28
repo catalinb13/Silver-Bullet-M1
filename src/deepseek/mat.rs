@@ -224,6 +224,13 @@ pub(crate) mod dev {
         #[cfg(not(target_os = "linux"))]
         { usize::MAX }
     }
+    /// Env-gated harness diagnostic: host-read router gate scores and selected IDs for one
+    /// MoE layer. Cached so the default path pays one relaxed load; the caller also disables
+    /// verify graph capture while it is active because the readback synchronizes the queue.
+    pub(crate) fn route_diag_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("STRATA_NEMO_ROUTE_DIAG").is_some())
+    }
 
     #[derive(Default)]
     pub struct Dev {
@@ -2964,12 +2971,40 @@ pub(crate) mod dev {
             drop(owned);
             Some(())
         }
+        /// Harness diagnostic only (see `route_diag_enabled`): print the selected expert set, weights and
+        /// the margin between the k-th selected and best unselected router scores for every token.
+        #[allow(clippy::too_many_arguments)]
+        fn emit_route_diag(&self, lg: u64, bias: u64, ids: u64, wts: u64, nt: usize, k: usize, ne: usize, layer: usize, p0: usize) {
+            let Some(p) = self.parts.first() else { return };
+            let np = nt * k;
+            let (Ok(lgv), Ok(bv), Ok(iv), Ok(wv)) = (
+                p.be.get::<f32>(&Buf::new(lg, 4 * nt * ne, ()), 0, nt * ne),
+                p.be.get::<f32>(&Buf::new(bias, 4 * ne, ()), 0, ne),
+                p.be.get::<u32>(&Buf::new(ids, 4 * np, ()), 0, np),
+                p.be.get::<u32>(&Buf::new(wts, 4 * np, ()), 0, np),
+            ) else { return };
+            for t in 0..nt {
+                let mut ranked: Vec<(f32, usize)> = (0..ne).map(|i| {
+                    let sig = 1.0f32 / (1.0f32 + (-lgv[t * ne + i]).exp());
+                    (sig + bv[i], i)
+                }).collect();
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let kth = ranked[k - 1];
+                let next = if k < ne { ranked[k] } else { (f32::NAN, usize::MAX) };
+                let dev_ids: Vec<u32> = (0..k).map(|j| iv[t * k + j]).collect();
+                let want_ids: Vec<u32> = ranked[..k].iter().map(|&(_, i)| i as u32).collect();
+                let dwts: Vec<f32> = (0..k).map(|j| f32::from_bits(wv[t * k + j])).collect();
+                eprintln!("ROUTE il={layer} p0={p0} t={t} pos={} margin={:.6e} kth_score={:.6e} next_score={:.6e} kth_id={} next_id={} dev_match={} ids={:?} wts={:?}",
+                    p0 + t, kth.0 - next.0, kth.0, next.0, kth.1, next.1, dev_ids == want_ids, dev_ids, dwts);
+            }
+        }
+
         /// Device prefill MoE stage 1: projections from device addresses `xr`, `xc`, then `nemo_route`; returns the
         /// device slots or host ids and weights plus device addresses for the latent, shared and stage-2 buffers.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_moe_chunk_proj_route_dev(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: u64, xc: u64,
                                               nt: usize, lim: f32, bias: u64, k: usize, norm: bool, scale: f32, nf: usize,
-                                              direct: Option<(&Mat, &Mat)>) -> Option<NemoJob> {
+                                              direct: Option<(&Mat, &Mat)>, layer: usize, p0: usize) -> Option<NemoJob> {
             let p = self.parts.first()?;
             let all = [*gate, *lat, *up_sh, *down_sh];
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
@@ -3011,6 +3046,9 @@ pub(crate) mod dev {
                 p.be.gemm_dense(&ts[3], nt, upact, nu, shared, nd, 0)?;
                 Ok(())
             }).ok()?;
+            if route_diag_enabled() {
+                self.emit_route_diag(lg, bias, ids, wts, nt, k, ne, layer, p0);
+            }
             // Small batches can consume the router's token-major slots directly.
             // Only bulk-resident experts have a common base and stride.
             if let Some((up, down)) = direct

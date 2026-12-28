@@ -1390,7 +1390,8 @@ impl<'a> NemoModel<'a> {
         let graph_env_ok = !stages && snap.is_some() && dev_moe && direct_moe && reuse_scratch.is_some()
             && !self.dumping()
             && std::env::var_os("STRATA_NEMO_NO_VERIFY_GRAPH").is_none()
-            && std::env::var_os("STRATA_NEMO_VERIFY_REPLAY").is_none();
+            && std::env::var_os("STRATA_NEMO_VERIFY_REPLAY").is_none()
+            && !dev::route_diag_enabled();
         let graph_ready = graph_env_ok && lock().reserve_nemo_scratch(1 << 20).is_some();
         let mut prefetched = false;
         for il in 0..cfg.n_layer {
@@ -1450,7 +1451,7 @@ impl<'a> NemoModel<'a> {
                                     let bias = nl.ffn.as_ref().and_then(|f| f.bias.as_ref()).map(|b| b.addr());
                                     let job = if dev_moe { bias.and_then(|bias| d.nemo_moe_chunk_proj_route_dev(gate_inp, lat_down, up_sh, down_sh,
                                         routed_dev.addr(), curs_dev.addr(), nt, RELU_CLAMP, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale,
-                                        up_exps.rows / cfg.n_expert, direct_moe.then_some((up_exps, down_exps)))) } else { None };
+                                        up_exps.rows / cfg.n_expert, direct_moe.then_some((up_exps, down_exps)), il, p0)) } else { None };
                                     if let Some(j) = job { moe_job = Some(j); } else {
                                         let ch = b.get::<f32>(&curs_dev, 0, nt * n)?;
                                         let rh = b.get::<f32>(&routed_dev, 0, nt * n)?;
@@ -1585,7 +1586,7 @@ impl<'a> NemoModel<'a> {
                                     let bias = nl.ffn.as_ref().and_then(|f| f.bias.as_ref()).map(|b| b.addr());
                                     let job = if dev_moe { bias.and_then(|bias| d.nemo_moe_chunk_proj_route_dev(gate_inp, lat_down, up_sh, down_sh,
                                         routed_dev.addr(), curs_dev.addr(), nt, RELU_CLAMP, bias, cfg.n_used, cfg.weights_norm, cfg.weights_scale,
-                                        up_exps.rows / cfg.n_expert, direct_moe.then_some((up_exps, down_exps)))) } else { None };
+                                        up_exps.rows / cfg.n_expert, direct_moe.then_some((up_exps, down_exps)), il, p0)) } else { None };
                                     if let Some(j) = job { moe_job = Some(j); } else {
                                         let ch = b.get::<f32>(&curs_dev, 0, nt * n)?;
                                         let rh = b.get::<f32>(&routed_dev, 0, nt * n)?;
