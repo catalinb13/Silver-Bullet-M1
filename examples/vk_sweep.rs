@@ -262,6 +262,18 @@ fn main() {
             let n: usize = args[2].parse().unwrap();
             let nt: usize = args[3].parse().unwrap();
             assert!((2048..=262144).contains(&n) && nt > 0 && nt <= 1024 && n >= 2048 + nt && n * nt <= 16 << 20);
+            let mut props = vk::PhysicalDeviceVulkan11Properties::default();
+            let mut device = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+            unsafe { ctx.instance.get_physical_device_properties2(ctx.pd, &mut device); }
+            let limits = device.properties.limits;
+            let subgroup_size = props.subgroup_size;
+            let max_wg = limits.max_compute_work_group_invocations.min(limits.max_compute_work_group_size[0]);
+            let smem = limits.max_compute_shared_memory_size;
+            let smem_of = |name: &str| rusting_strata::vulkan::spv_smem::shared_bytes(name, &[], 0).unwrap_or(u32::MAX);
+            if max_wg < 256 {
+                println!("nemo-sparse: skipped (max workgroup size {max_wg} below 256-thread baseline kernels)");
+                return;
+            }
             let mut seed = 41u32;
             let mut input = |len: usize| {
                 let (_, _, addr, ptr) = ctx.alloc_host(4 * len, None);
@@ -318,15 +330,19 @@ fn main() {
                 order[..2048].sort_unstable();
                 expected.extend_from_slice(&order[..2048]);
             }
-            let mut props = vk::PhysicalDeviceVulkan11Properties::default();
-            let mut device = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
-            unsafe { ctx.instance.get_physical_device_properties2(ctx.pd, &mut device); }
-            let limits = device.properties.limits;
+            let can_select = max_wg >= 256 && smem >= smem_of("nemo_select");
+            let can_select_wide = subgroup_size == 32 && max_wg >= 1024 && smem >= smem_of("nemo_select_wide");
             for name in ["nemo_select", "nemo_select_wide"] {
-                if name == "nemo_select_wide" && (props.subgroup_size != 32
-                    || limits.max_compute_work_group_invocations < 1024
-                    || limits.max_compute_work_group_size[0] < 1024
-                    || limits.max_compute_shared_memory_size < 16648) { continue; }
+                let (can, need_wg, need_sg, need_smem) = if name == "nemo_select" {
+                    (can_select, 256, None, smem_of("nemo_select"))
+                } else {
+                    (can_select_wide, 1024, Some(32), smem_of("nemo_select_wide"))
+                };
+                if !can {
+                    let sg = need_sg.map_or(String::new(), |sg| format!("subgroup_size={sg}, "));
+                    println!("{name}: skipped (needs {sg}workgroup>={need_wg}, shared memory>={need_smem}; have subgroup_size={subgroup_size}, workgroup={max_wg}, shared memory={smem})");
+                    continue;
+                }
                 unsafe { std::ptr::write_bytes(ip, 0xff, nt*2048*4); }
                 run(name, &[scores, ids], &[nt,n], None, nt, 1);
                 let got = unsafe { std::slice::from_raw_parts(ip.cast::<u32>(), nt*2048) };
@@ -346,23 +362,45 @@ fn main() {
                 println!("{name}: {:.1} us", dt * 1e6);
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }
             };
-            attend("nemo_attend", o_old, 16);
-            attend("nemo_attend_fast", o_fast, 16);
-            attend("nemo_attend2", o_new, 8);
-            let old = unsafe { std::slice::from_raw_parts(o_old_p.cast::<f32>(), nt * 4096) };
-            let check = |label: &str, ptr: *mut u8| {
-                let new = unsafe { std::slice::from_raw_parts(ptr.cast::<f32>(), nt * 4096) };
-                let mut max_abs = 0f32;
-                let mut bad = 0usize;
-                for (&a, &b) in old.iter().zip(new) {
-                    if a.to_bits() != b.to_bits() { bad += 1; }
-                    max_abs = max_abs.max((a - b).abs());
+            let smem_attend = smem_of("nemo_attend");
+            let smem_fast = smem_of("nemo_attend_fast");
+            let smem_attend2 = smem_of("nemo_attend2");
+            let can_attend = max_wg >= 256 && smem >= smem_attend;
+            let can_fast = max_wg >= 512 && smem >= smem_fast;
+            let can_attend2 = max_wg >= 512 && subgroup_size == 32 && smem >= smem_attend2;
+            if can_attend {
+                attend("nemo_attend", o_old, 16);
+                let old = unsafe { std::slice::from_raw_parts(o_old_p.cast::<f32>(), nt * 4096) };
+                assert!(old.iter().all(|v| v.is_finite()), "nemo_attend non-finite attention output");
+                if can_fast { attend("nemo_attend_fast", o_fast, 16); }
+                if can_attend2 { attend("nemo_attend2", o_new, 8); }
+                let check = |label: &str, ptr: *mut u8| {
+                    let new = unsafe { std::slice::from_raw_parts(ptr.cast::<f32>(), nt * 4096) };
+                    let mut max_abs = 0f32;
+                    let mut bad = 0usize;
+                    for (&a, &b) in old.iter().zip(new) {
+                        assert!(a.is_finite() && b.is_finite(), "{label} non-finite attention output");
+                        if a.to_bits() != b.to_bits() { bad += 1; }
+                        max_abs = max_abs.max((a - b).abs());
+                    }
+                    assert!(max_abs.is_finite(), "{label} non-finite drift");
+                    println!("{label} vs attend: {bad} differing floats, max abs {max_abs:e}");
+                    assert!(max_abs < 1e-5, "{label} output drift {max_abs:e}");
+                };
+                if can_fast { check("attend_fast", o_fast_p); }
+                else { println!("attend_fast vs attend: skipped (needs workgroup>=512 and shared memory>={smem_fast}; have workgroup={max_wg}, shared memory={smem})"); }
+                if can_attend2 { check("attend2", o_new_p); }
+                else {
+                    let why = if max_wg < 512 { format!("workgroup {max_wg} below 512") }
+                        else if subgroup_size != 32 { format!("subgroup size {subgroup_size} is not 32") }
+                        else { format!("shared memory {smem} below {smem_attend2}") };
+                    println!("attend2 vs attend: skipped ({why})");
                 }
-                println!("{label} vs attend: {bad} differing floats, max abs {max_abs:e}");
-                assert!(max_abs < 1e-5, "{label} output drift {max_abs:e}");
-            };
-            check("attend_fast", o_fast_p);
-            check("attend2", o_new_p);
+            } else {
+                println!("nemo_attend and optimized sparse attention: skipped (needs workgroup>=256 and shared memory>={smem_attend}; have workgroup={max_wg}, shared memory={smem})");
+                println!("attend_fast vs attend: skipped (baseline nemo_attend unavailable)");
+                println!("attend2 vs attend: skipped (baseline nemo_attend unavailable)");
+            }
             if std::env::var_os("STRATA_SWEEP_F16").is_some() {
                 // Compare f32 and f16 cache kernels on identical f16-rounded values.
                 let (_, _, ks32, ks32_p) = ctx.alloc_host(4*n*128, None);
@@ -414,17 +452,9 @@ fn main() {
                         *v16_p.cast::<u16>().add(i) = half::f16::from_f32(y).to_bits();
                     }
                 }
-                let (subgroup_size, max_smem) = {
-                    let mut props6 = vk::PhysicalDeviceVulkan11Properties::default();
-                    let mut devp = vk::PhysicalDeviceProperties2::default().push_next(&mut props6);
-                    unsafe { ctx.instance.get_physical_device_properties2(ctx.pd, &mut devp); }
-                    let smem = devp.properties.limits.max_compute_shared_memory_size;
-                    drop(devp);
-                    (props6.subgroup_size, smem)
-                };
                 let (_, _, oa32, oa32_p) = ctx.alloc_host(4*nt*4096, None);
                 let (_, _, oa16, oa16_p) = ctx.alloc_host(4*nt*4096, None);
-                let two_head = subgroup_size == 32 && nt >= 7 && max_smem >= 32768;
+                let two_head = max_wg >= 512 && subgroup_size == 32 && nt >= 7 && smem >= smem_of("nemo_attend2_f16");
                 let (ka, va, name32, name16, gx) = if two_head {
                     (k32, v32, "nemo_attend2", "nemo_attend2_f16", 8)
                 } else { (k32, v32, "nemo_attend_fast", "nemo_attend_fast_f16", 16) };
@@ -438,14 +468,30 @@ fn main() {
                     println!("{name} f16-check: {:.1} us", dt * 1e6);
                     unsafe { ctx.dev.destroy_pipeline(pipe, None); }
                 };
-                att(name32, k32, v32, oa32);
-                att(name16, k16, v16, oa16);
-                let b32 = unsafe { std::slice::from_raw_parts(oa32_p.cast::<f32>(), nt*4096) };
-                let b16 = unsafe { std::slice::from_raw_parts(oa16_p.cast::<f32>(), nt*4096) };
-                let mut bad = 0usize; let mut max_abs = 0f32;
-                for (&a, &b) in b32.iter().zip(b16) { if a.to_bits()!=b.to_bits() { bad+=1; } max_abs = max_abs.max((a-b).abs()); }
-                println!("attend f16 vs f32: {bad} differing floats, max abs {max_abs:e}");
-                assert!(max_abs < 1e-6, "f16 attend differs: {max_abs}");
+                let smem_fast_f16 = smem_of("nemo_attend_fast_f16");
+                let can_f16_attend = max_wg >= 512 && smem >= smem_fast_f16;
+                if can_f16_attend {
+                    if nt >= 7 && !two_head {
+                        let why = if max_wg < 512 { format!("workgroup {max_wg} below 512") }
+                            else if subgroup_size != 32 { format!("subgroup size {subgroup_size} is not 32") }
+                            else { format!("shared memory {smem} below {}", smem_of("nemo_attend2_f16")) };
+                        println!("nemo_attend2 f16 vs f32: skipped ({why}); using attend_fast f16");
+                    }
+                    if two_head { println!("nemo_attend_fast f16 vs f32: skipped (two-head attend2 selected for nt>=7)"); }
+                    att(name32, k32, v32, oa32);
+                    att(name16, k16, v16, oa16);
+                    let b32 = unsafe { std::slice::from_raw_parts(oa32_p.cast::<f32>(), nt*4096) };
+                    let b16 = unsafe { std::slice::from_raw_parts(oa16_p.cast::<f32>(), nt*4096) };
+                    let mut bad = 0usize; let mut max_abs = 0f32;
+                    for (&a, &b) in b32.iter().zip(b16) {
+                        assert!(a.is_finite() && b.is_finite(), "non-finite f16 attention output");
+                        if a.to_bits()!=b.to_bits() { bad+=1; }
+                        max_abs = max_abs.max((a-b).abs());
+                    }
+                    assert!(max_abs.is_finite(), "non-finite f16 attention drift");
+                    println!("attend f16 vs f32: {bad} differing floats, max abs {max_abs:e}");
+                    assert!(max_abs < 1e-6, "f16 attend differs: {max_abs}");
+                } else { println!("attend f16 vs f32: skipped (needs workgroup>=512 and shared memory>={smem_fast_f16}; have workgroup={max_wg}, shared memory={smem})"); }
                 let _ = (qf_p, k32_p, v32_p, k16_p, v16_p, oa32_p, oa16_p, ks32_p, ks16_p, os32, os16);
             }
         }

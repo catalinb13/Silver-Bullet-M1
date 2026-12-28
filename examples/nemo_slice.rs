@@ -11,8 +11,10 @@ fn main() -> anyhow::Result<()> {
     let mut g = Gguf::open(path.as_ref())?;
     let cfg = NemoConfig::from_gguf(&g)?;
     let blocks = g.get("nemochonk.block_count")?.as_u64().unwrap();
-    let layers = 6;
-    anyhow::ensure!(cfg.n_layer >= layers);
+    // Prefix length is 6 layers by default; STRATA_SLICE_LAYERS selects a bounded
+    // larger prefix for scaled multi-layer cache/zero-copy measurements.
+    let layers: usize = std::env::var("STRATA_SLICE_LAYERS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    anyhow::ensure!(layers >= 1 && cfg.n_layer >= layers);
     eprintln!("full layers={} MoE={} attention={} prefix MoE={:?} KV={:?}", cfg.n_layer,
         cfg.n_ff_exp.iter().filter(|&&n| n>0).count(), cfg.n_head_kv.iter().filter(|&&n| n>0).count(),
         &cfg.n_ff_exp[..layers], &cfg.n_head_kv[..layers]);
