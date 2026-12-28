@@ -4754,7 +4754,7 @@ fn batch_order_dispatch_orders_dependent_compute() {
         Ok(())
     }).unwrap();
     let got = b.get::<f32>(&x, 0, n).unwrap();
-    if let Some((idx, &v)) = got.iter().enumerate().find(|(_, &v)| v != rounds as f32) {
+    if let Some((idx, v)) = got.iter().enumerate().find(|(_, v)| **v != rounds as f32) {
         let bad = got.iter().filter(|&&v| v != rounds as f32).count();
         panic!(
             "in-batch dependent adds: {bad} of {n} values differ from {rounds}; first bad index {idx} value {v} (missing order_dispatch or barrier)"
