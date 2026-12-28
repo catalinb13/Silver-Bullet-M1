@@ -53,6 +53,8 @@ pub const HOST_KV_GROW_ROWS: usize = 4096;
 pub struct ReserveBreakdown {
     pub device_kv: usize,
     pub host_kv: usize,
+    /// Peak transient copy while one host K/V vector reallocates at full context.
+    pub host_kv_growth: usize,
     pub gdn_state: usize,
     pub verify_snap: usize,
     pub sparse_work: usize,
@@ -112,10 +114,38 @@ pub fn device_kv_rows(cfg: &NemoConfig) -> usize {
     if cfg.n_ctx > DENSE_KV_ROWS && cfg.n_ctx <= DEVICE_SPARSE_MAX_CTX { cfg.n_ctx } else { DENSE_KV_ROWS }
 }
 
-/// Maximum populated host-cache rows the supported sparse path can hold (configured context capped
-/// at the 262,144-key indexer limit). The device cache and a host fallback copy can coexist.
+/// Row limit for the host K/V/index cache: the configured (possibly trained) context. Host K/V
+/// append is enforced against this bound so the reserve's `host_kv` term matches what can
+/// actually be allocated, including the trained 1,048,576 context when `--ctx` is omitted
+/// (`device_kv_rows` stays dense there, but host attention can still grow to `n_ctx`).
 pub fn host_kv_rows(cfg: &NemoConfig) -> usize {
-    cfg.n_ctx.min(DEVICE_SPARSE_MAX_CTX)
+    cfg.n_ctx
+}
+
+/// Whether appending `nt` rows at position `p0` stays within the accounted host K/V cache.
+pub fn host_kv_append_fits(cfg: &NemoConfig, p0: usize, nt: usize) -> bool {
+    p0.checked_add(nt).is_some_and(|rows| rows <= host_kv_rows(cfg))
+}
+
+/// Capacity in rows for a host K/V vector that must hold `rows`, grown in bounded
+/// `HOST_KV_GROW_ROWS` steps (capped at `max_rows`) so Vec doubling never overshoots the
+/// accounted cache capacity by more than one step.
+pub fn host_kv_capacity_rows(rows: usize, max_rows: usize) -> usize {
+    if rows >= max_rows { return max_rows; }
+    rows.div_ceil(HOST_KV_GROW_ROWS).saturating_mul(HOST_KV_GROW_ROWS).min(max_rows).max(rows)
+}
+
+/// Reserve capacity for `rows * width` f32 values in `v`, bounded by `max_rows * width`, using
+/// `try_reserve_exact` in bounded row steps so Vec doubling does not place an unchecked capacity
+/// spike on the host cache. Fails with a message when `rows > max_rows` or allocation fails.
+pub fn reserve_host_kv_rows(v: &mut Vec<f32>, rows: usize, width: usize, max_rows: usize) -> Result<(), String> {
+    if rows > max_rows { return Err(format!("host K/V rows {rows} exceed limit {max_rows}")); }
+    let needed = rows.checked_mul(width).ok_or_else(|| "host K/V size overflow".to_string())?;
+    if v.capacity() >= needed { return Ok(()); }
+    let target_rows = host_kv_capacity_rows(rows, max_rows);
+    let target = target_rows.checked_mul(width).ok_or_else(|| "host K/V capacity overflow".to_string())?;
+    let extra = target.saturating_sub(v.len());
+    v.try_reserve_exact(extra).map_err(|e| format!("host K/V reserve failed: {e}"))
 }
 
 fn attn_layers(cfg: &NemoConfig) -> usize { cfg.n_head_kv.iter().filter(|&&h| h > 0).count() }
@@ -127,6 +157,13 @@ fn kv_cache_bytes(cfg: &NemoConfig, rows: usize) -> usize {
     attn_layers(cfg).saturating_mul(rows).saturating_mul(width).saturating_mul(4)
 }
 
+/// Peak transient old-copy bytes during one host K/V vector reallocation at full context. Only
+/// one layer's vector reallocates at a time, and K/V rows are `head_dim` wide (`idx_dim` <= it
+/// for the target shape).
+fn host_kv_growth_bytes(cfg: &NemoConfig, host_rows: usize) -> usize {
+    host_rows.saturating_mul(cfg.head_dim.max(cfg.idx_dim)).saturating_mul(4)
+}
+
 /// Reserve breakdown for a NemoChonk model. `total` is the headroom that must remain available
 /// beyond the weight budget and pinned host mappings before admission.
 pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBreakdown {
@@ -134,6 +171,7 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     let host_rows = host_kv_rows(cfg);
     let device_kv = kv_cache_bytes(cfg, device_rows);
     let host_kv = kv_cache_bytes(cfg, host_rows);
+    let host_kv_growth = host_kv_growth_bytes(cfg, host_rows);
 
     let h = cfg.n_group;
     let dk = cfg.d_state;
@@ -190,13 +228,13 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     let staging = 2usize.saturating_mul(opts.stage_mb).saturating_mul(MIB);
 
     let terms = [
-        device_kv, host_kv, gdn_state, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
+        device_kv, host_kv, host_kv_growth, gdn_state, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
         device_scratch, logits_head, staging, opts.draft_bytes, opts.mapping_padding,
         opts.cow_page_headroom, opts.safety_headroom,
     ];
     let total = terms.into_iter().fold(0usize, usize::saturating_add);
     ReserveBreakdown {
-        device_kv, host_kv, gdn_state, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
+        device_kv, host_kv, host_kv_growth, gdn_state, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
         device_scratch, logits_head, staging, draft: opts.draft_bytes, mapping_padding: opts.mapping_padding,
         cow_pages: opts.cow_page_headroom, safety_headroom: opts.safety_headroom, total,
     }
@@ -641,14 +679,14 @@ mod tests {
         let b = slices(1024);
         assert!(b.prefill_scratch > a.prefill_scratch && b.prefill_buffers > a.prefill_buffers, "chunk terms must grow");
         for (name, term) in [
-            ("device_kv", a.device_kv), ("host_kv", a.host_kv), ("gdn_state", a.gdn_state), ("verify_snap", a.verify_snap),
+            ("device_kv", a.device_kv), ("host_kv", a.host_kv), ("host_kv_growth", a.host_kv_growth), ("gdn_state", a.gdn_state), ("verify_snap", a.verify_snap),
             ("sparse_work", a.sparse_work), ("prefill_scratch", a.prefill_scratch), ("prefill_buffers", a.prefill_buffers),
             ("device_scratch", a.device_scratch), ("logits_head", a.logits_head), ("staging", a.staging), ("draft", a.draft),
             ("mapping_padding", a.mapping_padding), ("cow_pages", a.cow_pages), ("safety_headroom", a.safety_headroom),
         ] {
             assert!(term > 0, "{name} must be a positive reserve term");
         }
-        assert_eq!(a.total, a.device_kv + a.host_kv + a.gdn_state + a.verify_snap + a.sparse_work + a.prefill_scratch
+        assert_eq!(a.total, a.device_kv + a.host_kv + a.host_kv_growth + a.gdn_state + a.verify_snap + a.sparse_work + a.prefill_scratch
             + a.prefill_buffers + a.device_scratch + a.logits_head + a.staging + a.draft + a.mapping_padding + a.cow_pages + a.safety_headroom);
 
         // 180k configured context: f32 device and host caches are both reserved, with GDN/verify/prefill/draft terms on top.
@@ -679,7 +717,54 @@ mod tests {
         // Omitted --ctx reports the trained 1,048,576 context; build_ndev takes the 2048-row dense path.
         assert_eq!(device_kv_rows(&target_config(1_048_576)), DENSE_KV_ROWS);
         assert_eq!(host_kv_rows(&target_config(180_000)), 180_000);
-        assert_eq!(host_kv_rows(&target_config(1_048_576)), DEVICE_SPARSE_MAX_CTX);
+        assert_eq!(host_kv_rows(&target_config(1_048_576)), 1_048_576);
+        // The configured context bounds every host append.
+        assert!(host_kv_append_fits(&target_config(1_048_576), 1_048_575, 1));
+        assert!(!host_kv_append_fits(&target_config(1_048_576), 1_048_576, 1));
+        assert!(!host_kv_append_fits(&target_config(180_000), 180_000, 1));
+        assert!(host_kv_append_fits(&target_config(180_000), 179_999, 1));
+        assert!(!host_kv_append_fits(&target_config(180_000), usize::MAX, 1), "overflow fails closed");
+    }
+
+    #[test]
+    fn host_kv_accounting_covers_full_trained_context_and_growth_overhead() {
+        let width = (2 * 256 + 128) * 4 * 8; // one f32 row across all eight attention layers
+        let cfg = target_config(1_048_576);
+        let full = reserve_breakdown(&cfg, &ReserveOptions::default());
+        assert_eq!(full.host_kv, 1_048_576 * width);
+        assert_eq!(full.host_kv_growth, 1_048_576 * 256 * 4);
+        // The old 262,144 cap under-reserved by exactly 15 GiB at full trained context.
+        let old_cap = DEVICE_SPARSE_MAX_CTX * width;
+        assert_eq!(full.host_kv - old_cap, 15 * GIB);
+        assert!(full.total > full.device_kv + full.host_kv + full.host_kv_growth + 5 * GIB);
+        // Host K/V reserve is monotonic in context and follows the enforced row limit.
+        let a = reserve_breakdown(&target_config(2048), &ReserveOptions::default());
+        let b = reserve_breakdown(&target_config(180_000), &ReserveOptions::default());
+        assert!(a.host_kv < b.host_kv && b.host_kv < full.host_kv);
+        assert_eq!(b.host_kv, 180_000 * width);
+        assert_eq!(b.host_kv_growth, 180_000 * 256 * 4);
+        // Target configured 180k: the device cache stays long, host cache matches the same rows.
+        assert_eq!(b.device_kv, b.host_kv);
+
+        // Capacity growth is bounded in fixed row steps and capped at the enforced limit.
+        assert_eq!(host_kv_capacity_rows(1, 180_000), HOST_KV_GROW_ROWS);
+        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS, 180_000), HOST_KV_GROW_ROWS);
+        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS + 1, 180_000), 2 * HOST_KV_GROW_ROWS);
+        assert_eq!(host_kv_capacity_rows(180_000, 180_000), 180_000);
+        assert_eq!(host_kv_capacity_rows(1, DENSE_KV_ROWS), DENSE_KV_ROWS);
+        assert_eq!(host_kv_capacity_rows(170_000, 180_000), 172_032);
+        assert_eq!(host_kv_capacity_rows(179_000, 180_000), 180_000);
+
+        // `reserve_host_kv_rows` uses bounded exact reservation and rejects rows past the limit.
+        let mut v: Vec<f32> = Vec::new();
+        reserve_host_kv_rows(&mut v, HOST_KV_GROW_ROWS + 1, 256, 180_000).unwrap();
+        let cap1 = v.capacity();
+        assert!(cap1 >= 2 * HOST_KV_GROW_ROWS * 256);
+        assert!(cap1 < 180_000 * 256);
+        v.resize((HOST_KV_GROW_ROWS + 1) * 256, 0.0);
+        reserve_host_kv_rows(&mut v, HOST_KV_GROW_ROWS + 2, 256, 180_000).unwrap();
+        assert_eq!(v.capacity(), cap1, "rows within the bounded step do not reallocate");
+        assert!(reserve_host_kv_rows(&mut v, 180_001, 256, 180_000).is_err());
     }
 
     #[test]

@@ -484,8 +484,8 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
         crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, MemAvailable {} MiB)", reserve >> 20, start_snap.available >> 20);
         return;
     }
-    crate::detail!("nemochonk: zero-copy admission reserve {} MiB (kv {}+{}, gdn {}, verify {}, sparse {}, prefill {}, device {}, logits {}, staging {}, draft {}, padding {}, cow {}, safety {}), budget {} MiB, MemAvailable {} MiB",
-        reserve >> 20, breakdown.device_kv >> 20, breakdown.host_kv >> 20, breakdown.gdn_state >> 20, breakdown.verify_snap >> 20,
+    crate::detail!("nemochonk: zero-copy admission reserve {} MiB (kv {}+{}+{} growth, gdn {}, verify {}, sparse {}, prefill {}, device {}, logits {}, staging {}, draft {}, padding {}, cow {}, safety {}), budget {} MiB, MemAvailable {} MiB",
+        reserve >> 20, breakdown.device_kv >> 20, breakdown.host_kv >> 20, breakdown.host_kv_growth >> 20, breakdown.gdn_state >> 20, breakdown.verify_snap >> 20,
         breakdown.sparse_work >> 20, (breakdown.prefill_scratch + breakdown.prefill_buffers) >> 20,
         breakdown.device_scratch >> 20, breakdown.logits_head >> 20, breakdown.staging >> 20, breakdown.draft >> 20,
         breakdown.mapping_padding >> 20, breakdown.cow_pages >> 20, breakdown.safety_headroom >> 20,
@@ -2366,6 +2366,16 @@ impl<'a> NemoModel<'a> {
         let xs: Vec<&[f32]> = curs.chunks_exact(n).collect();
         let mut p = proj(&[q, k, v, idx_k], &xs).into_iter();
         let (qp, kp, vp, ik) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
+        // Enforce the accounted host K/V row limit at the append boundary. The limit is the
+        // configured/trained context charged by `memory::host_kv_rows`, and capacity is reserved
+        // in bounded row steps so Vec growth cannot double past the accounted cache.
+        let host_rows = p0.saturating_add(nt);
+        assert!(memory::host_kv_append_fits(cfg, p0, nt),
+            "nemochonk: host K/V cache row limit {} exceeded ({} + {})", memory::host_kv_rows(cfg), p0, nt);
+        let max_rows = memory::host_kv_rows(cfg);
+        memory::reserve_host_kv_rows(&mut kv.idx, host_rows, id, max_rows).expect("nemochonk: host K/V cache allocation");
+        memory::reserve_host_kv_rows(&mut kv.k, host_rows, hd, max_rows).expect("nemochonk: host K/V cache allocation");
+        memory::reserve_host_kv_rows(&mut kv.v, host_rows, hd, max_rows).expect("nemochonk: host K/V cache allocation");
         let mut nk = vec![0f32; id];
         for t in 0..nt {
             layer_norm(&ik[t * id..(t + 1) * id], &k_norm.0, &k_norm.1, cfg.norm_eps, &mut nk);
