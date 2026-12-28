@@ -1,0 +1,536 @@
+//! NemoChonk memory admission: reserve terms, Linux pressure/swap checks and zero-copy caps.
+//!
+//! The weight budget covers plain and resident expert weights only. Everything allocated outside
+//! that budget (target K/V caches, recurrent state and verify snapshots, prefill/attention scratch,
+//! draft weights, untouched staging slots and the desktop/OS headroom) is reserved here and checked
+//! against live `MemAvailable` plus `/proc/pressure/memory` and swap I/O before zero-copy imports
+//! and before large device-path allocations.
+use super::{NemoConfig, HOUSEHOLDER};
+use crate::memory::MemoryPressure;
+use std::fmt;
+
+pub const MIB: usize = 1 << 20;
+pub const GIB: usize = 1 << 30;
+
+/// Worst-case verify snapshot width (DFlash block_size is clamped to 2..=16).
+pub const MAX_VERIFY_NT: usize = 16;
+/// DFlash target tap layers in the reference draft (0,10,19,29,39); reserve a little more.
+const TARGET_TAP_LAYERS: usize = 8;
+/// DFlash draft model allowance: weights (0.98 GB Q6/Q8) plus caches, selector codebook and scratch.
+pub const DRAFT_ALLOWANCE: usize = 2 * GIB;
+/// Desktop/OS/allocator/transient headroom kept free beyond reserved model-owned buffers.
+pub const SAFETY_HEADROOM: usize = 4 * GIB;
+/// Anonymous copy-on-write/page-table headroom and pinned-page-cache reclaim error allowance.
+pub const COW_PAGE_HEADROOM: usize = 512 * MIB;
+/// Per-import mapping alignment/padding allowance for all routed expert tensors (16 KiB alignment).
+pub const MAPPING_PADDING: usize = 16 * MIB;
+/// Shared 64 MiB score tile plus index selection workspace in `build_ndev`.
+pub const SPARSE_WORK: usize = 72 * MIB;
+/// Supported host sparse cache worst case at the 262,144-key indexer limit.
+const HOST_SPARSE_MAX: usize = 640 * MIB;
+/// The sparse indexer/key limit in the device path (`build_ndev`).
+pub const DEVICE_SPARSE_MAX_CTX: usize = 262_144;
+/// Dense device K/V row count when `build_ndev` does not take the long-context sparse path.
+pub const DENSE_KV_ROWS: usize = 2048;
+/// Default `STRATA_NEMO_STAGE_MB` host staging slot size (two slots are reserved).
+pub const DEFAULT_STAGE_MB: usize = 192;
+/// Default prefill chunk when `STRATA_NEMO_CHUNK` is unset (matches the forward default).
+pub const DEFAULT_CHUNK: usize = 1024;
+
+/// One measured or computed reserve term in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReserveBreakdown {
+    pub device_kv: usize,
+    pub host_kv: usize,
+    pub gdn_state: usize,
+    pub verify_snap: usize,
+    pub sparse_work: usize,
+    pub prefill_scratch: usize,
+    pub prefill_buffers: usize,
+    pub device_scratch: usize,
+    pub logits_head: usize,
+    pub staging: usize,
+    pub draft: usize,
+    pub mapping_padding: usize,
+    pub cow_pages: usize,
+    pub safety_headroom: usize,
+    pub total: usize,
+}
+
+impl ReserveBreakdown {
+    pub fn total(&self) -> usize { self.total }
+}
+
+/// Tunables that are explicit checks rather than model shape.
+#[derive(Clone, Debug)]
+pub struct ReserveOptions {
+    pub chunk: usize,
+    pub stage_mb: usize,
+    pub max_verify_nt: usize,
+    pub draft_bytes: usize,
+    pub safety_headroom: usize,
+    pub cow_page_headroom: usize,
+    pub mapping_padding: usize,
+}
+
+impl Default for ReserveOptions {
+    fn default() -> Self {
+        Self {
+            chunk: DEFAULT_CHUNK,
+            stage_mb: DEFAULT_STAGE_MB,
+            max_verify_nt: MAX_VERIFY_NT,
+            draft_bytes: DRAFT_ALLOWANCE,
+            safety_headroom: SAFETY_HEADROOM,
+            cow_page_headroom: COW_PAGE_HEADROOM,
+            mapping_padding: MAPPING_PADDING,
+        }
+    }
+}
+
+impl ReserveOptions {
+    pub fn from_env(chunk: usize) -> Self {
+        let stage_mb = std::env::var("STRATA_NEMO_STAGE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_STAGE_MB);
+        Self { chunk: chunk.max(1), stage_mb, ..Self::default() }
+    }
+}
+
+/// Number of K/V/index cache rows `build_ndev` allocates for a configured context. Long contexts
+/// in the sparse device window (`2048 < n_ctx <= 262144`) allocate `n_ctx` rows; everything else
+/// (including the trained 1M context when `--ctx` is omitted) takes the dense 2048-row path.
+pub fn device_kv_rows(cfg: &NemoConfig) -> usize {
+    if cfg.n_ctx > DENSE_KV_ROWS && cfg.n_ctx <= DEVICE_SPARSE_MAX_CTX { cfg.n_ctx } else { DENSE_KV_ROWS }
+}
+
+/// Maximum populated host-cache rows the supported sparse path can hold (configured context capped
+/// at the 262,144-key indexer limit). The device cache and a host fallback copy can coexist.
+pub fn host_kv_rows(cfg: &NemoConfig) -> usize {
+    cfg.n_ctx.min(DEVICE_SPARSE_MAX_CTX)
+}
+
+fn attn_layers(cfg: &NemoConfig) -> usize { cfg.n_head_kv.iter().filter(|&&h| h > 0).count() }
+fn rec_layers(cfg: &NemoConfig) -> usize { cfg.n_head_kv.iter().filter(|&&h| h == 0).count() }
+
+/// Bytes of the target K/V/index device cache for `rows` in the worst-case f32 format.
+fn kv_cache_bytes(cfg: &NemoConfig, rows: usize) -> usize {
+    let width = 2usize.saturating_mul(cfg.head_dim).saturating_add(cfg.idx_dim);
+    attn_layers(cfg).saturating_mul(rows).saturating_mul(width).saturating_mul(4)
+}
+
+/// Reserve breakdown for a NemoChonk model. `total` is the headroom that must remain available
+/// beyond the weight budget and pinned host mappings before admission.
+pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBreakdown {
+    let device_rows = device_kv_rows(cfg);
+    let host_rows = host_kv_rows(cfg);
+    let device_kv = kv_cache_bytes(cfg, device_rows);
+    let host_kv = kv_cache_bytes(cfg, host_rows);
+
+    let h = cfg.n_group;
+    let dk = cfg.d_state;
+    let dv = cfg.d_value;
+    let r = HOUSEHOLDER;
+    let ch = h.saturating_mul(dk.saturating_add(r.saturating_mul(dk.saturating_add(dv))));
+    let state_len = h.saturating_mul(dv).saturating_mul(dk);
+    let rec = rec_layers(cfg);
+    let conv_w = cfg.d_conv.saturating_mul(ch);
+    let work_len = cfg.n_embd.saturating_add(2 * ch).saturating_add(h).saturating_add(r * h)
+        .saturating_add(2 * h * dv).saturating_add(cfg.n_embd);
+    // Host `rec` plus device `NemoGdp` buffers for every recurrent layer.
+    let per_rec_host = (cfg.d_conv.saturating_sub(1).saturating_mul(ch).saturating_add(state_len)).saturating_mul(4);
+    let per_rec_dev = conv_w.saturating_add(h.saturating_mul(dk)).saturating_add(h).saturating_add(h.saturating_mul(dv))
+        .saturating_add(cfg.d_conv.saturating_sub(1).saturating_mul(ch)).saturating_add(state_len).saturating_add(work_len)
+        .saturating_mul(4);
+    let gdn_state = rec.saturating_mul(per_rec_host.saturating_add(per_rec_dev));
+
+    let verify_snap = reserve_verify_snap(cfg, opts.max_verify_nt, ch, state_len, rec);
+
+    let sparse_work = if cfg.n_ctx > DENSE_KV_ROWS {
+        SPARSE_WORK.saturating_add(if cfg.n_ctx > DEVICE_SPARSE_MAX_CTX { HOST_SPARSE_MAX } else { 0 })
+    } else { 0 };
+
+    let chunk = opts.chunk.max(1);
+    let gdn_words = 2usize.saturating_mul(ch).saturating_add(h).saturating_add(r * h).saturating_add(2 * h * dv);
+    let attn_words = 2 * cfg.n_head * cfg.head_dim + 2 * cfg.head_dim + cfg.idx_dim + cfg.n_embd + 512 + 4;
+    // Shared-expert/routed width (`n_ff_exp`) is multiplied by `n_used` in MoE stage-1 scratch;
+    // dense FFN width (`n_ff`) only contributes its own single activation block. Do not use one
+    // max width for both: the target dense layers are 12288 wide while routed experts are 4096.
+    let routed_ff = cfg.n_ff_exp.iter().copied().max().unwrap_or(0);
+    let dense_ff = cfg.n_ff.iter().copied().max().unwrap_or(0);
+    let k = cfg.n_used;
+    let sched_words_per_tok = (1 + 1 / 2 + 1 / 3) * 8 * k + 16;
+    let moe_words = cfg.n_expert.saturating_add(cfg.latent).saturating_add(routed_ff).saturating_add(cfg.n_embd)
+        .saturating_add(3 * k).saturating_add(cfg.latent).saturating_add(k.saturating_mul(routed_ff))
+        .saturating_add(k.saturating_mul(cfg.latent)).saturating_add(sched_words_per_tok);
+    let scratch_words = gdn_words.max(attn_words).max(moe_words).max(dense_ff);
+    let prefill_scratch = 4usize.saturating_mul(chunk).saturating_mul(scratch_words);
+    // Per-chunk device streams (`xs`, `curs`, `routed`, `upd`) and conservative host staging vectors.
+    let prefill_buffers = 24usize.saturating_mul(chunk).saturating_mul(cfg.n_embd)
+        .saturating_add(16usize.saturating_mul(chunk).saturating_mul(cfg.n_embd));
+    // `open` allocates x, y (4 * SCRATCH floats each) and the 16 MiB staging scratch before the budget.
+    let device_scratch = 2usize.saturating_mul(4 * crate::deepseek::mat::dev::SCRATCH)
+        .saturating_add(crate::deepseek::mat::dev::STAGE);
+    let logits_head = 4usize.saturating_mul(cfg.n_vocab).saturating_add(4usize.saturating_mul(cfg.n_embd));
+    let staging = 2usize.saturating_mul(opts.stage_mb).saturating_mul(MIB);
+
+    let terms = [
+        device_kv, host_kv, gdn_state, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
+        device_scratch, logits_head, staging, opts.draft_bytes, opts.mapping_padding,
+        opts.cow_page_headroom, opts.safety_headroom,
+    ];
+    let total = terms.into_iter().fold(0usize, usize::saturating_add);
+    ReserveBreakdown {
+        device_kv, host_kv, gdn_state, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
+        device_scratch, logits_head, staging, draft: opts.draft_bytes, mapping_padding: opts.mapping_padding,
+        cow_pages: opts.cow_page_headroom, safety_headroom: opts.safety_headroom, total,
+    }
+}
+
+fn reserve_verify_snap(cfg: &NemoConfig, max_nt: usize, ch: usize, state_len: usize, rec: usize) -> usize {
+    let max_nt = max_nt.max(1);
+    let prev_conv = rec.saturating_mul(4 * 3).saturating_mul(ch);
+    let snap_qkv = rec.saturating_mul(4usize.saturating_mul(max_nt)).saturating_mul(ch);
+    let snap_st = rec.saturating_mul(4usize.saturating_mul(max_nt)).saturating_mul(state_len);
+    let cur = 4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd);
+    let logits = 4usize.saturating_mul(max_nt).saturating_mul(cfg.n_vocab);
+    let taps = 4usize.saturating_mul(max_nt).saturating_mul(TARGET_TAP_LAYERS).saturating_mul(cfg.n_embd);
+    let tap_tmp = 4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd);
+    let ones = 4usize.saturating_mul(cfg.n_embd);
+    let xs = 12usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd);
+    let small = 3usize.saturating_mul(4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd));
+    let tiles = cfg.n_vocab.div_ceil(16);
+    let tile_pairs = 8usize.saturating_mul(max_nt).saturating_mul(tiles);
+    let argmax = 8usize.saturating_mul(max_nt);
+    [prev_conv, snap_qkv, snap_st, cur, logits, taps, tap_tmp, ones, xs, small, tile_pairs, argmax]
+        .into_iter().fold(0usize, usize::saturating_add)
+}
+
+/// Default reserve in bytes for the configured model and chunk.
+pub fn reserve_bytes(cfg: &NemoConfig, chunk: usize) -> usize {
+    reserve_breakdown(cfg, &ReserveOptions::from_env(chunk)).total
+}
+
+/// The target model's metadata shape, used by `deepseek::mat::reserve_for("nemochonk", ...)` when
+/// only `--ctx` and the chunk are available before a GGUF is parsed.
+pub fn target_config(n_ctx: usize) -> NemoConfig {
+    const ATTN: [usize; 8] = [3, 7, 12, 17, 22, 27, 32, 36];
+    const MOE: [usize; 28] = [3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37];
+    let n_layer = 40;
+    let n_head_kv = (0..n_layer).map(|i| usize::from(ATTN.contains(&i))).collect();
+    let n_ff_exp = (0..n_layer).map(|i| if MOE.contains(&i) { 4096 } else { 0 }).collect();
+    let n_ff = (0..n_layer).map(|i| if i == 0 || i == 1 || i == 38 || i == 39 { 12288 } else { 0 }).collect();
+    NemoConfig {
+        n_layer, n_ctx, n_embd: 3072, n_vocab: 262_144, n_head: 16, head_dim: 256, n_head_kv, n_ff, n_ff_exp,
+        eps: 1e-6, norm_eps: 1e-6, n_expert: 512, n_used: 10, latent: 768, weights_scale: 3.16, weights_norm: true,
+        idx_heads: 4, idx_dim: 128, idx_top_k: 2048, n_group: 24, d_state: 128, d_value: 64, d_conv: 4,
+        n_stream: 3, decay_min: None,
+    }
+}
+
+/// Target-shape reserve for callers that only have `--ctx` and the prefill chunk (the
+/// `deepseek::mat::reserve_for` string API before the GGUF is parsed).
+pub fn reserve_for_ctx(ctx: usize, chunk: usize) -> usize {
+    reserve_breakdown(&target_config(ctx), &ReserveOptions::from_env(chunk)).total
+}
+
+/// Byte budget for zero-copy imports: live available minus the reserve, capped by an explicit MiB
+/// control (`STRATA_NEMO_ZERO_COPY_MB`). Returns 0 when there is no room.
+pub fn zero_copy_budget(available: usize, reserve: usize, cap_mb: Option<usize>) -> usize {
+    let head = available.saturating_sub(reserve);
+    match cap_mb {
+        Some(mb) => head.min(mb.saturating_mul(MIB)),
+        None => head,
+    }
+}
+
+/// Whether one more imported layer (using its actual aligned/padded mapping length) fits both the
+/// running budget and the stated cap.
+pub fn mapped_layer_fits(used_mapped: usize, layer_mapped: usize, budget: usize) -> bool {
+    used_mapped.checked_add(layer_mapped).is_some_and(|n| n <= budget)
+}
+
+/// Conservative admission thresholds. Defaults refuse mapping when Linux reports sustained
+/// memory stalls (`some` avg10 > 5.0 or `full` avg10 > 2.0 — ambient desktop activity can leave
+/// sub-2 averages, while the true stall/swap path in the supervised full-model attempt reached
+/// 5.38), swap churn over 32 MiB per check, or less than 256 MiB of free swap when configured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PressurePolicy {
+    pub some_avg10_max: f32,
+    pub full_avg10_max: f32,
+    pub swap_delta_max: usize,
+    pub min_swap_free: usize,
+    pub require_psi: bool,
+    pub require_swap_io: bool,
+}
+
+impl Default for PressurePolicy {
+    fn default() -> Self {
+        Self { some_avg10_max: 5.0, full_avg10_max: 2.0, swap_delta_max: 32 * MIB, min_swap_free: 256 * MIB, require_psi: true, require_swap_io: true }
+    }
+}
+
+impl PressurePolicy {
+    pub fn from_env() -> Self { Self::from_env_with(|k| std::env::var(k).ok()) }
+
+    pub fn from_env_with(var: impl Fn(&str) -> Option<String>) -> Self {
+        let d = Self::default();
+        let f = |key: &str, default: f32| var(key).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(default);
+        let mib = |key: &str, default: usize| var(key).and_then(|v| v.parse::<usize>().ok()).map(|v| v.saturating_mul(MIB)).unwrap_or(default);
+        let flag = |key: &str, default: bool| match var(key).as_deref() { Some("0") => false, Some(_) => true, None => default };
+        Self {
+            some_avg10_max: f("STRATA_NEMO_PRESSURE_SOME_MAX", d.some_avg10_max),
+            full_avg10_max: f("STRATA_NEMO_PRESSURE_FULL_MAX", d.full_avg10_max),
+            swap_delta_max: mib("STRATA_NEMO_SWAP_DELTA_MAX_MB", d.swap_delta_max),
+            min_swap_free: mib("STRATA_NEMO_MIN_SWAP_FREE_MB", d.min_swap_free),
+            require_psi: flag("STRATA_NEMO_REQUIRE_PSI", d.require_psi),
+            require_swap_io: flag("STRATA_NEMO_REQUIRE_SWAP_IO", d.require_swap_io),
+        }
+    }
+}
+
+/// Reason an admission check refused to proceed. All variants fail closed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AdmissionFailure {
+    NoTelemetry,
+    NoPressureTelemetry,
+    NoSwapTelemetry,
+    PressureSome(f32),
+    PressureFull(f32),
+    SwapChurn(usize),
+    SwapFreeLow(usize),
+    Headroom { available: usize, pinned: usize, reserve: usize, need: usize },
+}
+
+impl fmt::Display for AdmissionFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::NoTelemetry => write!(f, "memory telemetry unavailable"),
+            Self::NoPressureTelemetry => write!(f, "memory pressure telemetry unavailable"),
+            Self::NoSwapTelemetry => write!(f, "swap activity telemetry unavailable"),
+            Self::PressureSome(v) => write!(f, "memory pressure some avg10 {v:.2} above threshold"),
+            Self::PressureFull(v) => write!(f, "memory pressure full avg10 {v:.2} above threshold"),
+            Self::SwapChurn(v) => write!(f, "swap I/O {:.1} MiB above per-check threshold", v as f64 / MIB as f64),
+            Self::SwapFreeLow(v) => write!(f, "swap free {:.1} MiB below floor", v as f64 / MIB as f64),
+            Self::Headroom { available, pinned, reserve, need } => write!(
+                f, "headroom insufficient: available {} MiB - pinned {} MiB < reserve {} MiB + need {} MiB",
+                available / MIB, pinned / MIB, reserve / MIB, need / MIB,
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AdmissionFailure {}
+
+/// Fail-closed admission decision from one telemetry snapshot and the previous swap counters.
+/// `pinned_mapped` is subtracted from `MemAvailable` because pinned file pages can still be
+/// counted as reclaimable page cache by the kernel.
+pub fn admit(
+    sample: Option<&MemoryPressure>,
+    prev_swap: Option<(u64, u64)>,
+    policy: &PressurePolicy,
+    pinned_mapped: usize,
+    reserve: usize,
+    need: usize,
+) -> Result<(), AdmissionFailure> {
+    let s = sample.ok_or(AdmissionFailure::NoTelemetry)?;
+    if policy.require_psi {
+        let some = s.psi_some_avg10.ok_or(AdmissionFailure::NoPressureTelemetry)?;
+        let full = s.psi_full_avg10.ok_or(AdmissionFailure::NoPressureTelemetry)?;
+        if some > policy.some_avg10_max { return Err(AdmissionFailure::PressureSome(some)); }
+        if full > policy.full_avg10_max { return Err(AdmissionFailure::PressureFull(full)); }
+    } else if let (Some(some), Some(full)) = (s.psi_some_avg10, s.psi_full_avg10) {
+        if some > policy.some_avg10_max { return Err(AdmissionFailure::PressureSome(some)); }
+        if full > policy.full_avg10_max { return Err(AdmissionFailure::PressureFull(full)); }
+    }
+    if policy.require_swap_io {
+        let (pin, pout) = (s.swap_in_pages.ok_or(AdmissionFailure::NoSwapTelemetry)?, s.swap_out_pages.ok_or(AdmissionFailure::NoSwapTelemetry)?);
+        if let Some((prev_in, prev_out)) = prev_swap {
+            let pages = pin.saturating_sub(prev_in).saturating_add(pout.saturating_sub(prev_out));
+            let bytes = usize::try_from(pages).unwrap_or(usize::MAX).saturating_mul(4096);
+            if bytes > policy.swap_delta_max { return Err(AdmissionFailure::SwapChurn(bytes)); }
+        }
+    } else if let (Some(pin), Some(pout), Some((prev_in, prev_out))) = (s.swap_in_pages, s.swap_out_pages, prev_swap) {
+        let pages = pin.saturating_sub(prev_in).saturating_add(pout.saturating_sub(prev_out));
+        let bytes = usize::try_from(pages).unwrap_or(usize::MAX).saturating_mul(4096);
+        if bytes > policy.swap_delta_max { return Err(AdmissionFailure::SwapChurn(bytes)); }
+    }
+    if s.swap_total > 0 && s.swap_free < policy.min_swap_free {
+        return Err(AdmissionFailure::SwapFreeLow(s.swap_free));
+    }
+    let effective = s.available.saturating_sub(pinned_mapped);
+    if effective < reserve.saturating_add(need) {
+        return Err(AdmissionFailure::Headroom { available: s.available, pinned: pinned_mapped, reserve, need });
+    }
+    Ok(())
+}
+
+/// Whether a device-path allocation of `need` bytes is permitted by live telemetry, keeping
+/// `reserve` free after it. Linux fails closed when telemetry is unavailable; other platforms
+/// keep the conservative admission-time reserve and proceed (telemetry is not available there).
+pub fn runtime_admission_ok(policy: &PressurePolicy, pinned_mapped: usize, reserve: usize, need: usize) -> Result<(), AdmissionFailure> {
+    #[cfg(target_os = "linux")]
+    {
+        let snap = crate::memory::linux_memory_pressure();
+        let prev = snap.as_ref().and_then(|s| s.swap_in_pages.zip(s.swap_out_pages));
+        admit(snap.as_ref(), prev, policy, pinned_mapped, reserve, need)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (policy, pinned_mapped, reserve, need);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryPressure;
+
+    fn sample(available_mib: usize) -> MemoryPressure {
+        MemoryPressure {
+            available: available_mib * MIB, swap_total: 8 * GIB, swap_free: 6 * GIB,
+            psi_some_avg10: Some(0.0), psi_full_avg10: Some(0.0), swap_in_pages: Some(100), swap_out_pages: Some(100),
+        }
+    }
+
+    fn slices(chunk: usize) -> ReserveBreakdown {
+        reserve_breakdown(&target_config(4096), &ReserveOptions { chunk, ..ReserveOptions::default() })
+    }
+
+    #[test]
+    fn reserve_terms_cover_model_shape_and_are_monotonic_in_context_and_chunk() {
+        let a = slices(512);
+        let b = slices(1024);
+        assert!(b.prefill_scratch > a.prefill_scratch && b.prefill_buffers > a.prefill_buffers, "chunk terms must grow");
+        for (name, term) in [
+            ("device_kv", a.device_kv), ("host_kv", a.host_kv), ("gdn_state", a.gdn_state), ("verify_snap", a.verify_snap),
+            ("sparse_work", a.sparse_work), ("prefill_scratch", a.prefill_scratch), ("prefill_buffers", a.prefill_buffers),
+            ("device_scratch", a.device_scratch), ("logits_head", a.logits_head), ("staging", a.staging), ("draft", a.draft),
+            ("mapping_padding", a.mapping_padding), ("cow_pages", a.cow_pages), ("safety_headroom", a.safety_headroom),
+        ] {
+            assert!(term > 0, "{name} must be a positive reserve term");
+        }
+        assert_eq!(a.total, a.device_kv + a.host_kv + a.gdn_state + a.verify_snap + a.sparse_work + a.prefill_scratch
+            + a.prefill_buffers + a.device_scratch + a.logits_head + a.staging + a.draft + a.mapping_padding + a.cow_pages + a.safety_headroom);
+
+        // 180k configured context: f32 device and host caches are both reserved, with GDN/verify/prefill/draft terms on top.
+        let half = reserve_breakdown(&target_config(90_000), &ReserveOptions::default());
+        let full = reserve_breakdown(&target_config(180_000), &ReserveOptions::default());
+        assert!(full.total > half.total && half.total > a.total);
+        let width = (2 * 256 + 128) * 4 * 8; // one f32 copy across eight attention layers
+        assert_eq!(full.device_kv, 180_000 * width);
+        assert_eq!(full.host_kv, 180_000 * width);
+        assert!(full.total > full.device_kv + full.host_kv + 5 * GIB, "new terms sit on top of the old KV + 5 GiB + staging reserve");
+        let old = full.device_kv + 5 * GIB + 2 * DEFAULT_STAGE_MB * MIB;
+        assert!(full.total > old);
+        // The MoE scratch term uses the 4096 routed width, not the 12288 dense width (which would
+        // multiply by n_used and over-reserve prefill by ~2.4x).
+        assert!(full.prefill_scratch < 300 * MIB, "target prefill scratch should be ~200-250 MiB at chunk 1024, not GB-scale");
+        let mut wider = target_config(180_000);
+        wider.n_ff[0] = 12_288;
+        let changed = reserve_breakdown(&wider, &ReserveOptions::default());
+        assert_eq!(changed.prefill_scratch, full.prefill_scratch, "dense FF width must not be multiplied by n_used");
+    }
+
+    #[test]
+    fn dense_row_formula_matches_build_ndev_paths() {
+        assert_eq!(device_kv_rows(&target_config(1024)), DENSE_KV_ROWS);
+        assert_eq!(device_kv_rows(&target_config(2048)), DENSE_KV_ROWS);
+        assert_eq!(device_kv_rows(&target_config(4096)), 4096);
+        assert_eq!(device_kv_rows(&target_config(180_000)), 180_000);
+        // Omitted --ctx reports the trained 1,048,576 context; build_ndev takes the 2048-row dense path.
+        assert_eq!(device_kv_rows(&target_config(1_048_576)), DENSE_KV_ROWS);
+        assert_eq!(host_kv_rows(&target_config(180_000)), 180_000);
+        assert_eq!(host_kv_rows(&target_config(1_048_576)), DEVICE_SPARSE_MAX_CTX);
+    }
+
+    #[test]
+    fn zero_copy_budget_respects_available_reserve_and_explicit_cap() {
+        let reserve = 10 * GIB;
+        assert_eq!(zero_copy_budget(47 * GIB, reserve, None), 37 * GIB);
+        assert_eq!(zero_copy_budget(47 * GIB, reserve, Some(4500)), 4500 * MIB, "explicit MiB cap binds");
+        assert_eq!(zero_copy_budget(12 * GIB, reserve, Some(4500)), 2 * GIB, "headroom binds before the cap");
+        assert_eq!(zero_copy_budget(8 * GIB, reserve, Some(4500)), 0, "no room below reserve");
+        assert!(mapped_layer_fits(0, 1480 * MIB, 3000 * MIB));
+        assert!(!mapped_layer_fits(2000 * MIB, 1480 * MIB, 3000 * MIB));
+        assert!(!mapped_layer_fits(usize::MAX, 1, 3000 * MIB), "overflow fails closed");
+    }
+
+    #[test]
+    fn admission_requires_headroom_after_pinned_pages_and_low_pressure() {
+        let policy = PressurePolicy::default();
+        let reserve = 8 * GIB;
+        // 47 GiB available, 2 GiB pinned counted reclaimable, 1 GiB needed: 44 GiB effective >= 9 GiB.
+        assert_eq!(admit(Some(&sample(47 * 1024)), Some((100, 100)), &policy, 2 * GIB, reserve, 1 * GIB), Ok(()));
+        // Pinned pages are subtracted from MemAvailable: 10 GiB available minus 3 GiB pinned leaves 7 < 8 GiB reserve.
+        assert!(matches!(admit(Some(&sample(10 * 1024)), None, &policy, 3 * GIB, reserve, 0), Err(AdmissionFailure::Headroom { .. })));
+        // Missing or malformed telemetry fails closed.
+        assert_eq!(admit(None, None, &policy, 0, reserve, 0), Err(AdmissionFailure::NoTelemetry));
+        let mut no_psi = sample(64 * 1024);
+        no_psi.psi_some_avg10 = None;
+        assert_eq!(admit(Some(&no_psi), None, &policy, 0, reserve, 0), Err(AdmissionFailure::NoPressureTelemetry));
+        let mut no_swap = sample(64 * 1024);
+        no_swap.swap_out_pages = None;
+        assert_eq!(admit(Some(&no_swap), None, &policy, 0, reserve, 0), Err(AdmissionFailure::NoSwapTelemetry));
+    }
+
+    #[test]
+    fn admission_rejects_pressure_swap_churn_and_low_swap_free() {
+        let policy = PressurePolicy::default();
+        let mut s = sample(64 * 1024);
+        s.psi_some_avg10 = Some(5.01);
+        assert_eq!(admit(Some(&s), None, &policy, 0, GIB, 0), Err(AdmissionFailure::PressureSome(5.01)));
+        s.psi_some_avg10 = Some(5.0);
+        s.psi_full_avg10 = Some(2.01);
+        assert_eq!(admit(Some(&s), None, &policy, 0, GIB, 0), Err(AdmissionFailure::PressureFull(2.01)));
+        // Thresholds are inclusive at the boundary; ambient sub-2 full PSI is tolerated.
+        s.psi_full_avg10 = Some(2.0);
+        assert_eq!(admit(Some(&s), Some((100, 100)), &policy, 0, GIB, 0), Ok(()));
+
+        let mut s = sample(64 * 1024);
+        s.swap_in_pages = Some(100 + (32 * MIB / 4096) as u64 + 1);
+        assert!(matches!(admit(Some(&s), Some((100, 100)), &policy, 0, GIB, 0), Err(AdmissionFailure::SwapChurn(_))));
+        // Without a previous sample the first check does not invent churn.
+        assert_eq!(admit(Some(&s), None, &policy, 0, GIB, 0), Ok(()));
+
+        let mut s = sample(64 * 1024);
+        s.swap_free = 255 * MIB;
+        assert_eq!(admit(Some(&s), None, &policy, 0, GIB, 0), Err(AdmissionFailure::SwapFreeLow(255 * MIB)));
+        // A host with no swap configured has swap_total == 0 and does not hit the swap-free floor.
+        s.swap_total = 0;
+        s.swap_free = 0;
+        assert_eq!(admit(Some(&s), None, &policy, 0, GIB, 0), Ok(()));
+    }
+
+    #[test]
+    fn pressure_policy_env_overrides_and_invalid_values_keep_defaults() {
+        let vars = |k: &str| match k {
+            "STRATA_NEMO_PRESSURE_SOME_MAX" => Some("2.5".into()),
+            "STRATA_NEMO_PRESSURE_FULL_MAX" => Some("0.25".into()),
+            "STRATA_NEMO_SWAP_DELTA_MAX_MB" => Some("64".into()),
+            "STRATA_NEMO_MIN_SWAP_FREE_MB" => Some("512".into()),
+            "STRATA_NEMO_REQUIRE_PSI" => Some("0".into()),
+            "STRATA_NEMO_REQUIRE_SWAP_IO" => Some("0".into()),
+            _ => None,
+        };
+        let p = PressurePolicy::from_env_with(vars);
+        assert_eq!((p.some_avg10_max, p.full_avg10_max), (2.5, 0.25));
+        assert_eq!((p.swap_delta_max, p.min_swap_free), (64 * MIB, 512 * MIB));
+        assert!(!p.require_psi && !p.require_swap_io);
+        let bad = PressurePolicy::from_env_with(|k| match k {
+            "STRATA_NEMO_PRESSURE_SOME_MAX" => Some("-1".into()),
+            "STRATA_NEMO_PRESSURE_FULL_MAX" => Some("NaN".into()),
+            "STRATA_NEMO_SWAP_DELTA_MAX_MB" => Some("oops".into()),
+            _ => None,
+        });
+        assert_eq!((bad.some_avg10_max, bad.full_avg10_max), (5.0, 2.0));
+        assert_eq!(bad.swap_delta_max, 32 * MIB);
+    }
+
+    #[test]
+    fn reserve_for_string_api_covers_target_shape() {
+        let r = reserve_for_ctx(180_000, 512);
+        let exact = reserve_breakdown(&target_config(180_000), &ReserveOptions { chunk: 512, ..ReserveOptions::from_env(512) }).total;
+        assert_eq!(r, exact);
+        // The fallback covers the old KV + 5 GiB + staging formula plus the new state/scratch/draft/pressure terms.
+        assert!(r > 180_000 * (2 * 256 + 128) * 4 * 8 + 5 * GIB);
+    }
+}

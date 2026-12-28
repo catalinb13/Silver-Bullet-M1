@@ -319,6 +319,12 @@ pub(crate) mod dev {
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
         budget.min(free.saturating_sub(margin).saturating_sub(reserve))
     }
+    /// Unified-memory cap for `capped_budget`: the shared heap is still bounded by the driver's free
+    /// figure and the live Linux `MemAvailable` snapshot. Without telemetry the driver figure stands
+    /// (rather than the whole heap, which previously let an explicit 54 GB budget bypass RAM).
+    fn unified_budget_cap(heap_total: usize, driver_free: usize, live_available: Option<usize>) -> usize {
+        heap_total.min(driver_free).min(live_available.unwrap_or(driver_free))
+    }
     /// Frees the GPUs and everything uploaded to them; the next `get` opens them again from the environment. For a
     /// server that changes models: call it once the model that used them is dropped.
     pub fn free() {
@@ -783,6 +789,20 @@ pub(crate) mod dev {
         assert_eq!(capped_budget(8 << 30, 8 << 30, 0, 1 << 30), 7 << 30);
         // A reserve and margin larger than free VRAM: no weight budget, not a wrapped one.
         assert_eq!(capped_budget(8 << 30, 1 << 30, 512 * mib, 1 << 30), 0);
+        // Unified explicit budgets are capped by live MemAvailable and the reserve, not by the heap size.
+        let cap = unified_budget_cap(60 << 30, 48 << 30, Some(44 << 30));
+        assert_eq!(cap, 44 << 30);
+        assert_eq!(capped_budget((54.0e9) as usize, cap, 0, 12 << 30), (32 << 30));
+        // Bounded 1.5 / 4.5 / 8 GB slice budgets are untouched when headroom is ample.
+        for gb in [1.5f64, 4.5, 8.0] {
+            let want = (gb * 1e9) as usize;
+            assert_eq!(capped_budget(want, unified_budget_cap(60 << 30, 48 << 30, Some(44 << 30)), 0, 8 << 30), want);
+        }
+        // Without telemetry the driver's free figure still caps an explicit budget below the heap.
+        assert_eq!(unified_budget_cap(60 << 30, 48 << 30, None), 48 << 30);
+        assert_eq!(capped_budget((54.0e9) as usize, unified_budget_cap(60 << 30, 48 << 30, None), 0, 0), 48 << 30);
+        // Degenerate memory queries (driver returned (1,1)) fail closed to ~0 rather than the heap.
+        assert_eq!(unified_budget_cap(60 << 30, 1, None), 1);
     }
     /// Gemma 4, Kolibri and Raon have a measured reserve that grows with `--ctx` and the chunk; the architectures
     /// without one keep the budget `free - margin`, which no `--ctx` or chunk changes.
@@ -1214,6 +1234,9 @@ pub(crate) mod dev {
         let total: usize = free.iter().sum();
         let unified = bes.len() == 1 && bes[0].unified_memory();
         let heap_total = info.first().map_or(0, |x| x.1);
+        // Re-read live Linux MemAvailable rather than relying only on the one-time `mem_info` snapshot:
+        // a desktop/other process can consume memory between backend open and the budget decision.
+        let live_available = mem_available_opt();
         let mut parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
             // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
             // that much free. State, K/V and prompt scratch come later and live outside the budget.
@@ -1229,11 +1252,19 @@ pub(crate) mod dev {
             };
             // `--vram-margin` of the caller, when it gave one: that much of this device stays free beyond the weights.
             // The architecture's reserve (K/V, state, prompt scratch) stays free on top of it.
-            let cap = if unified { heap_total } else { f };
+            // A unified heap is shared with the desktop: an explicit `STRATA_DS_GPU_EXPERTS` budget
+            // must not bypass available RAM. Cap by the live MemAvailable snapshot (or the driver's
+            // free figure when telemetry is unavailable / outside Linux), then deduct margin+reserve.
+            let cap = if unified { unified_budget_cap(heap_total, f, live_available) } else { f };
             let budget = capped_budget(budget, cap, margin_of(i), reserve());
+            let explicit_requested = gb.map_or(0usize, |g| (g * 1e9) as usize);
+            let clamped_explicit = gb.is_some() && unified && explicit_requested > budget;
             let device = ids[i];
             crate::say!("GPU {device}: {:.0} MiB free, weight budget {:.0} MiB (margin {:.0}, reserve {:.0})",
                 f as f64 / 1048576.0, budget as f64 / 1048576.0, margin_of(i) as f64 / 1048576.0, reserve() as f64 / 1048576.0);
+            if clamped_explicit {
+                crate::say!("GPU {device}: explicit weight budget clamped to {:.0} MiB by available memory and reserve", budget as f64 / 1048576.0);
+            }
             // Room for the plain weights before moving on to the next GPU: what is free, less the expert cache and a margin.
             // `STRATA_DS_ROOM_GB` sets that room by hand (DeepSeek keeps a layer's plain weights on one GPU, so this
             // splits the layers between the cards).
@@ -4839,6 +4870,13 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
         // Inkling 2 keeps its own reserve in `inkling2::forward` (the pool floor); this one stays 0.
         _ => (0, 0, 0),
     };
+    if arch == crate::nemochonk::ARCH {
+        // NemoChonk's reserve is a full NemoConfig-shaped formula (target K/V + host fallback,
+        // recurrent state, verify snapshots, sparse/attention/prefill scratch, draft, staging and
+        // headroom), so it cannot be expressed as the three linear constants above. The model path
+        // computes it from the actual GGUF config; this string fallback uses the target shape.
+        return crate::nemochonk::memory::reserve_for_ctx(ctx, chunk);
+    }
     fixed + per_chunk_token * chunk + per_ctx_token * ctx
 }
 /// The first GPU's backend, device name and (used, total) bytes of memory, for the server's side panel.

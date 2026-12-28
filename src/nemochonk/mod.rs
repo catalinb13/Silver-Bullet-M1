@@ -9,6 +9,7 @@ pub mod chat;
 mod dev;
 pub mod dflash;
 pub mod forward;
+pub mod memory;
 
 use crate::gguf::Gguf;
 use anyhow::{Context, ensure};

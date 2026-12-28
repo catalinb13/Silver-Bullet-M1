@@ -888,6 +888,23 @@ impl Engine {
     fn own_reserve(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        if arch == rusting_strata::nemochonk::ARCH {
+            // NemoChonk reserves its own K/V, recurrent/verify state, sparse/prefill scratch, draft,
+            // staging slots and pressure headroom from the parsed config, regardless of `--vram-margin`:
+            // the unified weight budget is also capped by live MemAvailable and this reserve.
+            let chunk = match self.chunk {
+                Some(ChunkArg::Fixed(n)) if (1..=(1 << 20)).contains(&n) => n,
+                _ => std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|n| (1..=(1 << 20)).contains(n)).unwrap_or(1024),
+            };
+            let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(self.ctx);
+            let ctx = rusting_strata::ctx_limit(trained);
+            let reserve = match rusting_strata::nemochonk::NemoConfig::from_gguf(g) {
+                Ok(cfg) => rusting_strata::nemochonk::memory::reserve_bytes(&cfg, chunk),
+                Err(_) => rusting_strata::deepseek::mat::reserve_for(arch, ctx, chunk),
+            };
+            rusting_strata::deepseek::mat::dev_set_reserve(reserve);
+            return;
+        }
         if !self.margin_given() {
             // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
             if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {

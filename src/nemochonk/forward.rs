@@ -6,6 +6,7 @@
 //! `forward_dev` runs one decode token with the streams on the GPU. The K/V and indexer caches
 //! are f32 values rounded to f16, like llama.cpp's f16 cache.
 use super::{HOUSEHOLDER, NemoConfig, RELU_CLAMP};
+use super::memory;
 use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
@@ -398,19 +399,29 @@ fn proj(ms: &[&Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
 
 fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f16::from_f32(v).to_f32()) }
 
-/// A private writable (copy-on-write) mapping of a model tensor, with enough padding that the
-/// absolute range rounded outward to `align` stays inside the mapping. Returns the mapping and
-/// the byte offset of the tensor data inside it.
-fn private_tensor_map(file: &std::fs::File, file_off: u64, len: usize, align: usize) -> Option<(memmap2::MmapMut, usize)> {
+/// Length of the private mapping `private_tensor_map` creates for a tensor span. Kept separate so
+/// the importer can account actual aligned/padded mapped bytes before making the mapping.
+fn mapped_span_len(file_len: u64, file_off: u64, len: usize, align: usize) -> Option<usize> {
     let align = align.max(4096) as u64;
-    let file_len = file.metadata().ok()?.len();
     let aligned_off = file_off & !(align - 1);
     let map_off = aligned_off.saturating_sub(align);
     let in_map = (file_off - map_off) as usize;
     let want = in_map.checked_add(len)?.checked_add(2 * align as usize)?;
     let avail = usize::try_from(file_len.saturating_sub(map_off)).ok()?;
     let map_len = want.min(avail);
-    if in_map.checked_add(len)? > map_len { return None; }
+    (in_map.checked_add(len)? <= map_len).then_some(map_len)
+}
+
+/// A private writable (copy-on-write) mapping of a model tensor, with enough padding that the
+/// absolute range rounded outward to `align` stays inside the mapping. Returns the mapping and
+/// the byte offset of the tensor data inside it.
+fn private_tensor_map(file: &std::fs::File, file_off: u64, len: usize, align: usize) -> Option<(memmap2::MmapMut, usize)> {
+    let align = align.max(4096) as u64;
+    let file_len = file.metadata().ok()?.len();
+    let map_len = mapped_span_len(file_len, file_off, len, align as usize)?;
+    let aligned_off = file_off & !(align - 1);
+    let map_off = aligned_off.saturating_sub(align);
+    let in_map = (file_off - map_off) as usize;
     let map = unsafe { memmap2::MmapOptions::new().offset(map_off).len(map_len).map_copy(&*file).ok()? };
     let start = map.as_ptr() as usize + in_map;
     let aligned_base = start & !(align as usize - 1);
@@ -433,27 +444,41 @@ fn importable_expert_pair(up: &Mat, down: &Mat, n_expert: usize,
 
 /// Import spilled routed-expert tensors zero-copy on a unified-memory backend when there is enough
 /// headroom, replacing repeated staging copies and enabling the direct GPU verify path for them.
+/// Admission is adaptive: every layer re-reads `MemAvailable`, `/proc/pressure/memory` and swap
+/// state, requires `available - mapped_pinned >= reserve`, and leaves a layer staged if the check
+/// or the pin itself would cross a pressure or headroom limit.
 fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deepseek::mat::dev::Dev) {
     if std::env::var("STRATA_NEMO_ZERO_COPY").as_deref() == Ok("0") { return; }
     if !dev.nemo_unified() { return; }
     let align = dev.nemo_host_import_align();
     if align == 0 { return; }
     let cfg = &model.cfg;
-    let attn_layers = cfg.n_head_kv.iter().filter(|&&h| h > 0).count();
-    // Reserve for the worst-case (f32) cache format; f16 is smaller when active. Fail closed if
-    // the Linux memory telemetry cannot be read. Also leave the two host-staging slots for any
-    // remaining spilled layers so indirect imports do not disable the faster staging path.
-    let kv_bytes = attn_layers.saturating_mul(cfg.n_ctx).saturating_mul((2 * cfg.head_dim + cfg.idx_dim) * 4);
-    let stage_mb = std::env::var("STRATA_NEMO_STAGE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(192);
-    let reserve = kv_bytes.saturating_add(5usize << 30).saturating_add(2usize.saturating_mul(stage_mb.saturating_mul(1 << 20)));
-    let Some(available) = crate::deepseek::mat::dev::mem_available_opt() else { return; };
-    let mut budget = available.saturating_sub(reserve);
-    if let Some(mb) = std::env::var("STRATA_NEMO_ZERO_COPY_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
-        budget = budget.min(mb.saturating_mul(1 << 20));
+    let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(super::memory::DEFAULT_CHUNK).max(1);
+    let breakdown = super::memory::reserve_breakdown(cfg, &super::memory::ReserveOptions::from_env(chunk));
+    let reserve = breakdown.total;
+    let policy = super::memory::PressurePolicy::from_env();
+    let Some(start_snap) = crate::memory::linux_memory_pressure() else {
+        crate::detail!("nemochonk: zero-copy mapping skipped: Linux memory telemetry unavailable (fail closed; reserve {} MiB)", reserve >> 20);
+        return;
+    };
+    let cap_mb = std::env::var("STRATA_NEMO_ZERO_COPY_MB").ok().and_then(|v| v.parse::<usize>().ok());
+    let budget = super::memory::zero_copy_budget(start_snap.available, reserve, cap_mb);
+    let mut last_available = start_snap.available;
+    let mut last_swap = start_snap.swap_in_pages.zip(start_snap.swap_out_pages);
+    let mut stopped: Option<String> = None;
+    if let Err(e) = super::memory::admit(Some(&start_snap), last_swap, &policy, 0, reserve, 0) {
+        crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, MemAvailable {} MiB)", reserve >> 20, start_snap.available >> 20);
+        return;
     }
+    crate::detail!("nemochonk: zero-copy admission reserve {} MiB (kv {}+{}, gdn {}, verify {}, sparse {}, prefill {}, device {}, logits {}, staging {}, draft {}, padding {}, cow {}, safety {}), budget {} MiB, MemAvailable {} MiB",
+        reserve >> 20, breakdown.device_kv >> 20, breakdown.host_kv >> 20, breakdown.gdn_state >> 20, breakdown.verify_snap >> 20,
+        breakdown.sparse_work >> 20, (breakdown.prefill_scratch + breakdown.prefill_buffers) >> 20,
+        breakdown.device_scratch >> 20, breakdown.logits_head >> 20, breakdown.staging >> 20, breakdown.draft >> 20,
+        breakdown.mapping_padding >> 20, breakdown.cow_pages >> 20, breakdown.safety_headroom >> 20,
+        budget >> 20, start_snap.available >> 20);
     if budget < 1 << 20 { return; }
     let t0 = std::time::Instant::now();
-    let (mut used, mut layers, mut imported, mut skipped) = (0usize, 0usize, 0usize, 0usize);
+    let (mut used, mut raw_used, mut layers, mut imported, mut skipped) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for il in 0..model.layers.len() {
         let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &model.layers[il].ffn else { continue };
         let (up_ty, down_ty) = (up_exps.ty, down_exps.ty);
@@ -472,13 +497,33 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
         let Some((up_stride, down_stride)) = importable_expert_pair(up_exps, down_exps, cfg.n_expert,
             (up_ft, up_span.2), (down_ft, down_span.2)) else { skipped += 1; continue; };
         let (up_len, down_len) = (up_span.2, down_span.2);
-        let pair = up_len.saturating_add(down_len);
-        if used.saturating_add(pair) > budget { skipped += 1; continue; }
+        let (up_file_len, down_file_len) = match (up_span.0.metadata().ok().map(|m| m.len()), down_span.0.metadata().ok().map(|m| m.len())) {
+            (Some(a), Some(b)) => (a, b),
+            _ => { skipped += 1; continue; }
+        };
+        // Account actual aligned/padded mapping lengths, not only the raw tensor spans.
+        let (Some(up_map_len), Some(down_map_len)) = (
+            mapped_span_len(up_file_len, up_span.1, up_len, align),
+            mapped_span_len(down_file_len, down_span.1, down_len, align)) else { skipped += 1; continue; };
+        let layer_mapped = up_map_len.saturating_add(down_map_len);
+        if !super::memory::mapped_layer_fits(used, layer_mapped, budget) { skipped += 1; continue; }
+        // Re-read live memory/pressure/swap state before each layer. `used` is counted as pinned
+        // because pinned page-cache pages may still be reported reclaimable in MemAvailable.
+        let pre = crate::memory::linux_memory_pressure();
+        if let Some(s) = &pre { last_available = s.available; last_swap = s.swap_in_pages.zip(s.swap_out_pages); }
+        if let Err(e) = super::memory::admit(pre.as_ref(), last_swap, &policy, used, reserve, layer_mapped) {
+            stopped = Some(format!("before layer {il}: {e}"));
+            break;
+        }
         if let (Some((up_map, up_at)), Some((down_map, down_at))) = (
             private_tensor_map(&up_span.0, up_span.1, up_len, align),
             private_tensor_map(&down_span.0, down_span.1, down_len, align)) {
             let up_slice = unsafe { std::slice::from_raw_parts(up_map.as_ptr().add(up_at), up_len) };
             let down_slice = unsafe { std::slice::from_raw_parts(down_map.as_ptr().add(down_at), down_len) };
+            let actual_layer = up_map.len().saturating_add(down_map.len());
+            if !super::memory::mapped_layer_fits(used, actual_layer, budget) {
+                skipped += 1; continue;
+            }
             let up_ok = dev.nemo_pin_host(up_slice).unwrap_or(false);
             let down_ok = up_ok && dev.nemo_pin_host(down_slice).unwrap_or(false);
             if down_ok {
@@ -493,30 +538,45 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
                 if !aligned(up_ty, up_addr, up_stride) || !aligned(down_ty, down_addr, down_stride) {
                     dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice); skipped += 1; continue;
                 }
+                // Post-pin recheck: pinning can fault pages and raise pressure. On failure roll the
+                // layer back to staging instead of continuing with an over-budget mapping.
+                let post = crate::memory::linux_memory_pressure();
+                let mapped_after = used.saturating_add(actual_layer);
+                if let Some(s) = &post { last_available = s.available; }
+                if let Err(e) = super::memory::admit(post.as_ref(), last_swap, &policy, mapped_after, reserve, 0) {
+                    dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice);
+                    stopped = Some(format!("after pinning layer {il}: {e}"));
+                    break;
+                }
                 let (up_key, down_key) = (up_slice.as_ptr() as usize, down_slice.as_ptr() as usize);
+                let (up_data, down_data) = (up_slice.as_ptr(), down_slice.as_ptr());
                 let (up_len_used, down_len_used) = (up_slice.len(), down_slice.len());
                 if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &mut model.layers[il].ffn {
-                    up_exps.data = unsafe { std::slice::from_raw_parts(up_slice.as_ptr(), up_len_used) };
-                    down_exps.data = unsafe { std::slice::from_raw_parts(down_slice.as_ptr(), down_len_used) };
+                    up_exps.data = unsafe { std::slice::from_raw_parts(up_data, up_len_used) };
+                    down_exps.data = unsafe { std::slice::from_raw_parts(down_data, down_len_used) };
                 }
-                model._host_imports.push((up_slice.as_ptr() as usize, up_len));
-                model._host_imports.push((down_slice.as_ptr() as usize, down_len));
+                model._host_imports.push((up_key, up_len));
+                model._host_imports.push((down_key, down_len));
                 model._host_maps.push(up_map);
                 model._host_maps.push(down_map);
                 dev.nemo_register_mapped(up_key, up_addr, up_len, up_stride, false);
                 dev.nemo_register_mapped(down_key, down_addr, down_len, down_stride, false);
-                used += pair; layers += 1; imported += 2;
+                used = mapped_after;
+                raw_used = raw_used.saturating_add(up_len.saturating_add(down_len));
+                layers += 1; imported += 2;
                 continue;
             }
             if up_ok { dev.nemo_unpin_host(up_slice); }
         }
         skipped += 1;
     }
+    let stop_note = stopped.as_ref().map_or(String::new(), |s| format!("; stopped: {s}"));
     if layers > 0 {
-        crate::say!("nemochonk: zero-copy mapped {} spilled expert tensors ({} layers, {} MiB) in {:.1} s; {} MiB left for long context/draft",
-            imported, layers, used >> 20, t0.elapsed().as_secs_f64(), available.saturating_sub(used) >> 20);
-    } else if skipped > 0 {
-        crate::say!("nemochonk: zero-copy expert mapping skipped ({} MiB budget, {} layers)", budget >> 20, skipped);
+        crate::say!("nemochonk: zero-copy mapped {} spilled expert tensors ({} layers, {} MiB mapped, {} MiB raw) in {:.1} s; {} MiB budget, reserve {} MiB, MemAvailable {} MiB{}",
+            imported, layers, used >> 20, raw_used >> 20, t0.elapsed().as_secs_f64(), budget >> 20, reserve >> 20, last_available >> 20, stop_note);
+    } else if skipped > 0 || stopped.is_some() {
+        crate::say!("nemochonk: zero-copy expert mapping skipped ({} MiB budget, {} layers){}",
+            budget >> 20, skipped, stop_note);
     }
 }
 
@@ -543,6 +603,13 @@ impl Drop for NemoModel<'_> {
 impl<'a> NemoModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = NemoConfig::from_gguf(g)?;
+        // Size the off-budget reserve from this model's config before the first `dev::get()` opens
+        // the weight budget. Production CLI paths call `own_reserve` with the same formula; direct
+        // callers and examples otherwise kept reserve 0 and let explicit unified budgets ignore
+        // K/V/state/scratch/draft room.
+        let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| (1..=(1 << 20)).contains(n)).unwrap_or(memory::DEFAULT_CHUNK);
+        crate::deepseek::mat::dev_set_reserve(memory::reserve_bytes(&cfg, chunk));
         // Unified memory (Vulkan iGPU, VK_EXT_external_memory_host): import the expert page ranges once and let every
         // expert read in place. No copy into device memory, no second resident copy, and no CPU expert fallback.
         if std::env::var("STRATA_MAP_EXPERTS").ok().as_deref() == Some("1")
@@ -784,6 +851,16 @@ impl<'a> NemoModel<'a> {
         let n = cfg.n_embd;
         let ok = |m: &Mat| m.gpu.is_some() && m.gpu != Some(crate::deepseek::mat::dev::STAGED);
         if !ok(&self.out_w) { return None; }
+        // Re-read live memory/pressure before the long target K/V caches, sparse workspace and
+        // decode buffers are allocated. This is advisory only: required device paths (bounded
+        // slices, run-nemochonk) must not fail because of ambient background pressure; zero-copy
+        // pinning remains the fail-closed admission point. Keep the warning in verbose logs.
+        let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(memory::DEFAULT_CHUNK).max(1);
+        let reserve = memory::reserve_bytes(cfg, chunk);
+        let pinned = self._host_maps.iter().map(|m| m.len()).sum::<usize>();
+        if let Err(e) = memory::runtime_admission_ok(&memory::PressurePolicy::from_env(), pinned, reserve, 0) {
+            crate::detail!("nemochonk: device KV/sparse admission warning: {e} (reserve {} MiB, pinned mapped {} MiB); continuing", reserve >> 20, pinned >> 20);
+        }
         // Allocate only one copy of the long cache. No zero fill is needed:
         // every causal row is written before it can be selected.
         let long = fast() && cfg.n_ctx > nd::CTX && cfg.n_ctx <= 262144
@@ -973,6 +1050,12 @@ impl<'a> NemoModel<'a> {
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         let ch = h * (dk + r * (dk + dv));
         let state_len = h * dv * dk;
+        let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(memory::DEFAULT_CHUNK).max(1);
+        let reserve = memory::reserve_bytes(cfg, chunk);
+        let pinned = self._host_maps.iter().map(|m| m.len()).sum::<usize>();
+        if let Err(e) = memory::runtime_admission_ok(&memory::PressurePolicy::from_env(), pinned, reserve, 0) {
+            crate::detail!("nemochonk: verify snapshot admission warning: {e} (reserve {} MiB, pinned mapped {} MiB); continuing", reserve >> 20, pinned >> 20);
+        }
         let d_arc = dev::get().unwrap();
         let d = d_arc.lock().unwrap();
         let b = &*d.parts[0].be;
@@ -2837,6 +2920,26 @@ mod tests {
         assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-6);
         assert_eq!(softplus(50.0), 50.0);
         assert!(softplus(-50.0) > 0.0);
+    }
+
+    #[test]
+    fn mapped_span_len_accounts_alignment_and_file_padding() {
+        let align = 16 * 1024;
+        let raw = 1_000_000usize;
+        let file_len = 64 * 1024 * 1024u64;
+        // A span at a 16 KiB aligned offset still gets one guard region before and after.
+        let n = mapped_span_len(file_len, 16 * 1024, raw, align).unwrap();
+        assert!(n > raw, "mapping includes 2*align padding");
+        assert_eq!(n, raw + 3 * align, "in_map=align plus two align guards");
+        // File end truncates the tail guard but the tensor range must still fit.
+        assert_eq!(mapped_span_len(1_900_000, 1024 * 1024, raw, align), None);
+        // Small unaligned span near the start.
+        let small = mapped_span_len(1 << 20, 4096, 4096, 4096).unwrap();
+        assert!(small >= 8192 && mapped_span_len(1 << 20, 4096, 2 << 20, 4096).is_none());
+        // Raw layer bytes understate accounted mapped bytes.
+        let mapped_pair = mapped_span_len(file_len, 16 * 1024, raw, align).unwrap()
+            + mapped_span_len(file_len, 2 * 1024 * 1024 + 123, raw, align).unwrap();
+        assert!(mapped_pair > 2 * raw);
     }
 
     #[test]
