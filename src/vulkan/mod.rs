@@ -2310,6 +2310,10 @@ impl Backend for Vk {
     /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
+    fn alloc_mapped(&self, bytes: usize) -> Option<(Buf, *mut u8)> {
+        if !self.0.igpu { return None; }
+        self.buf(bytes, HOST).ok()
+    }
 
     /// On an integrated GPU (`VK_EXT_external_memory_host`), import the mapped model pages so kernels read them in
     /// place: no copy into device memory and no second resident copy. A discrete GPU returns false (host reads over

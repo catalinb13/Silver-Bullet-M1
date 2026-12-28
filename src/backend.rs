@@ -254,6 +254,9 @@ pub trait Backend: Send {
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
+    /// Host-coherent mapped buffer the device can also read as a storage buffer address, returned with a CPU
+    /// pointer for direct fills. Unified-memory backends only; None falls back to staged transfers.
+    fn alloc_mapped(&self, _bytes: usize) -> Option<(Buf, *mut u8)> { None }
     /// `alloc_host` for a cache only the GPU reads (a sparse layer's K/V): the CPU attention never touches it, so
     /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
     /// to read from the GPU; the default is `alloc_host`.

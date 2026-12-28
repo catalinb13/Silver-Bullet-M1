@@ -31,6 +31,17 @@ pub(crate) mod dev {
     /// Holes in a `Part`'s `ts`. A `BTreeSet` so the lowest hole and the tail run are both cheap.
     type FreeTs = std::collections::BTreeSet<usize>;
     pub fn gpu_of(id: u32) -> usize { (id >> SHIFT) as usize }
+    pub(crate) struct HostSlot {
+        buf: Buf,
+        ptr: usize,
+        cap: usize,
+        signal: Option<crate::backend::HostSignal>,
+    }
+    pub(crate) struct HostStage {
+        slots: [HostSlot; 2],
+        waiter: crate::backend::SignalWaiter,
+        next: usize,
+    }
     pub(crate) struct Part {
         // Logical slot in Dev::parts. May differ from the physical --device index.
         index: usize,
@@ -41,6 +52,8 @@ pub(crate) mod dev {
         scr: Mutex<Buf>,
         /// `swiglu_chunk`'s staging slots for streamed experts (3 x `SLOT`), allocated on first use.
         slots: Mutex<Buf>,
+        /// Two host-mapped staging slots for direct unified-memory expert fills, plus each slot's last GPU signal.
+        host_stage: Mutex<Option<HostStage>>,
         /// Positions in `ts` whose `pin` was dropped: the pool re-pins the same expert over a long run, and without
         /// reuse its `ts` grows by a few entries a token. Sorted so the lowest hole and the tail run are both cheap.
         free_ts: std::collections::BTreeSet<usize>,
@@ -141,6 +154,19 @@ pub(crate) mod dev {
         Device { ids: u64, wts: u64, inv: u64, sched: u64 },
     }
     pub type NemoJob = (NemoRoutes, u64, u64, [u64; 3]);
+
+    fn mem_available() -> usize {
+        #[cfg(target_os = "linux")]
+        if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    let kb: usize = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    if kb > 0 { return kb * 1024; }
+                }
+            }
+        }
+        usize::MAX
+    }
 
     #[derive(Default)]
     pub struct Dev {
@@ -1050,7 +1076,7 @@ pub(crate) mod dev {
             // splits the layers between the cards).
             let room = std::env::var("STRATA_DS_ROOM_GB").ok().and_then(|v| v.parse::<f64>().ok())
                 .map_or(f.saturating_sub(budget + (768 << 20)), |g| (g * 1e9) as usize);
-            Some(Part { index: i, device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), free_ts: FreeTs::new(), arena: vec![], dense: None })
+            Some(Part { index: i, device, hits: 0, fills: 0, be, ts: vec![], x, y, stage, bytes: 0, budget, room, scr: Mutex::new(Buf::new(0, 0, ())), slots: Mutex::new(Buf::new(0, 0, ())), host_stage: Mutex::new(None), free_ts: FreeTs::new(), arena: vec![], dense: None })
         }).collect::<Option<Vec<_>>>()?;
         // The budget includes both plain weights and experts. At 95% the space outside it can be
         // smaller than a single layer, which would otherwise send every layer to the last GPU.
@@ -2923,19 +2949,75 @@ pub(crate) mod dev {
             let resident_ptr = |m: &Mat| m.gpu.filter(|&t| t != STAGED).and_then(|t| p.resident_ptr(t)).unwrap_or(0);
             let mut up_ptr: Vec<u64> = (0..n).map(|i| resident_ptr(&ups[i])).collect();
             let mut dn_ptr: Vec<u64> = (0..n).map(|i| resident_ptr(&downs[i])).collect();
-            let mut slots = p.slots.lock().unwrap();
-            if slots.len() < max_batch { *slots = p.be.alloc(max_batch.next_multiple_of(256)).ok()?; }
+            let mut dev_slots = p.slots.lock().unwrap();
+            let mut host_stage = p.host_stage.lock().unwrap();
+            let slot_cap = max_batch.next_multiple_of(256) + 4 * tile_words;
+            let mut host_mode = std::env::var("STRATA_NEMO_HOST_STAGE").as_deref() != Ok("0")
+                && max_batch > 0
+                && p.be.signal_waiter().is_some()
+                && mem_available() >= slot_cap.saturating_mul(2).saturating_add(4usize << 30);
+            if host_mode {
+                let grow = host_stage.as_ref().is_none_or(|h| h.slots.iter().any(|s| s.cap < slot_cap));
+                if grow {
+                    *host_stage = None;
+                    let waiter = p.be.signal_waiter().unwrap();
+                    let mk = || -> Option<HostSlot> {
+                        let (buf, ptr) = p.be.alloc_mapped(slot_cap)?;
+                        Some(HostSlot { buf, ptr: ptr as usize, cap: slot_cap, signal: None })
+                    };
+                    if let (Some(a), Some(b)) = (mk(), mk()) {
+                        *host_stage = Some(HostStage { slots: [a, b], waiter, next: 0 });
+                    } else {
+                        *host_stage = None;
+                        host_mode = false;
+                    }
+                }
+            }
+            if !host_mode && dev_slots.len() < max_batch { *dev_slots = p.be.alloc(max_batch.next_multiple_of(256)).ok()?; }
             let mut groups: Vec<Vec<u64>> = vec![Vec::new(); 2 * 2 * 7];
+            let prof = std::env::var_os("STRATA_NEMO_STAGE_PROF").is_some();
+            let (t_start, mut t_upload, mut t_up, mut t_dn, mut t_sync) = (std::time::Instant::now(), 0u128, 0u128, 0u128, 0u128);
+            let (mut staged_mats, mut staged_bytes) = (0usize, 0usize);
             for (bi, &(s, e)) in batches.iter().enumerate() {
-                // Upload this batch's missing matrices into the reusable buffer.
-                let mut off = 0usize;
-                for i in s..e {
-                    for (side, m) in [(0usize, &ups[i]), (1usize, &downs[i])] {
-                        if !staged(m) { continue; }
-                        p.be.htod(m.data, &slots, off).ok()?;
-                        let ptr = slots.addr() + off as u64;
-                        if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
-                        off += m.data.len().next_multiple_of(64);
+                // Upload this batch's missing matrices into the reusable buffer (host-mapped double buffer when enabled).
+                let tu = std::time::Instant::now();
+                let mut host_slot = None;
+                let mut tile_dev = p.y.addr();
+                if host_mode {
+                    let st = host_stage.as_mut().unwrap();
+                    let idx = st.next;
+                    st.next = (idx + 1) % 2;
+                    if let Some(sig) = st.slots[idx].signal.take() { (st.waiter)(sig).ok()?; }
+                    let slot = &mut st.slots[idx];
+                    let base = slot.ptr;
+                    let mut off = 0usize;
+                    let mut copies: Vec<(&[u8], usize)> = Vec::new();
+                    for i in s..e {
+                        for (side, m) in [(0usize, &ups[i]), (1usize, &downs[i])] {
+                            if !staged(m) { continue; }
+                            staged_mats += 1; staged_bytes += m.data.len();
+                            let ptr = slot.buf.addr() + off as u64;
+                            if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
+                            copies.push((m.data, off));
+                            off += m.data.len().next_multiple_of(64);
+                        }
+                    }
+                    copies.par_iter().for_each(|(src, off)| unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr(), (base + off) as *mut u8, src.len())
+                    });
+                    host_slot = Some(idx);
+                    tile_dev = slot.buf.addr() + max_batch as u64;
+                } else {
+                    let mut off = 0usize;
+                    for i in s..e {
+                        for (side, m) in [(0usize, &ups[i]), (1usize, &downs[i])] {
+                            if !staged(m) { continue; }
+                            staged_mats += 1; staged_bytes += m.data.len();
+                            p.be.htod(m.data, &dev_slots, off).ok()?;
+                            let ptr = dev_slots.addr() + off as u64;
+                            if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
+                            off += m.data.len().next_multiple_of(64);
+                        }
                     }
                 }
                 for g in &mut groups { g.clear(); }
@@ -2969,35 +3051,58 @@ pub(crate) mod dev {
                     }
                 }
                 if tiles.len() > tile_words / 2 { return None; }
-                if !tiles.is_empty() { p.be.htod(bytes_of(&tiles), &p.y, 0).ok()?; }
+                let tile_addr = if let Some(idx) = host_slot {
+                    let slot = &host_stage.as_ref().unwrap().slots[idx];
+                    let tbytes = tiles.len() * 8;
+                    if max_batch + tbytes > slot.cap { return None; }
+                    unsafe { std::ptr::copy_nonoverlapping(bytes_of(&tiles).as_ptr(), (slot.ptr as *mut u8).add(max_batch), tbytes) };
+                    tile_dev
+                } else {
+                    if !tiles.is_empty() { p.be.htod(bytes_of(&tiles), &p.y, 0).ok()?; }
+                    p.y.addr()
+                };
+                t_upload += tu.elapsed().as_nanos();
+                let tu2 = std::time::Instant::now();
                 p.be.batch(&mut || {
                     for (b, &bm) in bms.iter().enumerate() {
                         for soa_i in 0..2 {
                             let (toff, n_t) = ranges[0][soa_i][b];
                             if n_t == 0 { continue; }
                             let sf = if soa_i == 1 { crate::backend::SOA_W } else { 0 };
-                            p.be.gemm(ut, ur, uc, p.y.addr() + 8 * toff as u64, n_t, x, uc, nt, xrow_a, act_exp, nf, flag_of(bm) | sf)?;
+                            p.be.gemm(ut, ur, uc, tile_addr + 8 * toff as u64, n_t, x, uc, nt, xrow_a, act_exp, nf, flag_of(bm) | sf)?;
                         }
                     }
                     Ok(())
                 }).ok()?;
                 let (ps0, ps1) = (pair_start[s], pair_start[e]);
                 p.be.relu_sqr(act_exp + 4 * (ps0 * nf) as u64, (ps1 - ps0) * nf, lim).ok()?;
+                t_up += tu2.elapsed().as_nanos();
+                let td = std::time::Instant::now();
                 p.be.batch(&mut || {
                     for (b, &bm) in bms.iter().enumerate() {
                         for soa_i in 0..2 {
                             let (toff, n_t) = ranges[1][soa_i][b];
                             if n_t == 0 { continue; }
                             let sf = if soa_i == 1 { crate::backend::SOA_W } else { 0 };
-                            p.be.gemm(dt, dr, dc, p.y.addr() + 8 * toff as u64, n_t, act_exp, nf, np, 0, down_exp, nl, flag_of(bm) | sf)?;
+                            p.be.gemm(dt, dr, dc, tile_addr + 8 * toff as u64, n_t, act_exp, nf, np, 0, down_exp, nl, flag_of(bm) | sf)?;
                         }
                     }
                     Ok(())
                 }).ok()?;
-                // The next batch reuses the staging buffer and tile area: wait for this batch's readers.
-                if bi + 1 < batches.len() { p.be.sync().ok()?; }
+                t_dn += td.elapsed().as_nanos();
+                if let Some(idx) = host_slot {
+                    let st = host_stage.as_mut().unwrap();
+                    if let Some(sig) = p.be.kick_signal().ok().flatten() {
+                        st.slots[idx].signal = Some(sig);
+                    } else {
+                        p.be.sync().ok()?;
+                    }
+                } else if bi + 1 < batches.len() {
+                    let ts = std::time::Instant::now(); p.be.sync().ok()?; t_sync += ts.elapsed().as_nanos();
+                }
             }
-            drop(slots);
+            drop(dev_slots);
+            let t_fin = std::time::Instant::now();
             p.be.moe_combine_seq(combined_addr, down_exp, wts_a, inv_a, k, 0, 0, nl, nt).ok()?;
             // The latent buffer is free now; reuse it for the normalized latent.
             p.be.rms_norm(combined_addr, nl, rnorm, x, nl, nl, nt, eps).ok()?;
@@ -3005,6 +3110,11 @@ pub(crate) mod dev {
             p.be.gemm_dense(&ts[0], nt, x, lat_up.cols, out, lat_up.rows, 0).ok()?;
             p.be.add(out, shared, nt * lat_up.rows).ok()?;
             drop(owned);
+            if prof {
+                eprintln!("STAGE_PROF nt={nt} experts={n} staged_mats={staged_mats} staged_MiB={:.1} batches={} upload={:.2} up={:.2} down={:.2} sync={:.2} finish={:.2} total={:.2} ms",
+                    staged_bytes as f64 / 1048576.0, batches.len(), t_upload as f64 / 1e6, t_up as f64 / 1e6, t_dn as f64 / 1e6, t_sync as f64 / 1e6,
+                    t_fin.elapsed().as_nanos() as f64 / 1e6, t_start.elapsed().as_nanos() as f64 / 1e6);
+            }
             Some(())
         }
         /// Dense FFN for a chunk with device input/output addresses: `y = down(relu^2(up(x)))`, no host copies.
