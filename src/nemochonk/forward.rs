@@ -219,15 +219,6 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>, gate: &std::cell::RefCell<memory::PreloadGate>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
     let src = m.data;
-    if !name.contains("_exps") {
-        // Live pressure/headroom admission before every plain/dense upload; `PreloadGate` keeps
-        // the swap baseline and retries a transient refusal for a bounded interval only.
-        let repack_est = if m.ty == crate::quant::GgmlType::BF16 { m.data.len() / 64 * 33 } else { 0 };
-        let need = m.data.len().saturating_add(repack_est);
-        if let Err(e) = gate.borrow_mut().check(need, memory::UPLOAD_STAGING) {
-            anyhow::bail!("nemochonk: dense weight {name} upload refused by memory admission: {e}");
-        }
-    }
     let heap = if let Some(b) = repack_fp8(name, &m) {
         let mut p = packs.borrow_mut();
         (p.bf16, p.fp8) = (p.bf16 + m.data.len(), p.fp8 + b.len());
@@ -238,9 +229,19 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>, gate: &s
         p.boxes.push(b);
         true
     } else { false };
-    if let Some((backend, ..)) = crate::deepseek::mat::dev_info() {
+    let device_backend = crate::deepseek::mat::dev_info().map(|(backend, ..)| backend);
+    if let Some(backend) = device_backend {
         anyhow::ensure!(gpu_ok(m.ty, backend, name.contains("_exps")),
             "{name} is {}, which has no {backend} kernels (STRATA_DS_GPU=0 runs the model on the CPU)", m.ty.name());
+    }
+    if !name.contains("_exps") && device_backend.is_some() {
+        // Live pressure/headroom admission before every plain/dense upload; `PreloadGate` keeps
+        // the swap baseline and retries a transient refusal for a bounded interval only. At this
+        // point the GPU path is open, so a refused upload is a real allocation to prevent; CPU-only
+        // loads (no device backend) skip the check.
+        if let Err(e) = gate.borrow_mut().check(m.data.len(), memory::UPLOAD_STAGING) {
+            anyhow::bail!("nemochonk: dense weight {name} upload refused by memory admission: {e}");
+        }
     }
     if !name.contains("_exps") {
         m.gpu = crate::deepseek::mat::dev::get().and_then(|d| {
