@@ -2550,6 +2550,13 @@ impl Backend for Vk {
         self.0.barrier(cb, false);
         r
     }
+    fn order_dispatch(&self) -> anyhow::Result<()> {
+        let mut st = self.0.st();
+        if !st.batch { return Ok(()); }
+        let cb = self.0.cb(&mut st)?;
+        if st.dirty_xfer { self.0.barrier(cb, false); st.dirty_xfer = false; } else { self.0.barrier_compute(cb); }
+        Ok(())
+    }
     fn beside_overlaps(&self) -> bool { self.0.tq.is_some() }
     fn stalled(&self) -> bool { std::mem::take(&mut self.0.st().stalled) }
     /// With a transfer queue: the work so far is submitted, the copies of `f` go to the transfer queue after it, and
@@ -2940,7 +2947,7 @@ impl Backend for Vk {
             }
         }
         self.gemv(w, x, y)?;
-        if lim > 0.0 { self.relu_sqr(y, w.rows, lim)?; }
+        if lim > 0.0 { self.order_dispatch()?; self.relu_sqr(y, w.rows, lim)?; }
         Ok(())
     }
     fn moe_gemv_unique(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
@@ -3073,7 +3080,7 @@ impl Backend for Vk {
             }
         }
         self.moe_gemv_unique_soa(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, None, 0, soa)?;
-        if lim > 0.0 { self.relu_sqr(y, k * rows, lim)?; }
+        if lim > 0.0 { self.order_dispatch()?; self.relu_sqr(y, k * rows, lim)?; }
         Ok(())
     }
     fn supports_soa(&self) -> bool {

@@ -2009,6 +2009,16 @@ impl Backend for Gpu {
         r
     }
 
+    /// Inside `batch`, launches alternate between `stream` and `side` (and copies go to `side`): make both queues
+    /// wait for the work already queued on the other before recording any later op.
+    fn order_dispatch(&self) -> anyhow::Result<()> {
+        let n = self.nb.load(Relaxed);
+        if n >= BESIDE { return Ok(()); }
+        self.stream.join(&self.side)?;
+        self.side.join(&self.stream)?;
+        Ok(())
+    }
+
     fn beside_overlaps(&self) -> bool { true }
 
     fn batch_overlaps(&self) -> bool { true }

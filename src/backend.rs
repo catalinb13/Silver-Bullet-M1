@@ -324,6 +324,10 @@ pub trait Backend: Send {
     /// Queue the ops of `f`, none of which reads what another writes, with no ordering among them (Vulkan: no
     /// barriers between them); ops after the batch see all their results.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+    /// Order every op queued so far in the current batch before any op queued after this call. Callers use it inside
+    /// `batch` between dependent dispatches. Backends whose batch runs in one ordered stream (HIP) keep the no-op
+    /// default; outside a batch, the backend already orders consecutive ops.
+    fn order_dispatch(&self) -> anyhow::Result<()> { Ok(()) }
     /// Whether the ops of a `batch` run beside each other (CUDA: two streams, Vulkan: no barriers). Where they do not,
     /// the forward may merge a batched GEMV into an earlier launch instead.
     fn batch_overlaps(&self) -> bool { false }
@@ -469,12 +473,14 @@ pub trait Backend: Send {
     /// Exact m2 GEMV with NemoChonk ReLU^2 epilogue; false = caller runs `gemvn` + `relu_sqr`.
     fn gemvn_relu_sqr(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize, lim: f32) -> anyhow::Result<bool> {
         self.gemvn(w, x, x_stride, y, y_stride, nt)?;
+        self.order_dispatch()?;
         self.relu_sqr(y, nt * w.rows, lim)?;
         Ok(true)
     }
     /// Exact m2 GEMV adding a second output row-major buffer (`y += add`); false = caller runs `gemvn` + `add`.
     fn gemvn_add(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, add: u64, nt: usize) -> anyhow::Result<bool> {
         self.gemvn(w, x, x_stride, y, y_stride, nt)?;
+        self.order_dispatch()?;
         self.add(y, add, nt * w.rows)?;
         Ok(true)
     }
@@ -529,7 +535,7 @@ pub trait Backend: Send {
     /// `gemv` followed by optional clamped squared ReLU (`lim > 0`).
     fn gemv_relu(&self, w: &GpuTensor, x: u64, y: u64, lim: f32) -> anyhow::Result<()> {
         self.gemv(w, x, y)?;
-        if lim > 0.0 { self.relu_sqr(y, w.rows, lim)?; }
+        if lim > 0.0 { self.order_dispatch()?; self.relu_sqr(y, w.rows, lim)?; }
         Ok(())
     }
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()>;
@@ -546,7 +552,7 @@ pub trait Backend: Send {
     /// `moe_gemv_unique` followed by optional clamped squared ReLU (`lim > 0`).
     fn moe_gemv_unique_relu(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, lim: f32) -> anyhow::Result<()> {
         self.moe_gemv_unique(ty, rows, cols, w, stride, ids, k, x, x_stride, xg, y, None, 0)?;
-        if lim > 0.0 { self.relu_sqr(y, k * rows, lim)?; }
+        if lim > 0.0 { self.order_dispatch()?; self.relu_sqr(y, k * rows, lim)?; }
         Ok(())
     }
     /// `moe_gemv_unique_relu` over matrix-level SoA weights when `soa` is true.

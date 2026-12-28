@@ -2994,8 +2994,10 @@ pub(crate) mod dev {
                 let dev_ids: Vec<u32> = (0..k).map(|j| iv[t * k + j]).collect();
                 let want_ids: Vec<u32> = ranked[..k].iter().map(|&(_, i)| i as u32).collect();
                 let dwts: Vec<f32> = (0..k).map(|j| f32::from_bits(wv[t * k + j])).collect();
-                eprintln!("ROUTE il={layer} p0={p0} t={t} pos={} margin={:.6e} kth_score={:.6e} next_score={:.6e} kth_id={} next_id={} dev_match={} ids={:?} wts={:?}",
-                    p0 + t, kth.0 - next.0, kth.0, next.0, kth.1, next.1, dev_ids == want_ids, dev_ids, dwts);
+                let margin = kth.0 - next.0;
+                let wts_bits: Vec<u32> = dwts.iter().map(|w| w.to_bits()).collect();
+                eprintln!("ROUTE il={layer} p0={p0} t={t} pos={} margin={:.6e} margin_bits={} kth_score={:.6e} next_score={:.6e} kth_id={} next_id={} dev_match={} ids={:?} wts_bits={:?}",
+                    p0 + t, margin, margin.to_bits(), kth.0, next.0, kth.1, next.1, dev_ids == want_ids, dev_ids, wts_bits);
             }
         }
 
@@ -4196,6 +4198,285 @@ pub(crate) mod dev {
             let y = p.be.get(&p.y, 0, yo).ok()?;
             drop(owned);
             Some(y)
+        }
+    }
+
+    /// Batch-contract tests for the NemoChonk MoE dispatches: a mock backend records every dispatch's reads and
+    /// writes and flags a read of an address written earlier in the same batch without `order_dispatch` between.
+    #[cfg(test)]
+    mod batch_contract_tests {
+        use super::*;
+        use crate::backend::{Backend, Buf, GpuTensor};
+        use crate::quant::GgmlType;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Clone, Debug)]
+        enum SpyEvent {
+            BatchStart,
+            BatchEnd,
+            Order,
+            Op { name: &'static str, reads: Vec<u64>, writes: Vec<u64> },
+        }
+
+        struct SpyLog {
+            batch: usize,
+            events: Vec<SpyEvent>,
+        }
+
+        struct SpyCore {
+            log: Mutex<SpyLog>,
+            next_addr: AtomicU64,
+        }
+
+        impl SpyCore {
+            fn new() -> Arc<Self> {
+                Arc::new(Self { log: Mutex::new(SpyLog { batch: 0, events: Vec::new() }), next_addr: AtomicU64::new(0x1000) })
+            }
+            fn op(&self, name: &'static str, reads: &[u64], writes: &[u64]) {
+                self.log.lock().unwrap().events.push(SpyEvent::Op { name, reads: reads.to_vec(), writes: writes.to_vec() });
+            }
+            fn snapshot(&self) -> Vec<SpyEvent> { self.log.lock().unwrap().events.clone() }
+        }
+
+        /// Any two dispatches in one batch that touch the same address with a write (RAW, WAR or WAW) without an
+        /// `Order` event between. Read-read sharing of an input is the only allowed overlap.
+        fn unordered_hazard(events: &[SpyEvent]) -> Option<String> {
+            let mut written = std::collections::HashSet::new();
+            let mut read = std::collections::HashSet::new();
+            let mut batch = 0usize;
+            for e in events {
+                match e {
+                    SpyEvent::BatchStart => { batch += 1; written.clear(); read.clear(); }
+                    SpyEvent::BatchEnd => { batch = batch.saturating_sub(1); written.clear(); read.clear(); }
+                    SpyEvent::Order => { written.clear(); read.clear(); }
+                    SpyEvent::Op { name, reads, writes } => {
+                        if batch == 0 { continue; }
+                        for r in reads {
+                            if written.contains(r) {
+                                return Some(format!("batch {batch}: {name} reads {r:#x} written earlier without order_dispatch"));
+                            }
+                        }
+                        for w in writes {
+                            if written.contains(w) || read.contains(w) {
+                                return Some(format!("batch {batch}: {name} writes {w:#x} touched earlier without order_dispatch"));
+                            }
+                        }
+                        read.extend(reads.iter().copied());
+                        written.extend(writes.iter().copied());
+                    }
+                }
+            }
+            None
+        }
+
+        struct SpyBackend { spy: Arc<SpyCore> }
+        struct NoFuseSpy { spy: Arc<SpyCore> }
+
+        macro_rules! spy_backend_methods {
+            () => {
+                fn name(&self) -> &'static str { "spy" }
+                fn device(&self) -> String { "spy".into() }
+                fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
+                    let len = bytes.max(1);
+                    let addr = self.spy.next_addr.fetch_add((len as u64).next_multiple_of(256), Ordering::Relaxed);
+                    Ok(Buf::new(addr, len, ()))
+                }
+                fn htod(&self, _src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+                    self.spy.op("htod", &[], &[dst.addr() + off as u64]);
+                    Ok(())
+                }
+                fn dtoh(&self, _src: &Buf, _off: usize, _dst: &mut [u8]) -> anyhow::Result<()> { Ok(()) }
+                fn dtod(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, _bytes: usize) -> anyhow::Result<()> {
+                    self.spy.op("dtod", &[src.addr() + src_off as u64], &[dst.addr() + dst_off as u64]);
+                    Ok(())
+                }
+                fn memset(&self, dst: &Buf) -> anyhow::Result<()> {
+                    self.spy.op("memset", &[], &[dst.addr()]);
+                    Ok(())
+                }
+                fn mem_info(&self) -> anyhow::Result<(usize, usize)> { Ok((1 << 30, 2 << 30)) }
+                fn sync(&self) -> anyhow::Result<()> { Ok(()) }
+                fn graph(&self, _key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
+                fn host_mailbox(&self, words: usize) -> anyhow::Result<(Buf, *mut u32)> {
+                    let mut v = vec![0u32; words.max(1)].into_boxed_slice();
+                    let ptr = v.as_mut_ptr();
+                    Ok((Buf::new(0x2000, words.max(1) * 4, v), ptr))
+                }
+                fn kv_words(&self, n: usize, _hd: usize) -> usize { n }
+                fn int8_gemm(&self, _ty: GgmlType) -> bool { false }
+                fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+                    {
+                        let mut l = self.spy.log.lock().unwrap();
+                        l.batch += 1;
+                        l.events.push(SpyEvent::BatchStart);
+                    }
+                    let r = f();
+                    {
+                        let mut l = self.spy.log.lock().unwrap();
+                        l.batch -= 1;
+                        l.events.push(SpyEvent::BatchEnd);
+                    }
+                    r
+                }
+                fn order_dispatch(&self) -> anyhow::Result<()> {
+                    let mut l = self.spy.log.lock().unwrap();
+                    if l.batch > 0 { l.events.push(SpyEvent::Order); }
+                    Ok(())
+                }
+                fn gemm(&self, _ty: GgmlType, _rows: usize, _cols: usize, _tiles: u64, _n_tiles: usize, x: u64, _xs: usize, _nx: usize, _xr: u64, y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> {
+                    self.spy.op("gemm", &[x], &[y]);
+                    Ok(())
+                }
+                fn gemm_dense(&self, _w: &GpuTensor, _n: usize, x: u64, _xs: usize, y: u64, _ys: usize, _act: i32) -> anyhow::Result<()> {
+                    self.spy.op("gemm_dense", &[x], &[y]);
+                    Ok(())
+                }
+                fn gemv(&self, _w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
+                    self.spy.op("gemv", &[x], &[y]);
+                    Ok(())
+                }
+                fn gemvn(&self, _w: &GpuTensor, x: u64, _xs: usize, y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> {
+                    self.spy.op("gemvn", &[x], &[y]);
+                    Ok(())
+                }
+                fn gemvq(&self, _w: &GpuTensor, x: u64, _xs: usize, _xq: u64, y: u64, _ys: usize, _nt: usize) -> anyhow::Result<()> {
+                    self.spy.op("gemvq", &[x], &[y]);
+                    Ok(())
+                }
+                fn moe_gemv(&self, _ty: GgmlType, _rows: usize, _cols: usize, _w: u64, _stride: usize, _ids: u64, _k: usize, x: u64, _xs: usize, _xg: usize, y: u64, _pair: Option<(i64, i64)>, _xq: u64) -> anyhow::Result<()> {
+                    self.spy.op("moe_gemv", &[x], &[y]);
+                    Ok(())
+                }
+                fn dequant(&self, _w: &GpuTensor, _rows: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+                fn quant_xq(&self, _x: u64, _xs: usize, _n: usize, _nt: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+                fn rms_norm(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, _rows: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
+                fn rms_norm_q(&self, _x: u64, _xs: usize, _w: u64, _out: u64, _os: usize, _n: usize, _rows: usize, _eps: f32, _xq: u64, _res: u64) -> anyhow::Result<()> { Ok(()) }
+                fn argmax_rows(&self, _x: u64, _n: usize, _rows: usize, _out: u64) -> anyhow::Result<()> { Ok(()) }
+                fn l2_norm(&self, _x: u64, _n: usize, _p: usize, _s: usize, _rows: usize, _eps: f32) -> anyhow::Result<()> { Ok(()) }
+                fn rope_pairs(&self, _x: u64, _s: usize, _h: usize, _p: usize, _nr: usize, _st: u64, _b: f32, _lo: usize, _hi: usize) -> anyhow::Result<()> { Ok(()) }
+                fn rms_norm_rope_kv(&self, _x: u64, _xs: usize, _w: u64, _o: u64, _n: usize, _r: usize, _e: f32, _p: usize, _nr: usize, _st: u64, _b: f32, _v: u64, _kc: u64, _vc: u64) -> anyhow::Result<()> { Ok(()) }
+                fn add(&self, x: u64, y: u64, _n: usize) -> anyhow::Result<()> {
+                    self.spy.op("add", &[x, y], &[x]);
+                    Ok(())
+                }
+                fn swiglu(&self, _g: u64, _u: u64, _n: usize) -> anyhow::Result<()> { Ok(()) }
+                fn ssm_gates(&self, _b: u64, _g: u64, _d: u64, _a: u64, _n: usize, _nv: usize) -> anyhow::Result<()> { Ok(()) }
+                fn conv_silu(&self, _q: u64, _s: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _nn: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+                fn deltanet(&self, _y: u64, _s: u64, _b: u64, _g: u64, _d: u64, _a: u64, _o: u64, _nk: usize, _nv: usize, _i: bool, _dk: usize, _dv: usize, _sc: f32, _t: usize, _ych: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> { Ok(()) }
+                fn conv_seq(&self, _q: u64, _s: u64, _w: u64, _y: u64, _c: usize, _k: usize, _t: usize, _snap: u64, _ns: usize) -> anyhow::Result<()> { Ok(()) }
+                fn dflash2_conv(&self, _x: u64, _dw: u64, _b: u64, _o: u64, _h: usize, _gs: usize, _k: usize, _t: usize, _p: usize) -> anyhow::Result<()> { Ok(()) }
+                fn attn_prefill_m(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _st: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+                fn moe_combine_seq(&self, _x: u64, _ye: u64, _wt: u64, _inv: u64, _k: usize, _sh: u64, _sg: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+                fn norm_gate(&self, _o: u64, _w: u64, _z: u64, _n: usize, _h: usize, _e: f32) -> anyhow::Result<()> { Ok(()) }
+                fn kv_store(&self, _k: u64, _v: u64, _kc: u64, _vc: u64, _n: usize, _t: usize, _st: u64, _hd: usize) -> anyhow::Result<()> { Ok(()) }
+                fn attn_decode_gq(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _o: u64, _p: u64, _st: u64, _nh: usize, _nkv: usize, _hd: usize, _sc: f32, _gq: i32, _nt: usize, _sink: u64, _win: usize) -> anyhow::Result<()> { Ok(()) }
+                fn router_topk(&self, _p: u64, _n: usize, _k: usize, _es: f32, _ids: u64, _wt: u64, _t: usize, _sig: bool) -> anyhow::Result<()> { Ok(()) }
+                fn moe_route(&self, _p: u64, _n: usize, _k: usize, _es: f32, _tbl: u64, _ids: u64, _wt: u64, _sl: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _ho: usize, _st: u64, _t: usize, _pid: u64, _sig: bool, _hid: u64, _hmin: i32) -> anyhow::Result<()> { Ok(()) }
+                fn moe_combine(&self, _x: u64, _ye: u64, _w: u64, _k: usize, _sh: u64, _sg: u64, _mb: u64, _yo: usize, _st: u64, _sl: u64, _n: usize, _t: usize) -> anyhow::Result<()> { Ok(()) }
+                fn nemo_route(&self, p: u64, bias: u64, ids: u64, wts: u64, inv: u64, _n: usize, _k: usize, _norm: bool, _scale: f32, _t: usize) -> anyhow::Result<()> {
+                    self.spy.op("nemo_route", &[p, bias], &[ids, wts, inv]);
+                    Ok(())
+                }
+                fn relu_sqr(&self, x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> {
+                    self.spy.op("relu_sqr", &[x], &[x]);
+                    Ok(())
+                }
+            };
+        }
+
+        impl Backend for SpyBackend { spy_backend_methods!(); }
+        impl Backend for NoFuseSpy {
+            spy_backend_methods!();
+            // Emulates a Vulkan backend that declined the fused gemvn_relu_sqr fast path.
+            fn gemvn_relu_sqr(&self, _w: &GpuTensor, _x: u64, _xs: usize, _y: u64, _ys: usize, _nt: usize, _lim: f32) -> anyhow::Result<bool> { Ok(false) }
+        }
+
+        fn empty() -> Buf { Buf::new(0, 0, ()) }
+        fn spy_part(be: Box<dyn Backend>) -> Part {
+            let ts = [0x100u64, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800].into_iter()
+                .map(|a| GpuTensor::new(GgmlType::F32, 2, 2, Buf::new(a, 64, ()))).collect();
+            Part { index: 0, be, ts, x: empty(), y: empty(), stage: empty(), bytes: 0, budget: 0, room: 0, device: 0,
+                hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None),
+                free_ts: Default::default(), arena: vec![], dense: None }
+        }
+
+        fn call_prefill(backend: Box<dyn Backend>) -> Option<crate::deepseek::mat::dev::NemoJob> {
+            let data = [0u8; 64];
+            let mat = |gpu: u32| Mat { data: &data, ty: GgmlType::F32, rows: 2, cols: 2, cpu: false, gpu: Some(gpu), scale: 1.0 };
+            let (gate, lat, up_sh, down_sh) = (mat(0), mat(1), mat(2), mat(3));
+            let d = Dev { parts: vec![spy_part(backend)], ..Default::default() };
+            crate::nemochonk::forward::with_test_fast(true, || d.nemo_moe_chunk_proj_route_dev(
+                &gate, &lat, &up_sh, &down_sh, 0x9000, 0xA000, 2, 16.0, 0xB000, 2, true, 1.0, 2, None, 0, 0))
+        }
+
+        #[test]
+        fn nemo_moe_chunk_fallback_orders_shared_relu_before_down_gemm() {
+            let spy = SpyCore::new();
+            let job = call_prefill(Box::new(NoFuseSpy { spy: spy.clone() }));
+            assert!(job.is_some(), "mock prefill must reach the stage-1 result");
+            let events = spy.snapshot();
+            assert_eq!(unordered_hazard(&events), None, "fallback relu_sqr and shared down GEMM raced within a batch");
+            let names: Vec<&str> = events.iter().filter_map(|e| match e {
+                SpyEvent::Op { name, .. } => Some(*name), _ => None,
+            }).collect();
+            assert!(names.contains(&"relu_sqr") && names.contains(&"gemm_dense"), "both dependent dispatches must have run");
+        }
+
+        #[test]
+        fn nemo_moe_chunk_fused_wrapper_orders_its_own_relu() {
+            let spy = SpyCore::new();
+            let job = call_prefill(Box::new(SpyBackend { spy: spy.clone() }));
+            assert!(job.is_some());
+            let events = spy.snapshot();
+            assert_eq!(unordered_hazard(&events), None, "default gemvn_relu_sqr fallback raced inside the batch");
+            assert!(events.iter().any(|e| matches!(e, SpyEvent::Order)), "fallback must order gemvn before relu_sqr");
+        }
+
+        #[test]
+        fn nemo_moe_decode_fallback_wrappers_stay_ordered_in_batches() {
+            let spy = SpyCore::new();
+            let data = [0u8; 64];
+            let mat = |gpu: u32| Mat { data: &data, ty: GgmlType::F32, rows: 2, cols: 2, cpu: true, gpu: Some(gpu), scale: 1.0 };
+            let (gate, lat, up_sh, down_sh, lat_up) = (mat(0), mat(1), mat(2), mat(3), mat(4));
+            let up_data = [0u8; 64];
+            let down_data = [0u8; 64];
+            let up = Mat { data: &up_data, ty: GgmlType::F32, rows: 4, cols: 2, cpu: true, gpu: Some(5), scale: 1.0 };
+            let down = Mat { data: &down_data, ty: GgmlType::F32, rows: 4, cols: 2, cpu: true, gpu: Some(6), scale: 1.0 };
+            let mut d = Dev { parts: vec![spy_part(Box::new(SpyBackend { spy: spy.clone() }))], ..Default::default() };
+            d.nemo_bulk.insert(up.data.as_ptr() as usize, (Buf::new(0x3000, 64, ()), 0x5000, 128, false));
+            d.nemo_bulk.insert(down.data.as_ptr() as usize, (Buf::new(0x3100, 64, ()), 0x6000, 128, false));
+            let out = crate::nemochonk::forward::with_test_fast(true, || d.nemo_moe_dev(
+                &up, &down, &gate, &lat, &up_sh, &down_sh, &lat_up,
+                0x9000, 0xA000, 0xB000, 0xC000, 2, 2, true, 1.0, 16.0, 1e-5));
+            assert!(out.is_some(), "mock decode MoE must reach the finish");
+            let events = spy.snapshot();
+            assert_eq!(unordered_hazard(&events), None, "decode fallback relu/add wrappers raced inside a batch");
+            let names: Vec<&str> = events.iter().filter_map(|e| match e {
+                SpyEvent::Op { name, .. } => Some(*name), _ => None,
+            }).collect();
+            assert!(names.contains(&"relu_sqr") && names.contains(&"moe_gemv"), "decode fallback dispatches must have run");
+        }
+
+        #[test]
+        fn fallback_relu_and_add_wrappers_order_their_dispatches_in_a_batch() {
+            let spy = SpyCore::new();
+            let be = SpyBackend { spy: spy.clone() };
+            let w = GpuTensor::new(GgmlType::F32, 4, 8, Buf::new(0x100, 64, ()));
+            be.batch(&mut || {
+                be.gemv_relu(&w, 0x1000, 0x2000, 16.0)?;
+                be.moe_gemv_unique_relu_soa(GgmlType::MXFP4, 4, 8, 0x3000, 128, 0x4000, 2, 0x5000, 8, 2, 0x6000, 16.0, false)?;
+                be.gemvn_add(&w, 0x7000, 8, 0x8000, 4, 0x9000, 2)?;
+                be.gemvn_relu_sqr(&w, 0xa000, 8, 0xb000, 4, 2, 16.0)?;
+                Ok(())
+            }).unwrap();
+            let events = spy.snapshot();
+            assert_eq!(unordered_hazard(&events), None, "a dependent wrapper dispatch read an earlier write in the batch");
+            assert_eq!(events.iter().filter(|e| matches!(e, SpyEvent::Order)).count(), 4, "each fallback pair must issue order_dispatch");
+            let names: Vec<&str> = events.iter().filter_map(|e| match e {
+                SpyEvent::Op { name, .. } => Some(*name), _ => None,
+            }).collect();
+            assert_eq!(names, ["gemv", "relu_sqr", "moe_gemv", "relu_sqr", "gemvn", "add", "gemvn", "relu_sqr"]);
         }
     }
 }

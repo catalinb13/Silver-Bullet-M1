@@ -274,8 +274,27 @@ static ADMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static CORE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 /// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
-pub(crate) fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") }
+pub(crate) fn fast() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_FAST.with(|c| c.get()) { return v; }
+    std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1")
+}
+/// Run `f` with `fast()` returning `on` on this thread only (unit tests of the device paths without the env race).
+#[cfg(test)]
+pub(crate) fn with_test_fast<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { TEST_FAST.with(|c| c.set(None)); }
+    }
+    TEST_FAST.with(|c| c.set(Some(on)));
+    let _reset = Reset;
+    f()
+}
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
 
