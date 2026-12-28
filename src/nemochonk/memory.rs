@@ -517,12 +517,19 @@ pub fn admit(
 
 /// Stateful live admission gate shared by weight preload, hosted uploads, device K/V/verify
 /// allocations and zero-copy imports. It re-reads live telemetry on every check, retains the
-/// previous swap baseline so churn is measured per check rather than from load start, subtracts
-/// bytes already committed or in flight (`pending`) from headroom, and applies mild hysteresis
-/// while recovering from a refusal so one transient bad sample does not oscillate admission.
+/// last accepted swap baseline so churn is measured per check rather than from load start,
+/// subtracts bytes already committed or in flight (`pending`) from headroom, and applies mild
+/// hysteresis while recovering from a refusal so one transient bad sample does not oscillate
+/// admission. The swap baseline is only advanced on an accepted sample or after a genuinely
+/// quiet interval (unchanged swap counters for at least `RECOVERY_POLL_MS` after a refusal), so
+/// sustained churn keeps failing instead of being absorbed by advancing the baseline.
 pub struct AdmissionTracker {
     policy: PressurePolicy,
+    /// Last accepted swap counter baseline used to measure new churn.
     last_swap: Option<(u64, u64)>,
+    /// Swap counters of the most recent refused sample, and when that refusal happened.
+    refused_swap: Option<(u64, u64)>,
+    refused_at: Option<Instant>,
     last_sample: Option<MemoryPressure>,
     refusals: u32,
     recoveries: u32,
@@ -530,7 +537,7 @@ pub struct AdmissionTracker {
 
 impl AdmissionTracker {
     pub fn new(policy: PressurePolicy) -> Self {
-        Self { policy, last_swap: None, last_sample: None, refusals: 0, recoveries: 0 }
+        Self { policy, last_swap: None, refused_swap: None, refused_at: None, last_sample: None, refusals: 0, recoveries: 0 }
     }
 
     pub fn from_env() -> Self { Self::new(PressurePolicy::from_env()) }
@@ -541,9 +548,7 @@ impl AdmissionTracker {
     pub fn recovering(&self) -> bool { self.refusals > 0 }
     pub fn last_sample(&self) -> Option<MemoryPressure> { self.last_sample }
 
-    /// Evaluate one telemetry snapshot against the retained swap baseline. Always advances the
-    /// baseline when swap counters are present, including on refusal, so a later quiet interval
-    /// can recover instead of staying blocked by churn since an earlier snapshot.
+    /// Evaluate one telemetry snapshot against the retained swap baseline at the current time.
     pub fn observe_sample(
         &mut self,
         sample: Option<&MemoryPressure>,
@@ -552,25 +557,49 @@ impl AdmissionTracker {
         reserve: usize,
         need: usize,
     ) -> Result<MemoryPressure, AdmissionFailure> {
+        self.observe_sample_at(sample, pinned, pending, reserve, need, Instant::now())
+    }
+
+    /// `observe_sample` with an explicit timestamp (tests / callers that measure elapsed quiet
+    /// time themselves). On refusal the accepted baseline is not advanced; a later sample with
+    /// the same swap counters after `RECOVERY_POLL_MS` is treated as quiet and may recover under
+    /// the hysteresis policy. A sample whose counters advanced since the refusal keeps failing.
+    pub fn observe_sample_at(
+        &mut self,
+        sample: Option<&MemoryPressure>,
+        pinned: usize,
+        pending: usize,
+        reserve: usize,
+        need: usize,
+        now: Instant,
+    ) -> Result<MemoryPressure, AdmissionFailure> {
         let policy = if self.refusals == 0 { self.policy } else { self.policy.hysteresis() };
         let extra = if self.refusals == 0 { 0 } else { RECOVERY_HEADROOM };
         let effective_pinned = pinned.saturating_add(pending);
+        let current_swap = sample.and_then(|s| s.swap_in_pages.zip(s.swap_out_pages));
+        let quiet_window = Duration::from_millis(RECOVERY_POLL_MS);
+        let quiet_recovery = self.refusals > 0
+            && matches!((current_swap, self.refused_swap, self.refused_at),
+                (Some(cur), Some(refused), Some(at)) if cur == refused && now.saturating_duration_since(at) >= quiet_window);
+        let prev_swap = if quiet_recovery { self.refused_swap } else { self.last_swap };
         let result = match sample {
-            Some(s) => admit(Some(s), self.last_swap, &policy, effective_pinned, reserve.saturating_add(extra), need),
-            None => admit(None, self.last_swap, &policy, effective_pinned, reserve, need),
+            Some(s) => admit(Some(s), prev_swap, &policy, effective_pinned, reserve.saturating_add(extra), need),
+            None => admit(None, prev_swap, &policy, effective_pinned, reserve, need),
         };
-        if let Some(s) = sample {
-            if let Some(swap) = s.swap_in_pages.zip(s.swap_out_pages) { self.last_swap = Some(swap); }
-            self.last_sample = Some(*s);
-        }
+        if let Some(s) = sample { self.last_sample = Some(*s); }
         match result {
             Ok(()) => {
+                if let Some(swap) = current_swap { self.last_swap = Some(swap); }
                 if self.refusals > 0 { self.recoveries = self.recoveries.saturating_add(1); }
                 self.refusals = 0;
+                self.refused_swap = None;
+                self.refused_at = None;
                 sample.copied().ok_or(AdmissionFailure::NoTelemetry)
             }
             Err(e) => {
                 self.refusals = self.refusals.saturating_add(1);
+                if let Some(swap) = current_swap { self.refused_swap = Some(swap); }
+                self.refused_at = Some(now);
                 Err(e)
             }
         }
@@ -628,6 +657,22 @@ pub fn adaptive_upload_chunk(available: Option<usize>, pinned: usize, reserve: u
     (headroom / 16).max(min_bytes).min(max_bytes).max(min_bytes)
 }
 
+/// Shrink an upload chunk when the latest pressure sample is near the refusal threshold:
+/// `psi_some` or `psi_full` at or above 75% of its policy maximum reduces the chunk to one
+/// quarter, never below `min_bytes`. No sleeps are introduced; bounded retries stay in the
+/// admission gate.
+pub fn psi_paced_chunk(chunk: usize, min_bytes: usize, sample: Option<&MemoryPressure>, policy: &PressurePolicy) -> usize {
+    let chunk = chunk.max(1);
+    let min_bytes = min_bytes.min(chunk).max(1);
+    let Some(s) = sample else { return chunk };
+    let near = |v: Option<f32>, max: f32| v.is_some_and(|v| max > 0.0 && v >= max * 0.75);
+    if near(s.psi_some_avg10, policy.some_avg10_max) || near(s.psi_full_avg10, policy.full_avg10_max) {
+        (chunk / 4).max(min_bytes)
+    } else {
+        chunk
+    }
+}
+
 /// Live admission gate for dense and expert weight preload. Holds the model reserve, pinned
 /// mapped bytes and an `AdmissionTracker`. A refused check is retried for a bounded interval
 /// (default 100 ms) and then latches `stopped` so the caller transitions cleanly to host/staging
@@ -657,8 +702,8 @@ impl PreloadGate {
     pub fn tracker(&self) -> &AdmissionTracker { &self.tracker }
     pub fn stopped(&self) -> Option<&AdmissionFailure> { self.stopped.as_ref() }
 
-    /// Admit `need` new bytes with `pending` already allocated/in flight. `Ok(())` returns the
-    /// live snapshot when available; an exhausted refusal latches `stopped` and returns `Err`.
+    /// Admit `need` new bytes with `pending` already allocated/in flight. `Ok(())` on
+    /// admission; an exhausted refusal latches `stopped` and returns `Err`.
     pub fn check(&mut self, need: usize, pending: usize) -> Result<(), AdmissionFailure> {
         if let Some(e) = &self.stopped { return Err(e.clone()); }
         let tracker = &mut self.tracker;
@@ -673,18 +718,14 @@ impl PreloadGate {
         result
     }
 
-    /// Choose an adaptive transfer chunk from the latest live snapshot.
+    /// Choose an adaptive transfer chunk from the latest live snapshot, shrinking it further
+    /// when PSI is near the refusal threshold (no sleeps; bounded retries stay in `check`).
     pub fn adaptive_chunk_bytes(&self, max_bytes: usize, min_bytes: usize) -> usize {
-        adaptive_upload_chunk(self.tracker.last_sample().map(|s| s.available), self.pinned, self.reserve, max_bytes, min_bytes)
+        let sample = self.tracker.last_sample();
+        let base = adaptive_upload_chunk(sample.map(|s| s.available), self.pinned, self.reserve, max_bytes, min_bytes);
+        let min = min_bytes.clamp(1, max_bytes.max(1));
+        psi_paced_chunk(base, min, sample.as_ref(), &self.tracker.policy())
     }
-}
-
-/// Whether a device-path allocation of `need` bytes is permitted by live telemetry, keeping
-/// `reserve` free after it. Linux fails closed when telemetry is unavailable; other platforms
-/// keep the conservative admission-time reserve and proceed (telemetry is not available there).
-pub fn runtime_admission_ok(policy: &PressurePolicy, pinned_mapped: usize, reserve: usize, need: usize) -> Result<(), AdmissionFailure> {
-    let mut tracker = AdmissionTracker::new(*policy);
-    tracker.check(pinned_mapped, 0, reserve, need).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1066,20 +1107,104 @@ mod tests {
     }
 
     #[test]
-    fn admission_tracker_advances_swap_baseline_and_recovers_after_transient_churn() {
+    fn admission_tracker_rejects_sustained_churn_and_recovers_after_quiet_interval() {
         let policy = PressurePolicy::default();
         let reserve = GIB;
         let mut tracker = AdmissionTracker::new(policy);
+        let t0 = Instant::now();
         let first = sample(64 * 1024);
-        assert!(tracker.observe_sample(Some(&first), 0, 0, reserve, 0).is_ok());
+        assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
         let bump = (32 * MIB / 4096) as u64 + 1;
         let mut churn = sample(64 * 1024);
         churn.swap_in_pages = Some(100 + bump);
-        assert!(matches!(tracker.observe_sample(Some(&churn), 0, 0, reserve, 0), Err(AdmissionFailure::SwapChurn(_))));
-        // The refused snapshot still advanced the baseline; the next quiet interval (no new churn) recovers.
-        let quiet = churn;
-        assert!(tracker.observe_sample(Some(&quiet), 0, 0, reserve, 0).is_ok());
+        // First churn refusal: the accepted baseline (100) is not advanced.
+        assert!(matches!(tracker.observe_sample_at(Some(&churn), 0, 0, reserve, 0, t0 + Duration::from_millis(1)), Err(AdmissionFailure::SwapChurn(_))));
+        assert_eq!(tracker.last_swap, Some((100, 100)));
+        // Repeating the refused counters inside the quiet window still fails against the baseline.
+        assert!(matches!(tracker.observe_sample_at(Some(&churn), 0, 0, reserve, 0, t0 + Duration::from_millis(5)), Err(AdmissionFailure::SwapChurn(_))));
+        // Sustained churn (counters keep advancing) keeps failing even after the quiet window.
+        let mut more = churn;
+        more.swap_in_pages = Some(100 + 2 * bump);
+        let after = t0 + Duration::from_millis(RECOVERY_POLL_MS + 10);
+        assert!(matches!(tracker.observe_sample_at(Some(&more), 0, 0, reserve, 0, after), Err(AdmissionFailure::SwapChurn(_))));
+        assert_eq!(tracker.last_swap, Some((100, 100)), "baseline must not advance on refusal");
+        // A genuinely quiet interval (same counters for >= RECOVERY_POLL_MS) recovers and commits the baseline.
+        let quiet = more;
+        let quiet_at = after + Duration::from_millis(RECOVERY_POLL_MS);
+        assert!(tracker.observe_sample_at(Some(&quiet), 0, 0, reserve, 0, quiet_at).is_ok());
         assert_eq!(tracker.recoveries(), 1);
+        assert_eq!(tracker.last_swap, quiet.swap_in_pages.zip(quiet.swap_out_pages));
+        // Subsequent churn is measured from the new baseline, not from load start: a half-bump
+        // delta passes against the committed baseline (it would fail against the old one).
+        let mut later = quiet;
+        later.swap_out_pages = Some(100 + bump / 2);
+        assert!(tracker.observe_sample_at(Some(&later), 0, 0, reserve, 0, quiet_at + Duration::from_millis(1)).is_ok());
+        let mut again = later;
+        again.swap_out_pages = Some(100 + bump / 2 + bump);
+        assert!(matches!(tracker.observe_sample_at(Some(&again), 0, 0, reserve, 0, quiet_at + Duration::from_millis(2)), Err(AdmissionFailure::SwapChurn(_))));
+    }
+
+    #[test]
+    fn shared_tracker_detects_churn_between_device_path_and_verify_checks() {
+        // A fresh tracker per device check never sees churn; sharing one tracker across the
+        // build_ndev K/V admission and the verify snapshot admission does.
+        let policy = PressurePolicy::default();
+        let reserve = 12 * GIB;
+        let mut shared = AdmissionTracker::new(policy);
+        let t0 = Instant::now();
+        let first = sample(64 * 1024);
+        assert!(shared.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
+        let bump = (32 * MIB / 4096) as u64 + 1;
+        let mut churned = sample(64 * 1024);
+        churned.swap_out_pages = Some(100 + bump);
+        let t1 = t0 + Duration::from_millis(1);
+        assert!(matches!(shared.observe_sample_at(Some(&churned), 0, 0, reserve, 0, t1), Err(AdmissionFailure::SwapChurn(_))));
+        // The old `runtime_admission_ok` behaviour: a brand-new tracker has no baseline and accepts.
+        let mut fresh = AdmissionTracker::new(policy);
+        assert!(fresh.observe_sample_at(Some(&churned), 0, 0, reserve, 0, t1).is_ok());
+    }
+
+    #[test]
+    fn adaptive_chunk_shrinks_near_psi_threshold_without_sleeping() {
+        let policy = PressurePolicy::default();
+        let mut gate = PreloadGate::new(policy, 8 * GIB, 0, Duration::ZERO);
+        let mut s = sample(64 * 1024);
+        gate.tracker.observe_sample(Some(&s), 0, 0, 8 * GIB, 0).unwrap();
+        assert_eq!(gate.adaptive_chunk_bytes(64 * MIB, 4 * MIB), 64 * MIB, "clean PSI keeps max");
+        // psi_some 4.0 is 80% of the 5.0 refusal threshold: shrink to one quarter.
+        s.psi_some_avg10 = Some(4.0);
+        gate.tracker.observe_sample(Some(&s), 0, 0, 8 * GIB, 0).unwrap();
+        assert_eq!(gate.adaptive_chunk_bytes(64 * MIB, 4 * MIB), 16 * MIB);
+        assert_eq!(gate.adaptive_chunk_bytes(8 * MIB, 4 * MIB), 4 * MIB, "minimum respected");
+        // psi_full near its 2.0 threshold also shrinks.
+        s.psi_some_avg10 = Some(0.0);
+        s.psi_full_avg10 = Some(1.6);
+        gate.tracker.observe_sample(Some(&s), 0, 0, 8 * GIB, 0).unwrap();
+        assert_eq!(gate.adaptive_chunk_bytes(64 * MIB, 4 * MIB), 16 * MIB);
+        // Pure helper: below 75% keeps the chunk, min cannot exceed chunk.
+        assert_eq!(psi_paced_chunk(64, 4, Some(&sample(64 * 1024)), &policy), 64);
+        assert_eq!(psi_paced_chunk(3, 4, Some(&s), &policy), 3);
+    }
+
+    #[test]
+    fn missing_psi_and_swap_telemetry_relax_via_env_flags() {
+        let strict = PressurePolicy::default();
+        let mut s = sample(64 * 1024);
+        s.psi_some_avg10 = None;
+        s.psi_full_avg10 = None;
+        s.swap_in_pages = None;
+        s.swap_out_pages = None;
+        assert_eq!(admit(Some(&s), None, &strict, 0, GIB, 0), Err(AdmissionFailure::NoPressureTelemetry));
+        let relaxed = PressurePolicy::from_env_with(|k| match k {
+            "STRATA_NEMO_REQUIRE_PSI" => Some("0".into()),
+            "STRATA_NEMO_REQUIRE_SWAP_IO" => Some("0".into()),
+            _ => None,
+        });
+        assert_eq!(admit(Some(&s), None, &relaxed, 0, GIB, 0), Ok(()));
+        // Only swap telemetry missing: strict PSI passes, then missing swap counters fail closed.
+        s.psi_some_avg10 = Some(0.0);
+        s.psi_full_avg10 = Some(0.0);
+        assert_eq!(admit(Some(&s), None, &strict, 0, GIB, 0), Err(AdmissionFailure::NoSwapTelemetry));
     }
 
     #[test]

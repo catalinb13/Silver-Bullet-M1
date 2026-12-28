@@ -180,6 +180,12 @@ pub struct NemoModel<'a> {
     /// Off-budget reserve remaining after the device K/V path allocated by `build_ndev`, used by
     /// later device-buffer admissions (verify snapshots). Initialized to the full model reserve.
     reserved_left: usize,
+    /// Live admission tracker shared across device-path allocations (`build_ndev` K/V/sparse and
+    /// `init_verify_snap`) so swap churn is measured between consecutive checks, not from a fresh
+    /// baseline each time.
+    admission: std::cell::RefCell<memory::AdmissionTracker>,
+    /// Bytes pinned/imported into the device address space by `STRATA_MAP_EXPERTS=1` at load.
+    pinned_host_bytes: usize,
     /// The K/V and indexer caches are current on the device (rows `0..dev_rows`) instead of in `kv`.
     kv_dev: bool,
     dev_rows: usize,
@@ -212,6 +218,33 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
     ty.gpu(backend) || ty == crate::quant::GgmlType::F16 && !expert
 }
 
+/// Whether a BF16 matrix may be repacked to MXFP8 on the current device path (`repack_fp8`).
+fn fp8_repack_eligible(name: &str, m: &Mat) -> bool {
+    use crate::quant::GgmlType;
+    m.ty == GgmlType::BF16 && m.cols % 32 == 0 && !name.contains("_exps")
+        && std::env::var_os("STRATA_NEMO_NOFP8").is_none()
+        && crate::deepseek::mat::dev_info().is_none_or(|(be, ..)| GgmlType::MXFP8.gpu(be))
+}
+
+/// Worst-case new bytes for one dense/plain upload: an F16 matrix is converted to an owned F32
+/// on upload (`2x` its mapped bytes), while an eligible BF16 matrix retains its MXFP8 repack
+/// heap (`33/64` of the source bytes) plus the matching device copy. The larger of the two
+/// paths is returned so admission happens before `repack_fp8` allocates its retained box.
+fn dense_upload_need(ty: crate::quant::GgmlType, data_len: usize, repack_eligible: bool) -> usize {
+    use crate::quant::GgmlType;
+    let original = if ty == GgmlType::F16 && crate::backend::upload_type(ty) == GgmlType::F32 {
+        data_len.saturating_mul(2)
+    } else {
+        data_len
+    };
+    if repack_eligible {
+        let repack = data_len / 64 * 33;
+        original.max(repack.saturating_mul(2))
+    } else {
+        original
+    }
+}
+
 /// `Mat::load`, but a weight whose GGUF shape has trailing 1-dims (`[3072, 24, 1, 1]`) goes to VRAM too.
 /// A weight type without kernels on the open backend (for example, F16 experts) is an error: the expert paths
 /// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
@@ -219,7 +252,20 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>, gate: &std::cell::RefCell<memory::PreloadGate>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
     let src = m.data;
-    let heap = if let Some(b) = repack_fp8(name, &m) {
+    let device_backend = crate::deepseek::mat::dev_info().map(|(backend, ..)| backend);
+    let repack_eligible = fp8_repack_eligible(name, &m);
+    if !name.contains("_exps") && device_backend.is_some() {
+        // Live pressure/headroom admission before the retained repack heap and before every
+        // plain/dense upload; `PreloadGate` keeps the swap baseline and retries a transient
+        // refusal for a bounded interval only. The worst-case need includes the F16->F32 upload
+        // conversion and the retained MXFP8 repack heap + copy, and the check runs before
+        // `repack_fp8` allocates. Staging is allocated at backend open (already in MemAvailable).
+        let need = dense_upload_need(m.ty, m.data.len(), repack_eligible);
+        if let Err(e) = gate.borrow_mut().check(need, 0) {
+            anyhow::bail!("nemochonk: dense weight {name} upload refused by memory admission: {e}");
+        }
+    }
+    let heap = if repack_eligible && let Some(b) = repack_fp8(name, &m) {
         let mut p = packs.borrow_mut();
         (p.bf16, p.fp8) = (p.bf16 + m.data.len(), p.fp8 + b.len());
         // SAFETY: the box's heap bytes stay put when it moves into `NemoModel::_repacked`, which drops after every Mat
@@ -229,28 +275,25 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>, gate: &s
         p.boxes.push(b);
         true
     } else { false };
-    let device_backend = crate::deepseek::mat::dev_info().map(|(backend, ..)| backend);
     if let Some(backend) = device_backend {
         anyhow::ensure!(gpu_ok(m.ty, backend, name.contains("_exps")),
             "{name} is {}, which has no {backend} kernels (STRATA_DS_GPU=0 runs the model on the CPU)", m.ty.name());
     }
-    if !name.contains("_exps") && device_backend.is_some() {
-        // Live pressure/headroom admission before every plain/dense upload; `PreloadGate` keeps
-        // the swap baseline and retries a transient refusal for a bounded interval only. At this
-        // point the GPU path is open, so a refused upload is a real allocation to prevent; CPU-only
-        // loads (no device backend) skip the check.
-        if let Err(e) = gate.borrow_mut().check(m.data.len(), memory::UPLOAD_STAGING) {
-            anyhow::bail!("nemochonk: dense weight {name} upload refused by memory admission: {e}");
-        }
-    }
     if !name.contains("_exps") {
-        m.gpu = crate::deepseek::mat::dev::get().and_then(|d| {
+        use crate::deepseek::mat::dev;
+        m.gpu = if let Some(d) = dev::get() {
             let mut d = d.lock().unwrap();
             let gpu = if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) };
-            // Commit the transfer before the next admission check so live MemAvailable reflects it.
-            if gpu.is_some() && let Some(p) = d.parts.first() { let _ = p.be.sync(); }
+            // Commit the transfer on the part that received it before the next admission check
+            // so live MemAvailable reflects it; propagate sync failures instead of ignoring them.
+            if let Some(id) = gpu {
+                let part = dev::gpu_of(id);
+                if let Some(p) = d.parts.get(part) {
+                    p.be.sync().map_err(|e| anyhow::anyhow!("nemochonk: sync after uploading dense weight {name}: {e}"))?;
+                }
+            }
             gpu
-        });
+        } else { None };
     }
     Ok(m)
 }
@@ -266,9 +309,7 @@ struct Packs { boxes: Vec<Box<[u8]>>, bf16: usize, fp8: usize }
 /// the `detail` line says how many. Only on the CPU and on Vulkan: CUDA and HIP have no MXFP8 kernels, so there the
 /// matrices stay BF16. `STRATA_NEMO_NOFP8=1` turns it off.
 fn repack_fp8(name: &str, m: &Mat) -> Option<Box<[u8]>> {
-    use crate::quant::GgmlType;
-    if m.ty != GgmlType::BF16 || m.cols % 32 != 0 || name.contains("_exps") || std::env::var_os("STRATA_NEMO_NOFP8").is_some() { return None; }
-    if let Some((be, ..)) = crate::deepseek::mat::dev_info() && !GgmlType::MXFP8.gpu(be) { return None; }
+    if !fp8_repack_eligible(name, m) { return None; }
     const CHUNK: usize = 1 << 16;  // values a task: 128 KiB of BF16
     let mut out = vec![0u8; m.data.len() / 64 * 33].into_boxed_slice();
     m.data.par_chunks(2 * CHUNK).zip(out.par_chunks_mut(CHUNK / 32 * 33)).all(|(s, d)| crate::quant::bf16_blocks_to_mxfp8(s, d)).then_some(out)
@@ -311,6 +352,21 @@ pub(crate) fn with_test_fast<T>(on: bool, f: impl FnOnce() -> T) -> T {
     TEST_FAST.with(|c| c.set(Some(on)));
     let _reset = Reset;
     f()
+}
+
+/// Drops `Dev::repack_tmp` if model construction returns an error, so a failed dense load does
+/// not leave load-only GPU scratch behind for the next model. Successful construction sets
+/// `keep` and drops the scratch explicitly after expert preload.
+struct RepackTmpGuard { keep: bool }
+impl Drop for RepackTmpGuard {
+    fn drop(&mut self) {
+        if !self.keep
+            && crate::deepseek::mat::dev::is_open()
+            && let Some(d) = crate::deepseek::mat::dev::get()
+        {
+            d.lock().unwrap_or_else(|e| e.into_inner()).drop_repack_tmp();
+        }
+    }
 }
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
@@ -683,6 +739,7 @@ impl<'a> NemoModel<'a> {
             }
         }
         // `Mat::load` puts a matrix in VRAM when the GPU path is open (STRATA_DS_GPU=1); the routed experts stay mapped.
+        let mut repack_guard = RepackTmpGuard { keep: false };
         let packs = std::cell::RefCell::new(Packs::default());
         let preload_gate = std::cell::RefCell::new(memory::PreloadGate::from_env(reserve, pinned_host_bytes));
         let t0 = std::time::Instant::now();
@@ -754,6 +811,8 @@ impl<'a> NemoModel<'a> {
             on_device: false,
             ndev: None,
             reserved_left: reserve,
+            admission: std::cell::RefCell::new(memory::AdmissionTracker::from_env()),
+            pinned_host_bytes,
             kv_dev: false,
             dev_rows: 0,
             force_host: false,
@@ -792,6 +851,7 @@ impl<'a> NemoModel<'a> {
             import_spilled_experts(g, &mut model, &mut dev);
             drop(dev);
         }
+        repack_guard.keep = true;
         Ok(model)
     }
 
@@ -896,6 +956,12 @@ impl<'a> NemoModel<'a> {
 
     /// The device streams, norms and caches of the all-device decode; None unless every attention layer's matrices and the
     /// output head are in VRAM and the planned device K/V path is safely admitted (else host fallback).
+    /// Bytes the device must treat as pinned but reclaimable in `MemAvailable`: whole-file
+    /// `STRATA_MAP_EXPERTS` imports plus private zero-copy spilled tensor mappings.
+    fn pinned_mapped_bytes(&self) -> usize {
+        self.pinned_host_bytes.saturating_add(self._host_maps.iter().map(|m| m.len()).sum::<usize>())
+    }
+
     fn build_ndev(&self, d: &crate::deepseek::mat::dev::Dev) -> Option<(super::dev::NemoDev, usize)> {
         use super::dev::{self as nd, DevFfn, DevKv, DevLayer};
         if std::env::var_os("STRATA_NEMO_NODEV").is_some() { return None; }
@@ -908,8 +974,7 @@ impl<'a> NemoModel<'a> {
         // is refused, return None so the caller uses the host path instead of overcommitting.
         let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(memory::DEFAULT_CHUNK).max(1);
         let breakdown = memory::reserve_breakdown(cfg, &memory::ReserveOptions::from_env(chunk));
-        let policy = memory::PressurePolicy::from_env();
-        let pinned = self._host_maps.iter().map(|m| m.len()).sum::<usize>();
+        let pinned = self.pinned_mapped_bytes();
         // Allocate only one copy of the long cache. No zero fill is needed:
         // every causal row is written before it can be selected.
         let long_requested = fast() && cfg.n_ctx > nd::CTX && cfg.n_ctx <= memory::DEVICE_SPARSE_MAX_CTX
@@ -922,7 +987,7 @@ impl<'a> NemoModel<'a> {
                 _ => true,
             });
         let plan = match memory::plan_device_path(cfg, &breakdown, long_requested, |reserve| {
-            memory::runtime_admission_ok(&policy, pinned, reserve, 0)
+            self.admission.borrow_mut().check(pinned, 0, reserve, 0).map(|_| ())
         }) {
             Ok(plan) => plan,
             Err(e) => {
@@ -1120,8 +1185,8 @@ impl<'a> NemoModel<'a> {
         // The device K/V path already consumed its share of the reserve; require the remainder
         // to stay available and fail explicitly rather than allocating verify buffers under pressure.
         let reserve = self.reserved_left;
-        let pinned = self._host_maps.iter().map(|m| m.len()).sum::<usize>();
-        if let Err(e) = memory::runtime_admission_ok(&memory::PressurePolicy::from_env(), pinned, reserve, 0) {
+        let pinned = self.pinned_mapped_bytes();
+        if let Err(e) = self.admission.borrow_mut().check(pinned, 0, reserve, 0).map(|_| ()) {
             anyhow::bail!("nemochonk: verify snapshot allocation refused by memory admission: {e} (remaining reserve {} MiB, pinned mapped {} MiB)", reserve >> 20, pinned >> 20);
         }
         let d_arc = dev::get().unwrap();
@@ -3012,6 +3077,18 @@ mod tests {
         assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-6);
         assert_eq!(softplus(50.0), 50.0);
         assert!(softplus(-50.0) > 0.0);
+    }
+
+    #[test]
+    fn dense_upload_need_accounts_for_f16_and_retained_fp8_repack() {
+        use crate::quant::GgmlType::{BF16, F16, MXFP4};
+        assert_eq!(dense_upload_need(F16, 1000, false), 2000, "F16 is converted to owned F32 on upload");
+        assert_eq!(dense_upload_need(BF16, 10_000, false), 10_000, "BF16 without repack uploads as-is");
+        assert_eq!(dense_upload_need(MXFP4, 10_000, false), 10_000);
+        // Eligible BF16: retained repack heap (33/64 of source) plus the same bytes on device.
+        let repack = 64_000usize / 64 * 33;
+        assert_eq!(dense_upload_need(BF16, 64_000, true), (repack * 2).max(64_000));
+        assert_eq!(dense_upload_need(BF16, 1_000_000, true), (1_000_000usize / 64 * 33) * 2);
     }
 
     #[test]

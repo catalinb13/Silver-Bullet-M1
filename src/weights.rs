@@ -1043,6 +1043,11 @@ pub fn preloaded() -> bool {
 /// the experts a prompt reads from it. `STRATA_COLD_KEEP` only marks them reclaimable (MADV_COLD) instead. Nothing is
 /// dropped when the model fits in RAM (`fits_ram`).
 pub fn cold(b: &[u8]) {
+    #[cfg(test)]
+    {
+        COLD_BYTES.with(|c| c.set(c.get().saturating_add(b.len())));
+        if COLD_SKIP.with(|s| s.get()) { return; }
+    }
     if fits_ram() { return; }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
     if e > a { madvise(a, e - a, if std::env::var_os("STRATA_COLD_KEEP").is_some() { 20 } else { 4 }); }
@@ -1060,6 +1065,10 @@ pub fn cold_heap(b: &[u8]) {
 thread_local! {
     /// Tests: `fits_ram` is false on this thread, so `cold` drops pages as it does for a model larger than RAM.
     pub static NO_FIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: bytes passed to `cold` on this thread (instrumentation for rollback assertions).
+    pub static COLD_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: count `cold` calls without issuing `madvise` against test-owned heap slices.
+    pub static COLD_SKIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// MADV_RANDOM on a mapped table read a few scattered rows at a time (the n-gram table): a page fault then reads its
