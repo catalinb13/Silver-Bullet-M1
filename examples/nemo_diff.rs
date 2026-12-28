@@ -38,8 +38,49 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+const REAP_POLL_WINDOW: Duration = Duration::from_secs(2);
+
+/// Result of waiting for a benchmark child. `TimedOut` carries the reaped status: the child has
+/// already been killed and waited on, so the timeout path never leaves a zombie.
+enum WaitOutcome {
+    Exited(ExitStatus),
+    TimedOut(ExitStatus),
+}
+
+/// Terminate a timed-out child and wait until it is reaped. `kill` is SIGKILL on Unix; poll
+/// briefly, then block in `wait` so the process cannot remain a zombie even if termination is slow.
+fn kill_and_reap(child: &mut Child, poll_window: Duration) -> std::io::Result<ExitStatus> {
+    if let Some(status) = child.try_wait()? { return Ok(status); }
+    // A kill error here means the child may have exited between try_wait and kill; `wait` still reaps it.
+    let _ = child.kill();
+    let deadline = Instant::now() + poll_window;
+    loop {
+        if let Some(status) = child.try_wait()? { return Ok(status); }
+        if Instant::now() >= deadline { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait()
+}
+
+/// Wait up to `timeout` for a child; on expiry kill and fully reap it before returning, so a
+/// benchmark timeout cannot leave an unreaped child process behind.
+fn wait_child_with_timeout(child: &mut Child, timeout: Duration, reap_wait: Duration) -> std::io::Result<WaitOutcome> {
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(WaitOutcome::Exited(status)),
+            None => {
+                if t0.elapsed() > timeout {
+                    return kill_and_reap(child, reap_wait).map(WaitOutcome::TimedOut);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
 
 const VOCAB_DEFAULT: usize = 262144;
 const EXPECTED_ROWS: usize = 54; // 27 overlapping verify pairs x 2 rows in nemo_slice
@@ -390,19 +431,11 @@ fn spawn_run(model: &str, cfg: &Config, rep: usize, vocab: usize, timeout: Durat
         let _ = err.read_to_string(&mut s);
         s
     });
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait()? {
-            Some(s) => break Some(s),
-            None => {
-                if t0.elapsed() > timeout {
-                    let _ = child.kill();
-                    timed_out = true;
-                    break child.try_wait().ok().flatten();
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
+    let outcome = wait_child_with_timeout(&mut child, timeout, REAP_POLL_WINDOW)
+        .with_context(|| format!("wait nemo_slice for {}", cfg.name))?;
+    let (status, timed_out) = match outcome {
+        WaitOutcome::Exited(s) => (Some(s), false),
+        WaitOutcome::TimedOut(s) => (Some(s), true),
     };
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let raw = out_handle.join().unwrap_or_default();
@@ -1299,4 +1332,49 @@ fn main() -> Result<()> {
         return Err(anyhow!("nemo_diff FAILED: {}", failures.join("; ")));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod reaping_tests {
+    use super::*;
+
+    /// `/proc/<pid>/stat` state character on Linux, if the process entry still exists.
+    #[cfg(target_os = "linux")]
+    fn proc_state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next())
+    }
+
+    #[test]
+    fn timed_out_child_is_killed_and_reaped() {
+        let mut child = Command::new("sleep").arg("60").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let t0 = Instant::now();
+        let outcome = wait_child_with_timeout(&mut child, Duration::from_millis(100), Duration::from_millis(500)).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(matches!(outcome, WaitOutcome::TimedOut(_)), "long-running child must report timeout");
+        assert!(elapsed < Duration::from_secs(5), "timeout path must return promptly, took {elapsed:?}");
+        // Fully reaped: no zombie entry remains and the status was already collected.
+        assert!(child.try_wait().unwrap().is_some(), "reaped child must expose its exit status");
+        #[cfg(target_os = "linux")]
+        assert!(!matches!(proc_state(pid), Some('Z')), "/proc/{pid} is still a zombie after timeout reaping");
+    }
+
+    #[test]
+    fn naturally_exited_child_reports_status_without_waiting_for_timeout() {
+        let mut child = Command::new("sh").arg("-c").arg("exit 7").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let t0 = Instant::now();
+        let outcome = wait_child_with_timeout(&mut child, Duration::from_secs(5), Duration::from_secs(1)).unwrap();
+        let WaitOutcome::Exited(status) = outcome else { panic!("child exited before the timeout") };
+        assert_eq!(status.code(), Some(7));
+        assert!(t0.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn already_exited_child_is_reaped_without_kill_race() {
+        let mut child = Command::new("sh").arg("-c").arg("exit 0").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let outcome = wait_child_with_timeout(&mut child, Duration::from_millis(10), Duration::from_millis(200)).unwrap();
+        assert!(matches!(outcome, WaitOutcome::Exited(s) if s.code() == Some(0)));
+    }
 }
