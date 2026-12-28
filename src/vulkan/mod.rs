@@ -2425,6 +2425,8 @@ impl Backend for Vk {
             self.0.ring_wait(&mut st, at, c.len())?;
             unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), (st.map + at) as *mut u8, c.len()) };
             let cb = self.0.open_cb(&mut st)?;
+            // Order prior compute accesses of `b` before this host-to-device write.
+            self.0.barrier(cb, false);
             let r = vk::BufferCopy::default().src_offset(at as u64).dst_offset(o).size(c.len() as u64);
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
             // Inside `batch` the copy may overlap the dispatches after it; the batch ends with a barrier.
@@ -2464,6 +2466,8 @@ impl Backend for Vk {
         let (s, so) = st.find(src.addr() + src_off as u64, bytes)?;
         let (d, d_o) = st.find(dst.addr() + dst_off as u64, bytes)?;
         let cb = self.0.cb(&mut st)?;
+        // Order prior compute accesses before the copy reads `src` and writes `dst`.
+        self.0.barrier(cb, false);
         unsafe { self.0.dev.cmd_copy_buffer(cb, s, d, &[vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(bytes as u64)]) };
         if !st.batch { self.0.barrier(cb, false); st.dirty_xfer = false; } else { st.dirty_xfer = true; }
         Ok(())
@@ -2481,6 +2485,8 @@ impl Backend for Vk {
             ensure!(o % 4 == 0, "memset: offset {o} is not 4-byte aligned");
             if len >= 4 {
                 let cb = self.0.cb(&mut st)?;
+                // Order prior compute accesses before the transfer fill overwrites `dst`.
+                self.0.barrier(cb, false);
                 fill_zero(&self.0.dev, cb, b, o, (len - tail) as u64);
                 self.0.barrier(cb, false);
             }
@@ -4643,4 +4649,132 @@ fn dtoh_orders_after_compute_write() {
         let got = b.get::<f32>(&x, 0, n).unwrap();
         assert!(got.iter().all(|&v| v == i as f32), "immediate dtoh missed compute write at iteration {i}");
     }
+}
+
+#[test]
+fn dtod_orders_after_compute_write() {
+    let Ok(gpu) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &gpu as &dyn Backend;
+    let n = 4096usize;
+    let x = b.zeros::<f32>(n).unwrap();
+    let y = b.alloc(4 * n).unwrap();
+    let z = b.zeros::<f32>(n).unwrap();
+    b.put(&vec![1.0f32; n], &y, 0).unwrap();
+    b.sync().unwrap();
+    for i in 1..=32u32 {
+        b.add(x.addr(), y.addr(), n).unwrap();
+        b.dtod(&x, 0, &z, 0, 4 * n).unwrap();
+        let got = b.get::<f32>(&z, 0, n).unwrap();
+        assert!(got.iter().all(|&v| v == i as f32), "immediate dtod missed compute write at iteration {i}: first {}", got[0]);
+    }
+}
+
+#[test]
+fn htod_large_orders_after_compute_write() {
+    let Ok(gpu) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &gpu as &dyn Backend;
+    let n = 81920usize;
+    let x = b.zeros::<f32>(n).unwrap();
+    let y = b.alloc(4 * n).unwrap();
+    b.put(&vec![1.0f32; n], &y, 0).unwrap();
+    b.sync().unwrap();
+    for i in 1..=16u32 {
+        b.add(x.addr(), y.addr(), n).unwrap();
+        let src = vec![100.0f32 + i as f32; n];
+        b.put(&src, &x, 0).unwrap();
+        let got = b.get::<f32>(&x, 0, n).unwrap();
+        assert!(got.iter().all(|&v| v == 100.0 + i as f32), "large htod missed overwrite at iteration {i}: first {}", got[0]);
+    }
+}
+
+#[test]
+fn memset_orders_after_compute_write() {
+    let Ok(gpu) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &gpu as &dyn Backend;
+    let n = 81920usize;
+    let x = b.zeros::<f32>(n).unwrap();
+    let y = b.alloc(4 * n).unwrap();
+    b.put(&vec![1.0f32; n], &y, 0).unwrap();
+    b.sync().unwrap();
+    for i in 1..=16u32 {
+        b.add(x.addr(), y.addr(), n).unwrap();
+        let buf = Buf::new(x.addr(), 4 * n, ());
+        b.memset(&buf).unwrap();
+        let got = b.get::<f32>(&x, 0, n).unwrap();
+        assert!(got.iter().all(|&v| v == 0.0), "memset missed overwrite at iteration {i}: first {}", got[0]);
+    }
+}
+
+/// The sparse attention path (`nemo_kv_batch_f16` -> `nemo_select_f16` -> `nemo_attend_f16`) on fixed
+/// inputs must give bit-identical `ids` and outputs across repeated asynchronous dispatches, for both
+/// the small verify batch (`nemo_attend_fast_f16`) and a full prefill chunk (`nemo_attend2_f16`).
+#[test]
+fn nemo_sparse_attention_dispatch_is_deterministic() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &vk as &dyn Backend;
+    if !b.nemo_sparse_ok() || !b.nemo_f16_kv() { eprintln!("SKIP: sparse attention needs 512-thread groups and f16 KV"); return; }
+    let (nh, hd, id, ih) = (16usize, 256usize, 128usize, 4usize);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 0.5
+    };
+    let mut run_case = |nt: usize, p0: usize, iters: usize| {
+        let rows = p0 + nt;
+        let q = b.alloc(4 * nt * nh * hd).unwrap();
+        let out = b.zeros::<f32>(nt * nh * hd).unwrap();
+        let qidx = b.alloc(4 * nt * ih * id).unwrap();
+        let w = b.alloc(4 * nt * ih).unwrap();
+        let kc = b.alloc(2 * rows * hd).unwrap();
+        let vc = b.alloc(2 * rows * hd).unwrap();
+        let ic = b.alloc(2 * rows * id).unwrap();
+        let scores = b.alloc(4 * nt * (p0 + nt)).unwrap();
+        let ids = b.zeros::<u32>(nt * 2048).unwrap();
+        let (kin, vin, ikin) = (b.alloc(4 * nt * hd).unwrap(), b.alloc(4 * nt * hd).unwrap(), b.alloc(4 * nt * id).unwrap());
+        let (nw, nb) = (b.alloc(4 * id).unwrap(), b.alloc(4 * id).unwrap());
+        let cache_bits = |n: usize, rnd: &mut dyn FnMut() -> f32| -> Vec<u16> { (0..n).map(|_| half::f16::from_f32(rnd()).to_bits()).collect() };
+        let kc_init = cache_bits(rows * hd, &mut rnd);
+        let vc_init = cache_bits(rows * hd, &mut rnd);
+        let ic_init = cache_bits(rows * id, &mut rnd);
+        b.put(&kc_init, &kc, 0).unwrap();
+        b.put(&vc_init, &vc, 0).unwrap();
+        b.put(&ic_init, &ic, 0).unwrap();
+        let qv: Vec<f32> = (0..nt * nh * hd).map(|_| rnd()).collect();
+        let qiv: Vec<f32> = (0..nt * ih * id).map(|_| rnd()).collect();
+        let wv: Vec<f32> = (0..nt * ih).map(|_| rnd()).collect();
+        let kv: Vec<f32> = (0..nt * hd).map(|_| rnd()).collect();
+        let vv: Vec<f32> = (0..nt * hd).map(|_| rnd()).collect();
+        let ikv: Vec<f32> = (0..nt * id).map(|_| rnd()).collect();
+        let nwv: Vec<f32> = (0..id).map(|i| 1.0 + 0.01 * i as f32).collect();
+        let nbv: Vec<f32> = (0..id).map(|i| -0.005 * i as f32).collect();
+        b.put(&qv, &q, 0).unwrap();
+        b.put(&qiv, &qidx, 0).unwrap();
+        b.put(&wv, &w, 0).unwrap();
+        b.put(&kv, &kin, 0).unwrap();
+        b.put(&vv, &vin, 0).unwrap();
+        b.put(&ikv, &ikin, 0).unwrap();
+        b.put(&nwv, &nw, 0).unwrap();
+        b.put(&nbv, &nb, 0).unwrap();
+        b.sync().unwrap();
+        let select_scale = 1.0 / 512f32.sqrt();
+        let attend_scale = 1.0 / 16.0;
+        let mut first: Option<(Vec<u32>, Vec<u32>)> = None;
+        for it in 0..iters {
+            b.nemo_kv_batch_f16(kin.addr(), vin.addr(), ikin.addr(), nw.addr(), nb.addr(), kc.addr(), vc.addr(), ic.addr(), p0, nt, hd, id, 1e-5).unwrap();
+            b.nemo_select_f16(qidx.addr(), w.addr(), ic.addr(), scores.addr(), ids.addr(), nt, p0 + nt, select_scale).unwrap();
+            b.nemo_attend_f16(q.addr(), kc.addr(), vc.addr(), ids.addr(), out.addr(), p0, nt, nh, attend_scale).unwrap();
+            let got_ids: Vec<u32> = b.get::<u32>(&ids, 0, nt * 2048).unwrap();
+            let got_out: Vec<u32> = b.get::<f32>(&out, 0, nt * nh * hd).unwrap().into_iter().map(f32::to_bits).collect();
+            assert!(got_out.iter().all(|&v| f32::from_bits(v).is_finite()), "nt {nt} iter {it}: nonfinite attention output");
+            match &first {
+                Some((fid, fout)) => {
+                    assert_eq!(got_ids, *fid, "nt {nt} iter {it}: selected ids differ from first dispatch");
+                    assert_eq!(got_out, *fout, "nt {nt} iter {it}: attention output differs from first dispatch");
+                }
+                None => first = Some((got_ids, got_out)),
+            }
+        }
+    };
+    run_case(2, 3072, 8);
+    run_case(512, 2560, 4);
 }
