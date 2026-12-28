@@ -213,9 +213,18 @@ fn gpu_ok(ty: crate::quant::GgmlType, backend: &str, expert: bool) -> bool {
 /// A weight type without kernels on the open backend (for example, F16 experts) is an error: the expert paths
 /// would hand it to the GPU anyway. A BF16 matrix on the FP8 grid (`repack_fp8`) is loaded as its MXFP8 repack, whose
 /// bytes go to `packs`.
-fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
+fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>, gate: &std::cell::RefCell<memory::PreloadGate>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
     let src = m.data;
+    if !name.contains("_exps") {
+        // Live pressure/headroom admission before every plain/dense upload; `PreloadGate` keeps
+        // the swap baseline and retries a transient refusal for a bounded interval only.
+        let repack_est = if m.ty == crate::quant::GgmlType::BF16 { m.data.len() / 64 * 33 } else { 0 };
+        let need = m.data.len().saturating_add(repack_est);
+        if let Err(e) = gate.borrow_mut().check(need, memory::UPLOAD_STAGING) {
+            anyhow::bail!("nemochonk: dense weight {name} upload refused by memory admission: {e}");
+        }
+    }
     let heap = if let Some(b) = repack_fp8(name, &m) {
         let mut p = packs.borrow_mut();
         (p.bf16, p.fp8) = (p.bf16 + m.data.len(), p.fp8 + b.len());
@@ -233,7 +242,10 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Resul
     if !name.contains("_exps") {
         m.gpu = crate::deepseek::mat::dev::get().and_then(|d| {
             let mut d = d.lock().unwrap();
-            if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
+            let gpu = if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) };
+            // Commit the transfer before the next admission check so live MemAvailable reflects it.
+            if gpu.is_some() && let Some(p) = d.parts.first() { let _ = p.be.sync(); }
+            gpu
         });
     }
     Ok(m)
@@ -456,7 +468,7 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
     let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(super::memory::DEFAULT_CHUNK).max(1);
     let breakdown = super::memory::reserve_breakdown(cfg, &super::memory::ReserveOptions::from_env(chunk));
     let reserve = breakdown.total;
-    let policy = super::memory::PressurePolicy::from_env();
+    let mut tracker = super::memory::AdmissionTracker::new(super::memory::PressurePolicy::from_env());
     let Some(start_snap) = crate::memory::linux_memory_pressure() else {
         crate::detail!("nemochonk: zero-copy mapping skipped: Linux memory telemetry unavailable (fail closed; reserve {} MiB)", reserve >> 20);
         return;
@@ -464,9 +476,8 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
     let cap_mb = std::env::var("STRATA_NEMO_ZERO_COPY_MB").ok().and_then(|v| v.parse::<usize>().ok());
     let budget = super::memory::zero_copy_budget(start_snap.available, reserve, cap_mb);
     let mut last_available = start_snap.available;
-    let mut last_swap = start_snap.swap_in_pages.zip(start_snap.swap_out_pages);
     let mut stopped: Option<String> = None;
-    if let Err(e) = super::memory::admit(Some(&start_snap), None, &policy, 0, reserve, 0) {
+    if let Err(e) = tracker.observe_sample(Some(&start_snap), 0, 0, reserve, 0) {
         crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, MemAvailable {} MiB)", reserve >> 20, start_snap.available >> 20);
         return;
     }
@@ -510,13 +521,11 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
         // Re-read live memory/pressure/swap state before each layer. `used` is counted as pinned
         // because pinned page-cache pages may still be reported reclaimable in MemAvailable.
         let pre = crate::memory::linux_memory_pressure();
-        // Compare this snapshot's swap counters against the previous baseline, then advance the
-        // baseline; updating `last_swap` first would make every per-layer churn delta zero.
-        if let Err(e) = super::memory::admit(pre.as_ref(), last_swap, &policy, used, reserve, layer_mapped) {
-            stopped = Some(format!("before layer {il}: {e}"));
-            break;
+        // Tracker compares this snapshot's swap counters against the previous baseline and advances it.
+        match tracker.observe_sample(pre.as_ref(), used, 0, reserve, layer_mapped) {
+            Ok(s) => last_available = s.available,
+            Err(e) => { stopped = Some(format!("before layer {il}: {e}")); break; }
         }
-        if let Some(s) = &pre { last_available = s.available; last_swap = s.swap_in_pages.zip(s.swap_out_pages); }
         if let (Some((up_map, up_at)), Some((down_map, down_at))) = (
             private_tensor_map(&up_span.0, up_span.1, up_len, align),
             private_tensor_map(&down_span.0, down_span.1, down_len, align)) {
@@ -544,11 +553,13 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
                 // layer back to staging instead of continuing with an over-budget mapping.
                 let post = crate::memory::linux_memory_pressure();
                 let mapped_after = used.saturating_add(actual_layer);
-                if let Some(s) = &post { last_available = s.available; }
-                if let Err(e) = super::memory::admit(post.as_ref(), last_swap, &policy, mapped_after, reserve, 0) {
-                    dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice);
-                    stopped = Some(format!("after pinning layer {il}: {e}"));
-                    break;
+                match tracker.observe_sample(post.as_ref(), mapped_after, 0, reserve, 0) {
+                    Ok(s) => last_available = s.available,
+                    Err(e) => {
+                        dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice);
+                        stopped = Some(format!("after pinning layer {il}: {e}"));
+                        break;
+                    }
                 }
                 let (up_key, down_key) = (up_slice.as_ptr() as usize, down_slice.as_ptr() as usize);
                 let (up_data, down_data) = (up_slice.as_ptr(), down_slice.as_ptr());
@@ -611,7 +622,9 @@ impl<'a> NemoModel<'a> {
         // K/V/state/scratch/draft room.
         let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
             .filter(|n| (1..=(1 << 20)).contains(n)).unwrap_or(memory::DEFAULT_CHUNK);
-        crate::deepseek::mat::dev_set_reserve(memory::reserve_bytes(&cfg, chunk));
+        let reserve = memory::reserve_bytes(&cfg, chunk);
+        crate::deepseek::mat::dev_set_reserve(reserve);
+        let mut pinned_host_bytes = 0usize;
         // Unified memory (Vulkan iGPU, VK_EXT_external_memory_host): import the expert page ranges once and let every
         // expert read in place. No copy into device memory, no second resident copy, and no CPU expert fallback.
         if std::env::var("STRATA_MAP_EXPERTS").ok().as_deref() == Some("1")
@@ -641,6 +654,7 @@ impl<'a> NemoModel<'a> {
                 let slice = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
                 if d.map_host_range(slice) { bytes += len; n += 1; }
             }
+            pinned_host_bytes = bytes;
             if bytes > 0 {
                 crate::say!("nemochonk: imported {} MiB in {} expert page ranges for zero-copy GPU access ({:.1} s; total {} MiB)",
                     bytes >> 20, n, t0.elapsed().as_secs_f64(), total >> 20);
@@ -650,8 +664,9 @@ impl<'a> NemoModel<'a> {
         }
         // `Mat::load` puts a matrix in VRAM when the GPU path is open (STRATA_DS_GPU=1); the routed experts stay mapped.
         let packs = std::cell::RefCell::new(Packs::default());
+        let preload_gate = std::cell::RefCell::new(memory::PreloadGate::from_env(reserve, pinned_host_bytes));
         let t0 = std::time::Instant::now();
-        let m = |il: usize, n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
+        let m = |il: usize, n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs, &preload_gate);
         let v = |il: usize, n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
@@ -688,7 +703,7 @@ impl<'a> NemoModel<'a> {
         let rec = (0..cfg.n_layer).map(|il| if cfg.recurrent(il) {
             Rec { conv: vec![0.0; (cfg.d_conv - 1) * channels], state: vec![0.0; cfg.n_group * cfg.d_value * cfg.d_state] }
         } else { Rec::default() }).collect();
-        let out_w = load(g, "output.weight", &packs)?;
+        let out_w = load(g, "output.weight", &packs, &preload_gate)?;
         let packs = packs.into_inner();
         // All routed experts as ordinary device allocations: on UMA this is llama.cpp's path (one copy, no CPU
         // experts). Host-importing the file pages is capped by the kernel at half of RAM per client (userptr pins),
@@ -730,17 +745,28 @@ impl<'a> NemoModel<'a> {
         if let Some(d) = crate::deepseek::mat::dev::get() {
             let t0 = std::time::Instant::now();
             let mut dev = d.lock().unwrap();
-            let (mut ok, mut total, mut bytes) = (0usize, 0usize, 0usize);
-            for l in &model.layers {
-                let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &l.ffn else { continue };
-                total += n_expert_pre;
-                let n = dev.preload_experts(up_exps, down_exps, n_expert_pre);
-                ok += n;
-                bytes += if n == n_expert_pre { up_exps.data.len() + down_exps.data.len() } else { 0 };
+            let total = model.layers.iter().filter(|l| matches!(l.ffn, Some((_, _, Ffn::Moe { .. })))).count() * n_expert_pre;
+            let (mut ok, mut bytes, mut preload_stop) = (0usize, 0usize, None);
+            for il in 0..model.layers.len() {
+                let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &model.layers[il].ffn else { continue };
+                let mut gate = preload_gate.borrow_mut();
+                let outcome = dev.preload_experts_guarded(up_exps, down_exps, n_expert_pre, |req| {
+                    gate.check(req.need_bytes, req.transient_bytes).map_err(|e| e.to_string())?;
+                    // Shrink the next transfer when free headroom above reserve/pinned is tight.
+                    Ok(gate.adaptive_chunk_bytes(req.max_chunk_bytes, 1))
+                });
+                drop(gate);
+                ok += outcome.experts;
+                bytes = bytes.saturating_add(outcome.uploaded_bytes);
+                if let Some(reason) = outcome.stopped {
+                    preload_stop = Some(format!("layer {il}: {reason}"));
+                    break;
+                }
             }
             dev.drop_repack_tmp();
             drop(dev);
-            crate::say!("nemochonk: {} of {} expert pairs resident on GPU ({} MiB) in {:.1} s", ok, total, bytes >> 20, t0.elapsed().as_secs_f64());
+            let stop_note = preload_stop.map_or(String::new(), |s| format!("; stopped preloading: {s} (remaining layers spill/stage)"));
+            crate::say!("nemochonk: {} of {} expert pairs resident on GPU ({} MiB) in {:.1} s{}", ok, total, bytes >> 20, t0.elapsed().as_secs_f64(), stop_note);
             let mut dev = d.lock().unwrap();
             import_spilled_experts(g, &mut model, &mut dev);
             drop(dev);

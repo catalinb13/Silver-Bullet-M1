@@ -8,6 +8,7 @@
 use super::{NemoConfig, HOUSEHOLDER};
 use crate::memory::MemoryPressure;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 pub const MIB: usize = 1 << 20;
 pub const GIB: usize = 1 << 30;
@@ -36,6 +37,16 @@ pub const DENSE_KV_ROWS: usize = 2048;
 pub const DEFAULT_STAGE_MB: usize = 192;
 /// Default prefill chunk when `STRATA_NEMO_CHUNK` is unset (matches the forward default).
 pub const DEFAULT_CHUNK: usize = 1024;
+/// Extra headroom required while recovering from a refused admission (hysteresis).
+pub const RECOVERY_HEADROOM: usize = 256 * MIB;
+/// Default bounded wait for preload admission to recover from a transient pressure sample.
+pub const PRELOAD_RETRY_MS: u64 = 100;
+/// Poll interval used by bounded admission recovery waits.
+pub const RECOVERY_POLL_MS: u64 = 25;
+/// Per-transfer staging allowance for a device upload (Vulkan staging ring is 64 MiB).
+pub const UPLOAD_STAGING: usize = 64 * MIB;
+/// Rows per host K/V capacity growth step; bounds allocation growth overshoot.
+pub const HOST_KV_GROW_ROWS: usize = 4096;
 
 /// One measured or computed reserve term in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -275,6 +286,17 @@ impl Default for PressurePolicy {
 }
 
 impl PressurePolicy {
+    /// Stricter thresholds applied for the first clean sample after a refusal, so admission does
+    /// not oscillate around a threshold. Normal thresholds return once the sample is admitted.
+    pub fn hysteresis(&self) -> Self {
+        Self {
+            some_avg10_max: self.some_avg10_max * 0.8,
+            full_avg10_max: self.full_avg10_max * 0.8,
+            swap_delta_max: self.swap_delta_max / 2,
+            ..*self
+        }
+    }
+
     pub fn from_env() -> Self { Self::from_env_with(|k| std::env::var(k).ok()) }
 
     pub fn from_env_with(var: impl Fn(&str) -> Option<String>) -> Self {
@@ -369,22 +391,176 @@ pub fn admit(
     Ok(())
 }
 
+/// Stateful live admission gate shared by weight preload, hosted uploads, device K/V/verify
+/// allocations and zero-copy imports. It re-reads live telemetry on every check, retains the
+/// previous swap baseline so churn is measured per check rather than from load start, subtracts
+/// bytes already committed or in flight (`pending`) from headroom, and applies mild hysteresis
+/// while recovering from a refusal so one transient bad sample does not oscillate admission.
+pub struct AdmissionTracker {
+    policy: PressurePolicy,
+    last_swap: Option<(u64, u64)>,
+    last_sample: Option<MemoryPressure>,
+    refusals: u32,
+    recoveries: u32,
+}
+
+impl AdmissionTracker {
+    pub fn new(policy: PressurePolicy) -> Self {
+        Self { policy, last_swap: None, last_sample: None, refusals: 0, recoveries: 0 }
+    }
+
+    pub fn from_env() -> Self { Self::new(PressurePolicy::from_env()) }
+
+    pub fn policy(&self) -> PressurePolicy { self.policy }
+    pub fn refusals(&self) -> u32 { self.refusals }
+    pub fn recoveries(&self) -> u32 { self.recoveries }
+    pub fn recovering(&self) -> bool { self.refusals > 0 }
+    pub fn last_sample(&self) -> Option<MemoryPressure> { self.last_sample }
+
+    /// Evaluate one telemetry snapshot against the retained swap baseline. Always advances the
+    /// baseline when swap counters are present, including on refusal, so a later quiet interval
+    /// can recover instead of staying blocked by churn since an earlier snapshot.
+    pub fn observe_sample(
+        &mut self,
+        sample: Option<&MemoryPressure>,
+        pinned: usize,
+        pending: usize,
+        reserve: usize,
+        need: usize,
+    ) -> Result<MemoryPressure, AdmissionFailure> {
+        let policy = if self.refusals == 0 { self.policy } else { self.policy.hysteresis() };
+        let extra = if self.refusals == 0 { 0 } else { RECOVERY_HEADROOM };
+        let effective_pinned = pinned.saturating_add(pending);
+        let result = match sample {
+            Some(s) => admit(Some(s), self.last_swap, &policy, effective_pinned, reserve.saturating_add(extra), need),
+            None => admit(None, self.last_swap, &policy, effective_pinned, reserve, need),
+        };
+        if let Some(s) = sample {
+            if let Some(swap) = s.swap_in_pages.zip(s.swap_out_pages) { self.last_swap = Some(swap); }
+            self.last_sample = Some(*s);
+        }
+        match result {
+            Ok(()) => {
+                if self.refusals > 0 { self.recoveries = self.recoveries.saturating_add(1); }
+                self.refusals = 0;
+                sample.copied().ok_or(AdmissionFailure::NoTelemetry)
+            }
+            Err(e) => {
+                self.refusals = self.refusals.saturating_add(1);
+                Err(e)
+            }
+        }
+    }
+
+    /// Snapshot live telemetry and evaluate it. On Linux missing telemetry fails closed; other
+    /// platforms keep the previous behavior (no Linux pressure/swap telemetry, so proceed) and
+    /// return `Ok(None)`.
+    pub fn check(&mut self, pinned: usize, pending: usize, reserve: usize, need: usize) -> Result<Option<MemoryPressure>, AdmissionFailure> {
+        #[cfg(target_os = "linux")]
+        {
+            let sample = crate::memory::linux_memory_pressure();
+            self.observe_sample(sample.as_ref(), pinned, pending, reserve, need).map(Some)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pinned, pending, reserve, need);
+            Ok(None)
+        }
+    }
+}
+
+/// Bounded retry for a transient admission refusal: at most `max_wait / interval` attempts (and
+/// no more than 64), sleeping `interval` only between attempts. Never sleeps after the last
+/// attempt, so a persistent refusal reaches the caller's staging/fallback path promptly.
+pub fn retry_bounded<T>(
+    mut attempt: impl FnMut() -> Result<T, AdmissionFailure>,
+    max_wait: Duration,
+    interval: Duration,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, AdmissionFailure> {
+    let interval_ms = interval.as_millis().max(1);
+    let max_attempts = if max_wait.is_zero() { 1 } else { ((max_wait.as_millis() / interval_ms).max(1)).min(64) as u32 };
+    let deadline = Instant::now() + max_wait;
+    let mut last = None;
+    for i in 0..max_attempts {
+        match attempt() {
+            Ok(v) => return Ok(v),
+            Err(e) => last = Some(e),
+        }
+        if i + 1 == max_attempts || Instant::now() >= deadline { break; }
+        sleep(interval);
+    }
+    Err(last.unwrap_or(AdmissionFailure::NoTelemetry))
+}
+
+/// Pick an upload chunk size for live headroom: at most `max_bytes`, at least `min_bytes`, and
+/// capped at 1/16 of free headroom above reserve/pinned so one transfer cannot consume reserve.
+/// Without telemetry the previous static maximum stands (non-Linux behavior).
+pub fn adaptive_upload_chunk(available: Option<usize>, pinned: usize, reserve: usize, max_bytes: usize, min_bytes: usize) -> usize {
+    let max_bytes = max_bytes.max(1);
+    let min_bytes = min_bytes.clamp(1, max_bytes);
+    let Some(available) = available else { return max_bytes; };
+    let headroom = available.saturating_sub(pinned).saturating_sub(reserve);
+    (headroom / 16).max(min_bytes).min(max_bytes).max(min_bytes)
+}
+
+/// Live admission gate for dense and expert weight preload. Holds the model reserve, pinned
+/// mapped bytes and an `AdmissionTracker`. A refused check is retried for a bounded interval
+/// (default 100 ms) and then latches `stopped` so the caller transitions cleanly to host/staging
+/// instead of repeatedly allocating under pressure. `adaptive_chunk_bytes` shrinks upload
+/// chunks as free headroom decreases.
+pub struct PreloadGate {
+    tracker: AdmissionTracker,
+    reserve: usize,
+    pinned: usize,
+    retry_wait: Duration,
+    stopped: Option<AdmissionFailure>,
+}
+
+impl PreloadGate {
+    pub fn new(policy: PressurePolicy, reserve: usize, pinned: usize, retry_wait: Duration) -> Self {
+        Self { tracker: AdmissionTracker::new(policy), reserve, pinned, retry_wait, stopped: None }
+    }
+
+    pub fn from_env(reserve: usize, pinned: usize) -> Self {
+        let retry_ms = std::env::var("STRATA_NEMO_PRELOAD_RETRY_MS").ok()
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(PRELOAD_RETRY_MS).min(2_000);
+        Self::new(PressurePolicy::from_env(), reserve, pinned, Duration::from_millis(retry_ms))
+    }
+
+    pub fn reserve(&self) -> usize { self.reserve }
+    pub fn pinned(&self) -> usize { self.pinned }
+    pub fn tracker(&self) -> &AdmissionTracker { &self.tracker }
+    pub fn stopped(&self) -> Option<&AdmissionFailure> { self.stopped.as_ref() }
+
+    /// Admit `need` new bytes with `pending` already allocated/in flight. `Ok(())` returns the
+    /// live snapshot when available; an exhausted refusal latches `stopped` and returns `Err`.
+    pub fn check(&mut self, need: usize, pending: usize) -> Result<(), AdmissionFailure> {
+        if let Some(e) = &self.stopped { return Err(e.clone()); }
+        let tracker = &mut self.tracker;
+        let (pinned, reserve, retry_wait) = (self.pinned, self.reserve, self.retry_wait);
+        let result = retry_bounded(
+            || tracker.check(pinned, pending, reserve, need).map(|_| ()),
+            retry_wait,
+            Duration::from_millis(RECOVERY_POLL_MS),
+            std::thread::sleep,
+        );
+        if let Err(e) = &result { self.stopped = Some(e.clone()); }
+        result
+    }
+
+    /// Choose an adaptive transfer chunk from the latest live snapshot.
+    pub fn adaptive_chunk_bytes(&self, max_bytes: usize, min_bytes: usize) -> usize {
+        adaptive_upload_chunk(self.tracker.last_sample().map(|s| s.available), self.pinned, self.reserve, max_bytes, min_bytes)
+    }
+}
+
 /// Whether a device-path allocation of `need` bytes is permitted by live telemetry, keeping
 /// `reserve` free after it. Linux fails closed when telemetry is unavailable; other platforms
 /// keep the conservative admission-time reserve and proceed (telemetry is not available there).
 pub fn runtime_admission_ok(policy: &PressurePolicy, pinned_mapped: usize, reserve: usize, need: usize) -> Result<(), AdmissionFailure> {
-    #[cfg(target_os = "linux")]
-    {
-        let snap = crate::memory::linux_memory_pressure();
-        // Only the current snapshot is available here, so swap churn has no previous baseline;
-        // `None` skips the delta check while `admit` still requires swap telemetry to be present.
-        admit(snap.as_ref(), None, policy, pinned_mapped, reserve, need)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (policy, pinned_mapped, reserve, need);
-        Ok(())
-    }
+    let mut tracker = AdmissionTracker::new(*policy);
+    tracker.check(pinned_mapped, 0, reserve, need).map(|_| ())
 }
 
 #[cfg(test)]
@@ -562,5 +738,104 @@ mod tests {
         assert_eq!(r, exact);
         // The fallback covers the old KV + 5 GiB + staging formula plus the new state/scratch/draft/pressure terms.
         assert!(r > 180_000 * (2 * 256 + 128) * 4 * 8 + 5 * GIB);
+    }
+
+    #[test]
+    fn admission_tracker_applies_hysteresis_and_recovers_after_refusal() {
+        let policy = PressurePolicy::default();
+        let reserve = 8 * GIB;
+        let need = GIB;
+        let mut tracker = AdmissionTracker::new(policy);
+        // A clean sample is admitted with normal thresholds.
+        let clean = sample(64 * 1024);
+        assert!(tracker.observe_sample(Some(&clean), 0, 0, reserve, need).is_ok());
+        assert_eq!((tracker.refusals(), tracker.recoveries()), (0, 0));
+        // Pressure above the normal threshold refuses, entering recovery mode.
+        let mut spike = sample(64 * 1024);
+        spike.psi_some_avg10 = Some(5.5);
+        assert!(matches!(tracker.observe_sample(Some(&spike), 0, 0, reserve, need), Err(AdmissionFailure::PressureSome(_))));
+        assert!(tracker.recovering() && tracker.refusals() == 1);
+        // A borderline sample below the normal threshold still fails the stricter recovery threshold.
+        let mut borderline = sample(64 * 1024);
+        borderline.psi_some_avg10 = Some(5.0);
+        assert!(matches!(tracker.observe_sample(Some(&borderline), 0, 0, reserve, need), Err(AdmissionFailure::PressureSome(_))));
+        // Recovery also requires the extra recovery headroom.
+        let mut tight = sample(64 * 1024);
+        let available = reserve + need + RECOVERY_HEADROOM - MIB;
+        tight.available = available;
+        assert!(matches!(tracker.observe_sample(Some(&tight), 0, 0, reserve, need), Err(AdmissionFailure::Headroom { .. })));
+        let mut recovered = sample(64 * 1024);
+        recovered.available = reserve + need + RECOVERY_HEADROOM;
+        assert!(tracker.observe_sample(Some(&recovered), 0, 0, reserve, need).is_ok());
+        assert_eq!((tracker.refusals(), tracker.recoveries()), (0, 1));
+        // Once recovered, normal thresholds apply again.
+        let mut normal_edge = sample(64 * 1024);
+        normal_edge.psi_some_avg10 = Some(5.0);
+        assert!(tracker.observe_sample(Some(&normal_edge), 0, 0, reserve, need).is_ok());
+    }
+
+    #[test]
+    fn admission_tracker_advances_swap_baseline_and_recovers_after_transient_churn() {
+        let policy = PressurePolicy::default();
+        let reserve = GIB;
+        let mut tracker = AdmissionTracker::new(policy);
+        let first = sample(64 * 1024);
+        assert!(tracker.observe_sample(Some(&first), 0, 0, reserve, 0).is_ok());
+        let bump = (32 * MIB / 4096) as u64 + 1;
+        let mut churn = sample(64 * 1024);
+        churn.swap_in_pages = Some(100 + bump);
+        assert!(matches!(tracker.observe_sample(Some(&churn), 0, 0, reserve, 0), Err(AdmissionFailure::SwapChurn(_))));
+        // The refused snapshot still advanced the baseline; the next quiet interval (no new churn) recovers.
+        let quiet = churn;
+        assert!(tracker.observe_sample(Some(&quiet), 0, 0, reserve, 0).is_ok());
+        assert_eq!(tracker.recoveries(), 1);
+    }
+
+    #[test]
+    fn bounded_retry_recovers_and_never_sleeps_after_last_attempt() {
+        let mut calls = 0;
+        let mut sleeps = vec![];
+        let ok = retry_bounded(
+            || { calls += 1; if calls < 3 { Err(AdmissionFailure::NoTelemetry) } else { Ok(7) } },
+            Duration::from_millis(100), Duration::from_millis(25), |d| sleeps.push(d),
+        );
+        assert_eq!(ok, Ok(7));
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps, vec![Duration::from_millis(25), Duration::from_millis(25)]);
+
+        let mut persistent_calls = 0;
+        let mut persistent_sleeps = vec![];
+        let refused = retry_bounded::<()>(
+            || { persistent_calls += 1; Err(AdmissionFailure::NoTelemetry) },
+            Duration::from_millis(50), Duration::from_millis(25), |d| persistent_sleeps.push(d),
+        );
+        assert_eq!(refused, Err(AdmissionFailure::NoTelemetry));
+        assert!(persistent_calls >= 1 && persistent_calls <= 3);
+        assert_eq!(persistent_sleeps.len(), persistent_calls - 1, "no sleep after the final attempt");
+
+        let mut zero_calls = 0;
+        let mut zero_sleeps = vec![];
+        let _ = retry_bounded::<()>(
+            || { zero_calls += 1; Err(AdmissionFailure::NoTelemetry) },
+            Duration::ZERO, Duration::from_millis(25), |d| zero_sleeps.push(d),
+        );
+        assert_eq!((zero_calls, zero_sleeps.len()), (1, 0));
+    }
+
+    #[test]
+    fn adaptive_upload_chunk_shrinks_with_headroom_and_respects_bounds() {
+        let gb = GIB;
+        let max = 64 * MIB;
+        let min = 4 * MIB;
+        assert_eq!(adaptive_upload_chunk(None, 0, 8 * gb, max, min), max, "no telemetry keeps static max");
+        assert_eq!(adaptive_upload_chunk(Some(48 * gb), 0, 8 * gb, max, min), max, "ample headroom uses max");
+        // 8 GiB reserve + 0.5 GiB headroom: one sixteenth is 32 MiB, below the 64 MiB cap.
+        assert_eq!(adaptive_upload_chunk(Some(8 * gb + 512 * MIB), 0, 8 * gb, max, min), 32 * MIB);
+        // Very tight headroom never drops below the requested minimum.
+        assert_eq!(adaptive_upload_chunk(Some(8 * gb + MIB), 0, 8 * gb, max, min), min);
+        // Pinned bytes reduce headroom like reserve does.
+        assert_eq!(adaptive_upload_chunk(Some(8 * gb + 512 * MIB), 256 * MIB, 8 * gb, max, min), 16 * MIB);
+        // Degenerate bounds stay coherent.
+        assert_eq!(adaptive_upload_chunk(Some(0), 0, 0, 128, 512), 128);
     }
 }

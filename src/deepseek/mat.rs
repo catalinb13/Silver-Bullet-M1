@@ -117,6 +117,82 @@ pub(crate) mod dev {
     const CHUNK: usize = 64 << 20;
     /// Offset alignment of an expert in its chunk.
     const CHUNK_ALIGN: usize = 256;
+    /// Default maximum bytes per preload host-to-device transfer chunk.
+    pub const PRELOAD_CHUNK_MAX: usize = 64 << 20;
+    /// Maximum bytes queued before a preload sync keeps in-flight transfers bounded.
+    pub const PRELOAD_INFLIGHT_MAX: usize = 128 << 20;
+
+    /// Admission request passed to a guarded expert preload before each layer allocation and
+    /// each bounded upload chunk. Returning `Err` stops before that transfer and leaves the
+    /// layer unregistered so it can spill/stage.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PreloadRequest {
+        pub layer_bytes: usize,
+        pub need_bytes: usize,
+        pub transient_bytes: usize,
+        pub max_chunk_bytes: usize,
+    }
+
+    /// Outcome of `Dev::preload_experts_guarded`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PreloadOutcome {
+        pub experts: usize,
+        pub uploaded_bytes: usize,
+        /// Set when admission or an upload failure stopped preloading before this layer.
+        pub stopped: Option<String>,
+    }
+
+    /// Stream one stacked expert tensor in bounded, admission-checked chunks. Returns whether the
+    /// SoA repack path was used. `chunk_limit` and `inflight` are carried across up/down tensors.
+    #[allow(clippy::too_many_arguments)]
+    fn preload_upload_tensor<F>(
+        be: &dyn Backend,
+        m: &Mat,
+        rows: usize,
+        stride: usize,
+        dst: &Buf,
+        want: bool,
+        scratch: Option<&Buf>,
+        n_expert: usize,
+        layer_bytes: usize,
+        admit: &mut F,
+        chunk_limit: &mut usize,
+        inflight: &mut usize,
+    ) -> Result<bool, String>
+    where F: FnMut(PreloadRequest) -> Result<usize, String> {
+        let scratch_len = scratch.filter(|s| s.len() >= stride).map_or(0, |s| s.len());
+        let soa = want && scratch_len > 0;
+        let mut e0 = 0usize;
+        while e0 < n_expert {
+            let remaining = n_expert - e0;
+            let by_limit = (*chunk_limit / stride).max(1);
+            let by_scratch = if soa { (scratch_len / stride).max(1) } else { n_expert };
+            let cnt = remaining.min(by_limit).min(by_scratch);
+            let bytes = cnt.saturating_mul(stride);
+            let transient = inflight
+                .saturating_add(if soa { scratch_len } else { 0 })
+                .saturating_add(crate::nemochonk::memory::UPLOAD_STAGING);
+            let next_limit = admit(PreloadRequest { layer_bytes, need_bytes: bytes, transient_bytes: transient, max_chunk_bytes: *chunk_limit })?;
+            *chunk_limit = next_limit.clamp(1, PRELOAD_CHUNK_MAX);
+            let slice = &m.data[e0 * stride..e0 * stride + bytes];
+            if soa {
+                let scratch = scratch.unwrap();
+                be.htod(slice, scratch, 0).map_err(|e| format!("htod chunk at expert {e0}: {e}"))?;
+                be.repack_soa(m.ty, rows, m.cols, cnt, stride, scratch.addr(), dst.addr() + (e0 * stride) as u64)
+                    .map_err(|e| format!("repack_soa chunk at expert {e0}: {e}"))?;
+                crate::weights::cold(slice);
+            } else {
+                be.htod(slice, dst, e0 * stride).map_err(|e| format!("htod chunk at expert {e0}: {e}"))?;
+            }
+            *inflight = inflight.saturating_add(bytes);
+            e0 += cnt;
+            if *inflight >= PRELOAD_INFLIGHT_MAX {
+                be.sync().map_err(|e| format!("preload sync: {e}"))?;
+                *inflight = 0;
+            }
+        }
+        Ok(soa)
+    }
     /// Largest vector `Dev::small_f32` carves from a shared chunk, and the size of that chunk.
     const SMALL_MAX: usize = 1 << 20;
     const SMALL_CHUNK: usize = 4 << 20;
@@ -728,6 +804,72 @@ pub(crate) mod dev {
         let bad_data = vec![0u8; 64 * 2]; // 4 rows x 4 cols of f32 per expert
         let mismatched = Mat { data: &bad_data, cols: 4, ..up };
         assert_eq!(Dev::expert_pair_strides(&mismatched, &down, 2), None, "up/down dimensions must match");
+    }
+
+    #[test]
+    fn guarded_preload_chunks_tracks_transients_and_rolls_back_on_stop() {
+        let up_data = vec![0u8; 96];
+        let dn_data = vec![0u8; 96];
+        let up = Mat { data: &up_data, ty: GgmlType::F32, rows: 8, cols: 3, cpu: true, gpu: None, scale: 1.0 };
+        let down = Mat { data: &dn_data, ty: GgmlType::F32, rows: 6, cols: 4, cpu: true, gpu: None, scale: 1.0 };
+        let empty = || Buf::new(0, 0, ());
+        let make_dev = |events: std::sync::Arc<Mutex<Vec<(usize, usize)>>>| {
+            let mut d = Dev::default();
+            d.parts.push(Part {
+                index: 0, be: crate::expert_cache::tests::copy_stub(move |src, dst| { events.lock().unwrap().push((src.len(), dst as usize)); Ok(()) }),
+                ts: vec![], x: empty(), y: empty(), stage: empty(), bytes: 0, budget: 1 << 20, room: 0, device: 0, hits: 0, fills: 0,
+                scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
+            });
+            d
+        };
+
+        // Success with a 48-byte chunk limit: one layer check plus two chunks per tensor.
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut d = make_dev(events.clone());
+        let mut requests = Vec::new();
+        let outcome = d.preload_experts_guarded(&up, &down, 2, |req| { requests.push(req); Ok(48) });
+        assert_eq!(outcome, PreloadOutcome { experts: 2, uploaded_bytes: 192, stopped: None });
+        assert_eq!(requests.len(), 5, "layer admission + 4 chunks");
+        assert_eq!(requests[0].need_bytes, 192);
+        assert_eq!(requests[0].max_chunk_bytes, PRELOAD_CHUNK_MAX);
+        assert!(requests[0].transient_bytes >= crate::nemochonk::memory::UPLOAD_STAGING);
+        for r in &requests[1..] {
+            assert_eq!((r.layer_bytes, r.need_bytes, r.max_chunk_bytes), (192, 48, 48));
+            assert!(r.transient_bytes >= crate::nemochonk::memory::UPLOAD_STAGING);
+        }
+        assert!(requests[2].transient_bytes > requests[1].transient_bytes, "in-flight chunk bytes are accounted");
+        let htod = events.lock().unwrap().clone();
+        assert_eq!(htod.iter().map(|x| x.0).collect::<Vec<_>>(), vec![48, 48, 48, 48]);
+        let mut dsts: Vec<usize> = htod.iter().map(|x| x.1).collect();
+        dsts.sort_unstable();
+        assert_eq!(dsts, vec![0x1000, 0x1000, 0x1000 + 48, 0x1000 + 48], "plain chunks land at increasing destination offsets");
+        assert_eq!(d.parts[0].bytes, 192);
+        assert!(d.nemo_bulk_has(up_data.as_ptr() as usize) && d.nemo_bulk_has(dn_data.as_ptr() as usize));
+        assert_eq!((d.exs.len(), d.ex.len(), d.parts[0].ts.len()), (4, 4, 4));
+
+        // Refusal mid-layer (after the up tensor was uploaded) rolls the whole layer back.
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut d = make_dev(events.clone());
+        let mut calls = 0u32;
+        let outcome = d.preload_experts_guarded(&up, &down, 2, |_| {
+            calls += 1;
+            if calls == 4 { Err("memory pressure".into()) } else { Ok(48) }
+        });
+        assert_eq!(outcome.experts, 0);
+        assert_eq!(outcome.uploaded_bytes, 0);
+        assert_eq!(outcome.stopped.as_deref(), Some("memory pressure"));
+        assert_eq!(events.lock().unwrap().len(), 2, "only the up tensor chunks were queued before refusal");
+        assert_eq!(d.parts[0].bytes, 0, "failed layer must not consume budget");
+        assert!(d.nemo_bulk.is_empty(), "failed layer must not register bulk residency");
+        assert!(d.ex.is_empty() && d.exs.is_empty() && d.parts[0].ts.is_empty(), "no expert entries for a failed layer");
+
+        // Refusal at the layer check transfers nothing.
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut d = make_dev(events.clone());
+        let outcome = d.preload_experts_guarded(&up, &down, 2, |_| Err("layer refused".into()));
+        assert_eq!(outcome.stopped.as_deref(), Some("layer refused"));
+        assert!(events.lock().unwrap().is_empty());
+        assert_eq!((d.parts[0].bytes, d.exs.len(), d.nemo_bulk.len()), (0, 0, 0));
     }
 
     #[test]
@@ -1681,15 +1823,48 @@ pub(crate) mod dev {
         /// Upload two whole stacked expert tensors into device memory and register every expert slice as resident.
         /// Returns the number of experts registered (0 when the budget has no room or the shape is inconsistent).
         pub fn preload_experts(&mut self, up: &Mat, down: &Mat, n_expert: usize) -> usize {
-            if self.parts.is_empty() { return 0; }
-            let Some((us, ds)) = Self::expert_pair_strides(up, down, n_expert) else { return 0 };
+            self.preload_experts_guarded(up, down, n_expert, |req| Ok(req.max_chunk_bytes)).experts
+        }
+
+        /// Adaptive version of `preload_experts`: `admit` is called with live telemetry before the
+        /// layer allocation and before every bounded upload chunk. Returning `Err` stops the
+        /// preload before that transfer, rolls back any partial buffers and leaves the layer
+        /// unregistered (no budget, `nemo_bulk` or expert entries), so the caller can transition
+        /// the remaining layers to staging or zero-copy. Returns the experts registered by this
+        /// call and bytes uploaded; `stopped` reports why preloading stopped, if it did.
+        pub fn preload_experts_guarded<F>(&mut self, up: &Mat, down: &Mat, n_expert: usize, mut admit: F) -> PreloadOutcome
+        where F: FnMut(PreloadRequest) -> Result<usize, String> {
+            let zero = |stopped: Option<String>| PreloadOutcome { experts: 0, uploaded_bytes: 0, stopped };
+            if self.parts.is_empty() { return zero(None); }
+            let Some((us, ds)) = Self::expert_pair_strides(up, down, n_expert) else { return zero(None); };
             let (upr, dnr) = (up.rows / n_expert, down.rows / n_expert);
             let d = 0usize;
+            let total = up.data.len().saturating_add(down.data.len());
+            if self.parts[d].bytes.saturating_add(total) > self.parts[d].budget { return zero(None); }
+            // Estimate transient scratch before allocating so the layer check accounts it.
+            let can_soa_est = |m: &Mat, stride: usize| {
+                self.parts[d].be.supports_soa()
+                    && m.ty == GgmlType::MXFP4
+                    && m.cols.is_multiple_of(256)
+                    && (stride & 15) == 0
+            };
+            let want_any = can_soa_est(up, us) || can_soa_est(down, ds);
+            let repack_need = if want_any { (64usize << 20).max(us.max(ds)) } else { 0 };
+            let have_tmp = self.repack_tmp.as_ref().map_or(0, |b| b.len());
+            let repack_alloc = repack_need.saturating_sub(have_tmp);
+            let layer_transient = repack_alloc.saturating_add(crate::nemochonk::memory::UPLOAD_STAGING);
+            let mut chunk_limit = match admit(PreloadRequest {
+                layer_bytes: total, need_bytes: total, transient_bytes: layer_transient, max_chunk_bytes: PRELOAD_CHUNK_MAX,
+            }) {
+                Ok(limit) => limit.clamp(1, PRELOAD_CHUNK_MAX),
+                Err(e) => return zero(Some(e)),
+            };
             let p = &mut self.parts[d];
-            let total = up.data.len() + down.data.len();
-            if p.bytes + total > p.budget { return 0; }
-            let upbuf = match p.be.alloc(up.data.len()) { Ok(b) => b, Err(_) => return 0 };
-            let downbuf = match p.be.alloc(down.data.len()) { Ok(b) => b, Err(_) => return 0 };
+            let upbuf = match p.be.alloc(up.data.len()) { Ok(b) => b, Err(_) => return zero(None) };
+            let downbuf = match p.be.alloc(down.data.len()) {
+                Ok(b) => b,
+                Err(_) => { let _ = p.be.sync(); drop(upbuf); return zero(None); }
+            };
             let can_soa = |m: &Mat, addr: u64, stride: usize| {
                 p.be.supports_soa()
                     && m.ty == GgmlType::MXFP4
@@ -1703,28 +1878,20 @@ pub(crate) mod dev {
                 let need = (64 << 20).max(us.max(ds));
                 self.repack_tmp = self.parts[d].be.alloc(need).ok();
             }
-            let upload_bulk = |be: &dyn crate::backend::Backend, m: &Mat, rows: usize, stride: usize, dst: &Buf, want: bool, tmp: Option<&Buf>| -> Option<bool> {
-                if want && let Some(scratch) = tmp && scratch.len() >= stride {
-                    let chunk_n = (scratch.len() / stride).clamp(1, n_expert);
-                    let mut e0 = 0usize;
-                    while e0 < n_expert {
-                        let cnt = chunk_n.min(n_expert - e0);
-                        let bytes = cnt * stride;
-                        be.htod(&m.data[e0 * stride..e0 * stride + bytes], scratch, 0).ok()?;
-                        be.repack_soa(m.ty, rows, m.cols, cnt, stride, scratch.addr(), dst.addr() + (e0 * stride) as u64).ok()?;
-                        crate::weights::cold(&m.data[e0 * stride..e0 * stride + bytes]);
-                        e0 += cnt;
-                    }
-                    return Some(true);
-                }
-                be.htod(m.data, dst, 0).ok()?;
-                Some(false)
-            };
             let p = &mut self.parts[d];
             let tmp = self.repack_tmp.as_ref();
-            let Some(up_soa) = upload_bulk(&*p.be, up, upr, us, &upbuf, up_want, tmp) else { return 0 };
-            let Some(dn_soa) = upload_bulk(&*p.be, down, dnr, ds, &downbuf, dn_want, tmp) else { return 0 };
-            if up_soa || dn_soa { let _ = p.be.sync(); }
+            let mut inflight = 0usize;
+            let up_soa = match preload_upload_tensor(&*p.be, up, upr, us, &upbuf, up_want, tmp, n_expert, total, &mut admit, &mut chunk_limit, &mut inflight) {
+                Ok(v) => v,
+                Err(e) => { let _ = p.be.sync(); return zero(Some(e)); }
+            };
+            let dn_soa = match preload_upload_tensor(&*p.be, down, dnr, ds, &downbuf, dn_want, tmp, n_expert, total, &mut admit, &mut chunk_limit, &mut inflight) {
+                Ok(v) => v,
+                Err(e) => { let _ = p.be.sync(); return zero(Some(e)); }
+            };
+            if let Err(e) = p.be.sync() {
+                return zero(Some(format!("preload layer sync: {e}")));
+            }
             // The SoA upload path drops each chunk's pages as it copies; the plain upload path does not. A mixed pair
             // (one SoA, one plain) otherwise left the plain tensor's mapped pages resident after the GPU upload.
             crate::weights::cold(up.data);
@@ -1755,7 +1922,7 @@ pub(crate) mod dev {
                     self.exs.push((id, key, now, 1.0));
                 }
             }
-            n
+            PreloadOutcome { experts: n, uploaded_bytes: total, stopped: None }
         }
         /// Release temporary GPU scratch used for AoS->SoA weight repacking during model load.
         pub fn drop_repack_tmp(&mut self) { self.repack_tmp = None; }
