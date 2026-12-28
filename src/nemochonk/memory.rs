@@ -27,8 +27,12 @@ pub const COW_PAGE_HEADROOM: usize = 512 * MIB;
 pub const MAPPING_PADDING: usize = 16 * MIB;
 /// Shared 64 MiB score tile plus index selection workspace in `build_ndev`.
 pub const SPARSE_WORK: usize = 72 * MIB;
-/// Supported host sparse cache worst case at the 262,144-key indexer limit.
+/// Supported per-layer host sparse cache size at the 262,144-key indexer limit
+/// (`262144 * (2*head_dim + idx_dim) * 4 bytes` = 640 MiB). Used as an over-window allowance
+/// when the configured context exceeds the sparse window.
 const HOST_SPARSE_MAX: usize = 640 * MIB;
+/// Host sparse cache floats per key (`2*head_dim + idx_dim` for the target attention shape).
+const HOST_SPARSE_FLOATS_PER_ROW: usize = 640;
 /// The sparse indexer/key limit in the device path (`build_ndev`).
 pub const DEVICE_SPARSE_MAX_CTX: usize = 262_144;
 /// Dense device K/V row count when `build_ndev` does not take the long-context sparse path.
@@ -59,6 +63,8 @@ pub struct ReserveBreakdown {
     pub gdn_state: usize,
     pub verify_snap: usize,
     pub sparse_work: usize,
+    /// Worst-case `NemoSparse` host caches across attention layers in the long sparse window.
+    pub host_sparse: usize,
     pub prefill_scratch: usize,
     pub prefill_buffers: usize,
     pub device_scratch: usize,
@@ -168,6 +174,22 @@ fn host_kv_growth_bytes(cfg: &NemoConfig, host_rows: usize) -> usize {
     host_rows.saturating_mul(cfg.head_dim.max(cfg.idx_dim)).saturating_mul(4)
 }
 
+/// Worst-case host sparse (`Dev::nemo_sparse`) caches across every attention layer for a
+/// long-context configuration inside the supported sparse window. Each cache is allocated at
+/// `(n + 128)` rounded up to a 2048/16384-row capacity and capped at 262,144 keys; outside the
+/// window no host sparse cache may be allocated (the GPU sparse branch is gated on the admitted
+/// device sparse path). Zero for short contexts where the indexer never selects keys.
+fn host_sparse_bytes(cfg: &NemoConfig) -> usize {
+    let rows = host_kv_rows(cfg);
+    if cfg.n_ctx <= DENSE_KV_ROWS || cfg.n_ctx > DEVICE_SPARSE_MAX_CTX || rows <= cfg.idx_top_k {
+        return 0;
+    }
+    let n = rows.saturating_add(128);
+    let cap = if n > 32_768 { n.next_multiple_of(16_384) } else { n.next_multiple_of(2_048) }
+        .min(DEVICE_SPARSE_MAX_CTX);
+    attn_layers(cfg).saturating_mul(cap).saturating_mul(HOST_SPARSE_FLOATS_PER_ROW).saturating_mul(4)
+}
+
 /// Reserve breakdown for a NemoChonk model. `total` is the headroom that must remain available
 /// beyond the weight budget and pinned host mappings before admission.
 pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBreakdown {
@@ -199,6 +221,7 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     let sparse_work = if cfg.n_ctx > DENSE_KV_ROWS {
         SPARSE_WORK.saturating_add(if cfg.n_ctx > DEVICE_SPARSE_MAX_CTX { HOST_SPARSE_MAX } else { 0 })
     } else { 0 };
+    let host_sparse = host_sparse_bytes(cfg);
 
     let chunk = opts.chunk.max(1);
     let gdn_words = 2usize.saturating_mul(ch).saturating_add(h).saturating_add(r.saturating_mul(h))
@@ -234,13 +257,13 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     let staging = 2usize.saturating_mul(opts.stage_mb).saturating_mul(MIB);
 
     let terms = [
-        device_kv, host_kv, host_kv_growth, gdn_state, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
+        device_kv, host_kv, host_kv_growth, gdn_state, verify_snap, sparse_work, host_sparse, prefill_scratch, prefill_buffers,
         device_scratch, logits_head, staging, opts.draft_bytes, opts.mapping_padding,
         opts.cow_page_headroom, opts.safety_headroom,
     ];
     let total = terms.into_iter().fold(0usize, usize::saturating_add);
     ReserveBreakdown {
-        device_kv, host_kv, host_kv_growth, gdn_state, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
+        device_kv, host_kv, host_kv_growth, gdn_state, verify_snap, sparse_work, host_sparse, prefill_scratch, prefill_buffers,
         device_scratch, logits_head, staging, draft: opts.draft_bytes, mapping_padding: opts.mapping_padding,
         cow_pages: opts.cow_page_headroom, safety_headroom: opts.safety_headroom, total,
     }
@@ -277,17 +300,18 @@ pub struct DevicePathPlan {
     pub dense_fallback: bool,
 }
 
-/// Path-adjusted reserve and consumed terms for a device K/V allocation (`rows`, optional sparse
+/// Path-adjusted reserve and consumed terms for a device K/V allocation (`rows`, device sparse
 /// workspace). Starts from the configured reserve, replacing its worst-case device K/V term with
-/// this path's rows and dropping the sparse-workspace term when the dense path is planned.
+/// this path's rows. The sparse workspace and host-sparse allowances stay reserved even when the
+/// long sparse device path is not taken (host attention may still need the allowance, and
+/// releasing it in `reserved_left` would re-permit unaccounted allocations). Only the bytes a
+/// device path actually allocates are reported as `consumed`: the K/V caches, plus the device
+/// sparse workspace for the long sparse path.
 fn planned_device_path(cfg: &NemoConfig, breakdown: &ReserveBreakdown, rows: usize, device_sparse: bool) -> (usize, usize) {
     let kv = kv_cache_bytes(cfg, rows);
-    // For cfg contexts beyond the sparse indexer limit the host-sparse allowance stays reserved.
-    let keep_sparse = if device_sparse || cfg.n_ctx > DEVICE_SPARSE_MAX_CTX { breakdown.sparse_work } else { 0 };
-    let reserve = breakdown.total
-        .saturating_sub(breakdown.device_kv).saturating_add(kv)
-        .saturating_sub(breakdown.sparse_work).saturating_add(keep_sparse);
-    (reserve, kv.saturating_add(keep_sparse))
+    let reserve = breakdown.total.saturating_sub(breakdown.device_kv).saturating_add(kv);
+    let consumed = kv.saturating_add(if device_sparse { breakdown.sparse_work } else { 0 });
+    (reserve, consumed)
 }
 
 /// Choose the long sparse device K/V path when admitted, else try the supported dense 2048-row
@@ -686,13 +710,13 @@ mod tests {
         assert!(b.prefill_scratch > a.prefill_scratch && b.prefill_buffers > a.prefill_buffers, "chunk terms must grow");
         for (name, term) in [
             ("device_kv", a.device_kv), ("host_kv", a.host_kv), ("host_kv_growth", a.host_kv_growth), ("gdn_state", a.gdn_state), ("verify_snap", a.verify_snap),
-            ("sparse_work", a.sparse_work), ("prefill_scratch", a.prefill_scratch), ("prefill_buffers", a.prefill_buffers),
+            ("sparse_work", a.sparse_work), ("host_sparse", a.host_sparse), ("prefill_scratch", a.prefill_scratch), ("prefill_buffers", a.prefill_buffers),
             ("device_scratch", a.device_scratch), ("logits_head", a.logits_head), ("staging", a.staging), ("draft", a.draft),
             ("mapping_padding", a.mapping_padding), ("cow_pages", a.cow_pages), ("safety_headroom", a.safety_headroom),
         ] {
             assert!(term > 0, "{name} must be a positive reserve term");
         }
-        assert_eq!(a.total, a.device_kv + a.host_kv + a.host_kv_growth + a.gdn_state + a.verify_snap + a.sparse_work + a.prefill_scratch
+        assert_eq!(a.total, a.device_kv + a.host_kv + a.host_kv_growth + a.gdn_state + a.verify_snap + a.sparse_work + a.host_sparse + a.prefill_scratch
             + a.prefill_buffers + a.device_scratch + a.logits_head + a.staging + a.draft + a.mapping_padding + a.cow_pages + a.safety_headroom);
 
         // 180k configured context: f32 device and host caches are both reserved, with GDN/verify/prefill/draft terms on top.
@@ -702,6 +726,15 @@ mod tests {
         let width = (2 * 256 + 128) * 4 * 8; // one f32 copy across eight attention layers
         assert_eq!(full.device_kv, 180_000 * width);
         assert_eq!(full.host_kv, 180_000 * width);
+        // Host sparse caches are charged for every attention layer in the long sparse window:
+        // capacity rounds (n + 128) up to a 16,384-row boundary at 180k, ~440 MiB/layer.
+        let cap = (180_000 + 128usize).next_multiple_of(16_384);
+        assert_eq!(full.host_sparse, 8 * cap * 640 * 4);
+        assert_eq!(half.host_sparse, 8 * (90_000 + 128usize).next_multiple_of(16_384) * 640 * 4);
+        assert!(full.host_sparse > 3 * GIB && full.host_sparse < 4 * GIB);
+        // Below the indexer top-k and beyond the supported sparse window no host sparse cache can be admitted.
+        assert_eq!(reserve_breakdown(&target_config(2048), &ReserveOptions::default()).host_sparse, 0);
+        assert_eq!(reserve_breakdown(&target_config(1_048_576), &ReserveOptions::default()).host_sparse, 0);
         assert!(full.total > full.device_kv + full.host_kv + 5 * GIB, "new terms sit on top of the old KV + 5 GiB + staging reserve");
         let old = full.device_kv + 5 * GIB + 2 * DEFAULT_STAGE_MB * MIB;
         assert!(full.total > old);
@@ -754,8 +787,11 @@ mod tests {
         let capped = reserve_breakdown(&target_config(DEVICE_SPARSE_MAX_CTX), &ReserveOptions::default());
         assert_eq!(full.host_kv, capped.host_kv);
         assert_eq!(full.host_kv_growth, capped.host_kv_growth);
-        // Beyond the sparse window the device cache is dense and the over-limit sparse allowance applies.
-        assert_eq!(full.total, capped.total - capped.device_kv + full.device_kv + HOST_SPARSE_MAX);
+        // Beyond the sparse window the device cache is dense, host sparse is gated off, and the
+        // over-limit sparse allowance applies; at the 262,144 boundary the long sparse window is charged.
+        assert!(capped.host_sparse > 4 * GIB && full.host_sparse == 0);
+        assert_eq!(full.total,
+            capped.total - capped.device_kv - capped.host_sparse + full.device_kv + HOST_SPARSE_MAX);
         // Host K/V reserve is monotonic in context up to the cap and follows the enforced row limit.
         let a = reserve_breakdown(&target_config(2048), &ReserveOptions::default());
         let b = reserve_breakdown(&target_config(180_000), &ReserveOptions::default());
@@ -913,7 +949,8 @@ mod tests {
         assert_eq!(long.consumed, long_kv + breakdown.sparse_work);
         assert_eq!(long.reserve - long.consumed, breakdown.total - long_kv - breakdown.sparse_work);
 
-        // Long path refused, dense fallback admitted: shrinks K/V and drops device sparse work.
+        // Long path refused, dense fallback admitted: shrinks K/V but keeps sparse/host-sparse
+        // allowances reserved (only the actually allocated dense K/V is consumed).
         let mut calls = 0;
         let dense = plan_device_path(&cfg, &breakdown, true, |reserve| {
             calls += 1;
@@ -921,13 +958,16 @@ mod tests {
                 assert_eq!(reserve, breakdown.total);
                 Err(AdmissionFailure::PressureSome(6.0))
             } else {
-                assert_eq!(reserve, breakdown.total - long_kv + dense_kv - breakdown.sparse_work);
+                assert_eq!(reserve, breakdown.total - long_kv + dense_kv);
                 Ok(())
             }
         }).unwrap();
         assert!(dense.dense_fallback && !dense.device_sparse && dense.rows == DENSE_KV_ROWS);
         assert_eq!(dense.consumed, dense_kv);
-        assert_eq!(dense.reserve, breakdown.total - long_kv + dense_kv - breakdown.sparse_work);
+        assert_eq!(dense.reserve, breakdown.total - long_kv + dense_kv);
+        assert_eq!(dense.reserve - dense.consumed, breakdown.total - long_kv,
+            "sparse_work and host_sparse stay reserved in reserved_left");
+        assert!(dense.reserve - dense.consumed >= breakdown.sparse_work + breakdown.host_sparse);
         assert!(dense.reserve < long.reserve);
 
         // Both paths refused: caller must fall back to the host path rather than allocate.
@@ -945,16 +985,41 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(dense_calls, 1);
-        assert_eq!(seen, breakdown.total - long_kv + dense_kv - breakdown.sparse_work);
+        assert_eq!(seen, breakdown.total - long_kv + dense_kv);
         assert_eq!(dense_only.rows, DENSE_KV_ROWS);
         assert!(!dense_only.dense_fallback && !dense_only.device_sparse);
+        assert_eq!(dense_only.consumed, dense_kv);
 
-        // Trained context beyond the sparse window already plans the dense device path; its host-sparse term stays.
+        // Trained context beyond the sparse window already plans the dense device path; sparse
+        // and over-window allowances stay reserved and only the dense K/V is consumed.
         let trained = target_config(1_048_576);
         let trained_breakdown = reserve_breakdown(&trained, &ReserveOptions::default());
         let dense_trained = plan_device_path(&trained, &trained_breakdown, false, |_| Ok(())).unwrap();
         assert_eq!(dense_trained.rows, DENSE_KV_ROWS);
         assert_eq!(dense_trained.reserve, trained_breakdown.total);
+        assert_eq!(dense_trained.consumed, trained_breakdown.device_kv);
+        assert_eq!(dense_trained.reserve - dense_trained.consumed,
+            trained_breakdown.total - dense_kv);
+        assert!(dense_trained.reserve - dense_trained.consumed >= trained_breakdown.sparse_work);
+
+        // n_ctx > DEVICE_SPARSE_MAX_CTX with the long path requested (callers guard this) still
+        // only consumes the dense K/V; sparse/host allowances remain reserved.
+        let over = target_config(300_000);
+        let over_breakdown = reserve_breakdown(&over, &ReserveOptions::default());
+        let dense_over = plan_device_path(&over, &over_breakdown, false, |_| Ok(())).unwrap();
+        assert_eq!(dense_over.rows, DENSE_KV_ROWS);
+        assert_eq!(dense_over.consumed, over_breakdown.device_kv);
+        assert_eq!(dense_over.reserve - dense_over.consumed, over_breakdown.total - dense_kv);
+        assert!(dense_over.reserve - dense_over.consumed >= over_breakdown.sparse_work);
+
+        // Non-sparse contexts pay neither sparse allowance.
+        let short = target_config(1024);
+        let short_breakdown = reserve_breakdown(&short, &ReserveOptions::default());
+        assert_eq!(short_breakdown.sparse_work, 0);
+        assert_eq!(short_breakdown.host_sparse, 0);
+        let short_plan = plan_device_path(&short, &short_breakdown, false, |_| Ok(())).unwrap();
+        assert_eq!(short_plan.consumed, short_breakdown.device_kv);
+        assert_eq!(short_plan.reserve, short_breakdown.total);
     }
 
     #[test]

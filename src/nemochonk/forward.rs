@@ -487,7 +487,7 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
     }
     crate::detail!("nemochonk: zero-copy admission reserve {} MiB (kv {}+{}+{} growth, gdn {}, verify {}, sparse {}, prefill {}, device {}, logits {}, staging {}, draft {}, padding {}, cow {}, safety {}), budget {} MiB, MemAvailable {} MiB",
         reserve >> 20, breakdown.device_kv >> 20, breakdown.host_kv >> 20, breakdown.host_kv_growth >> 20, breakdown.gdn_state >> 20, breakdown.verify_snap >> 20,
-        breakdown.sparse_work >> 20, (breakdown.prefill_scratch + breakdown.prefill_buffers) >> 20,
+        (breakdown.sparse_work + breakdown.host_sparse) >> 20, (breakdown.prefill_scratch + breakdown.prefill_buffers) >> 20,
         breakdown.device_scratch >> 20, breakdown.logits_head >> 20, breakdown.staging >> 20, breakdown.draft >> 20,
         breakdown.mapping_padding >> 20, breakdown.cow_pages >> 20, breakdown.safety_headroom >> 20,
         budget >> 20, start_snap.available >> 20);
@@ -615,6 +615,22 @@ impl Drop for NemoModel<'_> {
             d.nemo_clear_staging_cache();
         }
     }
+}
+
+/// Decision gate for the host `attention()` GPU sparse branch: it may allocate a device
+/// `NemoSparse` cache per layer, so it is allowed only when `build_ndev` admitted the long
+/// sparse device path (its `sparse_work` workspace exists). Dense-fallback and `None` plans run
+/// attention on the CPU with no unaccounted GPU allocations.
+fn host_attention_gpu_sparse_ready(
+    device_sparse_admitted: bool,
+    sel_on: bool,
+    fast: bool,
+    force_host: bool,
+    dumping: bool,
+    shape_ok: bool,
+    disabled: bool,
+) -> bool {
+    device_sparse_admitted && sel_on && fast && !force_host && !dumping && shape_ok && !disabled
 }
 
 impl<'a> NemoModel<'a> {
@@ -896,7 +912,7 @@ impl<'a> NemoModel<'a> {
         let pinned = self._host_maps.iter().map(|m| m.len()).sum::<usize>();
         // Allocate only one copy of the long cache. No zero fill is needed:
         // every causal row is written before it can be selected.
-        let long_requested = fast() && cfg.n_ctx > nd::CTX && cfg.n_ctx <= 262144
+        let long_requested = fast() && cfg.n_ctx > nd::CTX && cfg.n_ctx <= memory::DEVICE_SPARSE_MAX_CTX
             && (cfg.idx_heads, cfg.idx_dim, cfg.idx_top_k, cfg.n_head, cfg.head_dim) == (4,128,2048,16,256)
             && std::env::var("STRATA_NEMO_DEVICE_SPARSE").as_deref() != Ok("0")
             && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
@@ -2413,9 +2429,11 @@ impl<'a> NemoModel<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
         let t_core = std::time::Instant::now();
-        if sel_on && fast() && !self.force_host && !self.dumping()
-            && (ih, id, cfg.idx_top_k, nh, hd) == (4, 128, 2048, 16, 256)
-            && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+        let device_sparse_admitted = self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some());
+        let device_kv_admitted = self.ndev.as_ref().is_some_and(|nd| nd.layers.get(il).is_some_and(|l| l.kv.is_some()));
+        let gpu_attn_disabled = std::env::var_os("STRATA_NEMO_NOGPUATT").is_some();
+        let shape_ok = (ih, id, cfg.idx_top_k, nh, hd) == (4, 128, 2048, 16, 256);
+        if host_attention_gpu_sparse_ready(device_sparse_admitted, sel_on, fast(), self.force_host, self.dumping(), shape_ok, gpu_attn_disabled)
             && let Some(d) = crate::deepseek::mat::dev::get()
         {
             // Release the device lock before projecting the attention output.
@@ -2474,7 +2492,7 @@ impl<'a> NemoModel<'a> {
             self.tr("indexer_top_k", il as i32, &rows.iter().map(|&x| f32::from_bits(x as u32)).collect::<Vec<_>>());
         }
         let mut att = vec![0f32; nt * nh * hd];
-        if !sel_on && !self.dumping() && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
+        if !sel_on && !self.dumping() && !gpu_attn_disabled && device_kv_admitted
             && let Some(d) = crate::deepseek::mat::dev::get()
         {
             let got = { let d = d.lock().unwrap(); d.nemo_attn_chunk(&qp, &kv.k, &kv.v, p0, nt, nh, hd, scale) };
@@ -2994,6 +3012,21 @@ mod tests {
         assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-6);
         assert_eq!(softplus(50.0), 50.0);
         assert!(softplus(-50.0) > 0.0);
+    }
+
+    #[test]
+    fn host_attention_gpu_sparse_requires_admitted_device_sparse_path() {
+        let ready = host_attention_gpu_sparse_ready;
+        assert!(ready(true, true, true, false, false, true, false));
+        // Dense fallback or build_ndev returning None has no sparse workspace: must use CPU.
+        assert!(!ready(false, true, true, false, false, true, false));
+        // Every other gate still disables the GPU sparse branch.
+        assert!(!ready(true, false, true, false, false, true, false), "indexer off");
+        assert!(!ready(true, true, false, false, false, true, false), "fast off");
+        assert!(!ready(true, true, true, true, false, true, false), "reference host run");
+        assert!(!ready(true, true, true, false, true, true, false), "dumping");
+        assert!(!ready(true, true, true, false, false, false, false), "shape mismatch");
+        assert!(!ready(true, true, true, false, false, true, true), "NOGPUATT");
     }
 
     #[test]
