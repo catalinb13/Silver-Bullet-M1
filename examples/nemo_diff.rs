@@ -7,6 +7,7 @@
 //! Usage:
 //!   nemo_diff MODEL [--suite core|controls|all] [--only NAME] [--reps N]
 //!                   [--route-diag] [--vocab 262144] [--timeout SECS]
+//!                   [--allow-argmax-mismatch] [--allow-repeat-variation] [--allow-route-mismatch]
 //!
 //! `--route-diag` adds `STRATA_NEMO_ROUTE_DIAG=1 STRATA_NEMO_NO_VERIFY_GRAPH=1` to every
 //! selected configuration. The diagnostic host-reads each MoE router's gate scores and
@@ -20,6 +21,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const VOCAB_DEFAULT: usize = 262144;
+const EXPECTED_ROWS: usize = 54; // 27 overlapping verify pairs x 2 rows in nemo_slice
 const PREFILL_TOKENS: usize = 3072;
 const VERIFY_START: usize = PREFILL_TOKENS;
 
@@ -36,8 +38,8 @@ impl Config {
             Config { name: "A_res_8GB", env: vec![("STRATA_DS_GPU_EXPERTS", "8".into())], reps: 2 },
             Config { name: "B_zc_off_1.5GB", env: vec![("STRATA_DS_GPU_EXPERTS", "1.5".into()), ("STRATA_NEMO_ZERO_COPY", "0".into())], reps: 2 },
             Config { name: "C_zc_on_4500", env: vec![("STRATA_DS_GPU_EXPERTS", "1.5".into()), ("STRATA_NEMO_ZERO_COPY_MB", "4500".into())], reps: 4 },
-            Config { name: "D_zc_1600", env: vec![("STRATA_DS_GPU_EXPERTS", "1.5".into()), ("STRATA_NEMO_ZERO_COPY_MB", "1600".into())], reps: 1 },
-            Config { name: "D_zc_3000", env: vec![("STRATA_DS_GPU_EXPERTS", "1.5".into()), ("STRATA_NEMO_ZERO_COPY_MB", "3000".into())], reps: 1 },
+            Config { name: "D_zc_1600", env: vec![("STRATA_DS_GPU_EXPERTS", "1.5".into()), ("STRATA_NEMO_ZERO_COPY_MB", "1600".into())], reps: 2 },
+            Config { name: "D_zc_3000", env: vec![("STRATA_DS_GPU_EXPERTS", "1.5".into()), ("STRATA_NEMO_ZERO_COPY_MB", "3000".into())], reps: 2 },
         ]
     }
 
@@ -70,11 +72,24 @@ impl Config {
     }
 }
 
+#[derive(Clone, Default)]
+struct Regime {
+    /// (resident pairs, total pairs, MiB) from the load line.
+    resident: Option<(usize, usize, usize)>,
+    /// (imported tensors, mapped layers, MiB) from the zero-copy line.
+    mapped: Option<(usize, usize, usize)>,
+    /// (budget MiB, skipped layers) when the mapping line says it was skipped.
+    skipped: Option<(usize, usize)>,
+    staged_mats: Option<usize>,
+    staged_mib: Option<f64>,
+}
+
 struct Run {
     config: String,
     rep: usize,
     exit: Option<i32>,
     logits: Vec<f32>,
+    regime: Regime,
     stderr: String,
     wall_ms: f64,
     mem_before_avail_kb: Option<u64>,
@@ -100,6 +115,9 @@ struct Compare {
     max_abs: f32,
     median_row_rel_l2: f64,
     finite: bool,
+    /// Earliest differing f32 bit pattern: (row, column, ref, obs).
+    first_bit_diff: Option<(usize, usize, f32, f32)>,
+    differing_rows: usize,
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -124,6 +142,136 @@ fn pressure_memory() -> String {
     std::fs::read_to_string("/proc/pressure/memory")
         .map(|s| s.lines().next().unwrap_or("").trim().to_string())
         .unwrap_or_default()
+}
+
+fn parse_regime(stderr: &str) -> Regime {
+    let mut r = Regime::default();
+    for line in stderr.lines() {
+        if let Some(i) = line.find("expert pairs resident on GPU") {
+            let head = &line[..i];
+            let ns: Vec<usize> = head
+                .split_whitespace()
+                .filter_map(|w| w.parse::<usize>().ok())
+                .collect();
+            let mib = line[i..]
+                .split_once('(')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .and_then(|w| w.parse::<usize>().ok())
+                .unwrap_or(0);
+            if let Some(&total) = ns.last() {
+                let ok = if ns.len() >= 2 { ns[ns.len() - 2] } else { 0 };
+                r.resident = Some((ok, total, mib));
+            }
+        } else if let Some(i) = line.find("zero-copy mapped ") {
+            let rest = &line[i + "zero-copy mapped ".len()..];
+            let tensors = rest.split_whitespace().next().and_then(|w| w.parse::<usize>().ok());
+            let layers = rest
+                .split_once('(')
+                .and_then(|(_, r)| r.split_whitespace().next())
+                .and_then(|w| w.parse::<usize>().ok());
+            let mib = rest
+                .split_once("layers,")
+                .and_then(|(_, r)| r.split_whitespace().next())
+                .and_then(|w| w.parse::<usize>().ok());
+            if let (Some(t), Some(l), Some(m)) = (tensors, layers, mib) {
+                r.mapped = Some((t, l, m));
+            }
+        } else if let Some(i) = line.find("zero-copy expert mapping skipped (") {
+            let rest = &line[i + "zero-copy expert mapping skipped (".len()..];
+            if let Some((budget_s, after)) = rest.split_once(" MiB budget, ") {
+                let budget = budget_s.trim().parse::<usize>().ok();
+                let layers = after.split_whitespace().next().and_then(|w| w.parse::<usize>().ok());
+                if let (Some(b), Some(l)) = (budget, layers) {
+                    r.skipped = Some((b, l));
+                }
+            }
+        } else if line.starts_with("STAGE_PROF ") {
+            let get_usize = |key: &str| {
+                line.split_whitespace()
+                    .find_map(|w| w.strip_prefix(key))
+                    .and_then(|v| v.parse::<usize>().ok())
+            };
+            let get_f64 = |key: &str| {
+                line.split_whitespace()
+                    .find_map(|w| w.strip_prefix(key))
+                    .and_then(|v| v.parse::<f64>().ok())
+            };
+            r.staged_mats = get_usize("staged_mats=");
+            r.staged_mib = get_f64("staged_MiB=");
+        }
+    }
+    r
+}
+
+fn regime_summary(r: &Regime) -> String {
+    let resident = r
+        .resident
+        .map(|(ok, total, mib)| format!("resident {ok}/{total} pairs ({mib} MiB)"))
+        .unwrap_or_else(|| "resident n/a".into());
+    let mapped = r
+        .mapped
+        .map(|(t, l, m)| format!("zc mapped {l} layers/{t} tensors ({m} MiB)"))
+        .unwrap_or_else(|| "zc mapped 0 layers".into());
+    let skipped = r
+        .skipped
+        .map(|(b, l)| format!(", zc skipped {l} layers @ {b} MiB"))
+        .unwrap_or_default();
+    let staged = r
+        .staged_mats
+        .map(|m| format!(", stage_prof staged_mats={m} MiB={:.1}", r.staged_mib.unwrap_or(0.0)))
+        .unwrap_or_default();
+    format!("{resident}, {mapped}{skipped}{staged}")
+}
+
+/// Fail when a configuration did not exercise the regime it claims to test: resident reference must preload all
+/// pairs, spilled configurations must actually spill, zero-copy-off must map nothing and zero-copy-on must map at
+/// least one spilled layer.
+fn validate_regime(cfg: &Config, run: &Run) -> Result<()> {
+    let env = |key: &str| cfg.env.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+    let res_gb = env("STRATA_DS_GPU_EXPERTS").and_then(|v| v.parse::<f64>().ok());
+    let zero_copy_off = env("STRATA_NEMO_ZERO_COPY") == Some("0");
+    let zc_budget = env("STRATA_NEMO_ZERO_COPY_MB").and_then(|v| v.parse::<usize>().ok());
+    let (ok, total, _) = run
+        .regime
+        .resident
+        .with_context(|| format!("{} rep {}: missing expert resident line", cfg.name, run.rep + 1))?;
+    ensure!(ok <= total && total > 0, "{} rep {}: invalid resident count {ok}/{total}", cfg.name, run.rep + 1);
+    let mapped_layers = run.regime.mapped.map_or(0, |(_, l, _)| l);
+    if res_gb.is_some_and(|g| g >= 8.0) {
+        ensure!(
+            ok == total,
+            "{} rep {}: expected all {total} expert pairs resident at {res_gb:?} GB, got {ok} (spills must not occur in the resident reference)",
+            cfg.name,
+            run.rep + 1
+        );
+        ensure!(mapped_layers == 0, "{} rep {}: resident reference mapped {mapped_layers} spilled layers", cfg.name, run.rep + 1);
+    } else if res_gb.is_some() {
+        ensure!(
+            ok < total,
+            "{} rep {}: expected spilled experts at {res_gb:?} GB, but all {ok}/{total} pairs were resident",
+            cfg.name,
+            run.rep + 1
+        );
+        if zero_copy_off {
+            ensure!(mapped_layers == 0, "{} rep {}: zero-copy disabled but mapped {mapped_layers} layers", cfg.name, run.rep + 1);
+        } else {
+            let skipped = run
+                .regime
+                .skipped
+                .map(|(b, l)| format!(" (mapping skipped {l} layers @ {b} MiB)"))
+                .unwrap_or_default();
+            ensure!(
+                mapped_layers > 0,
+                "{} rep {}: zero-copy expected with budget {zc_budget:?} MB but mapped {mapped_layers} spilled layers{skipped}",
+                cfg.name,
+                run.rep + 1
+            );
+        }
+    }
+    if zero_copy_off {
+        ensure!(mapped_layers == 0, "{} rep {}: zero-copy disabled but mapped {mapped_layers} layers", cfg.name, run.rep + 1);
+    }
+    Ok(())
 }
 
 fn slice_bin() -> std::path::PathBuf {
@@ -209,13 +357,19 @@ fn spawn_run(model: &str, cfg: &Config, rep: usize, vocab: usize, timeout: Durat
     ensure!(raw.len() % 4 == 0, "{} rep {} logits byte count {} not divisible by 4", cfg.name, rep + 1, raw.len());
     ensure!(!raw.is_empty(), "{} rep {} produced no logits; exit {:?}; stderr:\n{}", cfg.name, rep + 1, exit, stderr);
     let nfloats = raw.len() / 4;
-    ensure!(nfloats % vocab == 0, "{} rep {} logits {} floats not a multiple of vocab {vocab}", cfg.name, rep + 1, nfloats);
+    ensure!(
+        nfloats == EXPECTED_ROWS * vocab,
+        "{} rep {} produced {} logits floats ({} rows at vocab {vocab}); expected {} rows x {} = {} floats (check --vocab)",
+        cfg.name, rep + 1, nfloats, nfloats / vocab, EXPECTED_ROWS, vocab, EXPECTED_ROWS * vocab
+    );
     let logits: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let regime = parse_regime(&stderr);
     Ok(Run {
         config: cfg.name.to_string(),
         rep,
         exit,
         logits,
+        regime,
         stderr,
         wall_ms,
         mem_before_avail_kb: before_avail,
@@ -240,23 +394,36 @@ fn argmax_row(row: &[f32]) -> (u32, f32, f32) {
 }
 
 fn compare(ref_logits: &[f32], obs_logits: &[f32], vocab: usize) -> Compare {
+    assert_eq!(ref_logits.len(), obs_logits.len(), "logit row counts differ");
     let mut rows = Vec::new();
     let (mut argmax_matches, mut finite) = (0usize, true);
     let (mut nd, mut nr, mut max_abs) = (0f64, 0f64, 0f32);
-    for (a, b) in ref_logits.chunks_exact(vocab).zip(obs_logits.chunks_exact(vocab)) {
+    let mut first_bit_diff = None;
+    let mut differing_rows = 0usize;
+    for (row_idx, (a, b)) in ref_logits.chunks_exact(vocab).zip(obs_logits.chunks_exact(vocab)).enumerate() {
         let (ra, _, rm) = argmax_row(a);
         let (oa, _, om) = argmax_row(b);
         let mut dd = 0f64;
         let mut rr = 0f64;
         let mut rmax = 0f32;
-        for (&x, &y) in a.iter().zip(b) {
+        let mut row_differs = false;
+        for (col, (&x, &y)) in a.iter().zip(b).enumerate() {
             if !y.is_finite() {
                 finite = false;
+            }
+            if x.to_bits() != y.to_bits() {
+                row_differs = true;
+                if first_bit_diff.is_none() {
+                    first_bit_diff = Some((row_idx, col, x, y));
+                }
             }
             let d = y - x;
             dd += (d as f64) * (d as f64);
             rr += (x as f64) * (x as f64);
             rmax = rmax.max(d.abs());
+        }
+        if row_differs {
+            differing_rows += 1;
         }
         if ra == oa {
             argmax_matches += 1;
@@ -281,6 +448,8 @@ fn compare(ref_logits: &[f32], obs_logits: &[f32], vocab: usize) -> Compare {
         max_abs,
         median_row_rel_l2,
         finite,
+        first_bit_diff,
+        differing_rows,
     }
 }
 
@@ -301,47 +470,248 @@ fn parse_prefill(stderr: &str) -> String {
     if ms.is_empty() { "pp=n/a".into() } else { format!("pp={}", ms.join("/")) }
 }
 
-fn parse_mapped(stderr: &str) -> String {
-    stderr
-        .lines()
-        .find(|l| l.contains("zero-copy") || l.contains("expert pairs resident"))
-        .map(|l| l.trim().to_string())
-        .unwrap_or_default()
-}
-
 #[derive(Clone)]
 struct RouteRec {
     margin: f32,
+    margin_bits: u32,
     kth_id: u32,
     next_id: u32,
+    dev_match: bool,
     ids: Vec<u32>,
+    wts_bits: Vec<u32>,
 }
 
-fn parse_routes(stderr: &str) -> BTreeMap<(usize, usize), RouteRec> {
+/// Key includes the occurrence of a `(layer, position)` record, so overlapping verify pairs that rerun the same
+/// token at the same position are retained and compared occurrence-for-occurrence instead of overwriting.
+type RouteKey = (usize, usize, usize);
+
+fn parse_routes(stderr: &str) -> Result<BTreeMap<RouteKey, RouteRec>> {
     let mut out = BTreeMap::new();
+    let mut occurrences: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for line in stderr.lines().filter(|l| l.starts_with("ROUTE ")) {
         let get = |key: &str| -> Option<&str> { line.split_whitespace().find_map(|w| w.strip_prefix(key)) };
-        let (Some(il), Some(pos)) = (get("il="), get("pos=")) else { continue };
-        let (Ok(il), Ok(pos)) = (il.parse::<usize>(), pos.parse::<usize>()) else { continue };
-        let margin = get("margin=").and_then(|v| v.parse().ok()).unwrap_or(f32::NAN);
-        let kth_id = get("kth_id=").and_then(|v| v.parse().ok()).unwrap_or(u32::MAX);
-        let next_id = get("next_id=").and_then(|v| v.parse().ok()).unwrap_or(u32::MAX);
+        let il = get("il=")
+            .and_then(|v| v.parse::<usize>().ok())
+            .with_context(|| format!("malformed ROUTE il: {line}"))?;
+        let pos = get("pos=")
+            .and_then(|v| v.parse::<usize>().ok())
+            .with_context(|| format!("malformed ROUTE pos: {line}"))?;
+        let margin_bits = get("margin_bits=")
+            .and_then(|v| v.parse::<u32>().ok())
+            .with_context(|| format!("ROUTE record lacks margin_bits: {line}"))?;
+        let kth_id = get("kth_id=")
+            .and_then(|v| v.parse::<u32>().ok())
+            .with_context(|| format!("malformed ROUTE kth_id: {line}"))?;
+        let next_id = get("next_id=")
+            .and_then(|v| v.parse::<u32>().ok())
+            .with_context(|| format!("malformed ROUTE next_id: {line}"))?;
+        let dev_match = match get("dev_match=") {
+            Some("true") => true,
+            Some("false") => false,
+            _ => return Err(anyhow!("ROUTE record lacks dev_match=true|false: {line}")),
+        };
         let ids = line
             .split_once("ids=[")
             .and_then(|(_, r)| r.split_once(']'))
             .map(|(body, _)| body.split(',').filter_map(|x| x.trim().parse::<u32>().ok()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        out.insert((il, pos), RouteRec { margin, kth_id, next_id, ids });
+            .with_context(|| format!("ROUTE record lacks ids=[...]: {line}"))?;
+        let wts_bits = line
+            .split_once("wts_bits=[")
+            .and_then(|(_, r)| r.split_once(']'))
+            .map(|(body, _)| body.split(',').filter_map(|x| x.trim().parse::<u32>().ok()).collect::<Vec<_>>())
+            .with_context(|| format!("ROUTE record lacks wts_bits=[...]: {line}"))?;
+        ensure!(
+            wts_bits.len() == ids.len(),
+            "ROUTE record has {} ids but {} weight bits: {line}",
+            ids.len(),
+            wts_bits.len()
+        );
+        let occ = occurrences.entry((il, pos)).or_insert(0);
+        let key = (il, pos, *occ);
+        *occ += 1;
+        out.insert(
+            key,
+            RouteRec {
+                margin: f32::from_bits(margin_bits),
+                margin_bits,
+                kth_id,
+                next_id,
+                dev_match,
+                ids,
+                wts_bits,
+            },
+        );
     }
-    out
+    Ok(out)
+}
+
+fn print_route_diags(runs: &[Run]) -> Result<bool> {
+    let mut maps = Vec::new();
+    for (i, r) in runs.iter().enumerate() {
+        let map = parse_routes(&r.stderr).with_context(|| format!("{} rep {}: route parse", r.config, r.rep + 1))?;
+        if !map.is_empty() {
+            maps.push((i, map));
+        }
+    }
+    println!("\n=== route diagnostics ({} runs with ROUTE records) ===", maps.len());
+    println!("  note: route diag serializes per MoE layer and disables verify graph; separate from timing");
+    let mut structural_bad = maps.len() != runs.len();
+    if structural_bad {
+        println!(
+            "  FLAGGED: only {}/{} runs emitted ROUTE records; a run with no records is missing",
+            maps.len(),
+            runs.len()
+        );
+    }
+    for (ri, map) in &maps {
+        let run = &runs[*ri];
+        let records = map.len();
+        let layers: std::collections::BTreeSet<usize> = map.keys().map(|k| k.0).collect();
+        let dev_bad = map.values().filter(|r| !r.dev_match).count();
+        let wts_bad = map
+            .values()
+            .filter(|r| r.wts_bits.iter().any(|&b| !f32::from_bits(b).is_finite()))
+            .count();
+        if dev_bad > 0 || wts_bad > 0 {
+            structural_bad = true;
+            println!(
+                "  FLAGGED {} rep {}: dev_match failures {} and nonfinite weight records {}",
+                run.config,
+                run.rep + 1,
+                dev_bad,
+                wts_bad
+            );
+        }
+        let mut tight: Vec<(&RouteKey, &RouteRec)> = map.iter().collect();
+        tight.sort_by(|a, b| a.1.margin.total_cmp(&b.1.margin));
+        let verify_tight: Vec<&(&RouteKey, &RouteRec)> = tight.iter().filter(|(k, _)| k.1 >= VERIFY_START).collect();
+        let (first, first_verify) = (tight.first(), verify_tight.first());
+        let key_s = |k: &RouteKey| format!("il={} pos={} occ={}", k.0, k.1, k.2);
+        println!(
+            "  {} rep {}: {} routed records across {} layers, dev_match failures {}; min margin {} margin_bits={:#010x} (kth {} next {}); min verify margin {} margin_bits={:#010x} (kth {} next {})",
+            run.config,
+            run.rep + 1,
+            records,
+            layers.len(),
+            dev_bad,
+            first.map(|x| key_s(x.0)).unwrap_or_else(|| "n/a".into()),
+            first.map(|x| x.1.margin_bits).unwrap_or(0),
+            first.map(|x| x.1.kth_id).unwrap_or(0),
+            first.map(|x| x.1.next_id).unwrap_or(0),
+            first_verify.map(|x| key_s(x.0)).unwrap_or_else(|| "n/a".into()),
+            first_verify.map(|x| x.1.margin_bits).unwrap_or(0),
+            first_verify.map(|x| x.1.kth_id).unwrap_or(0),
+            first_verify.map(|x| x.1.next_id).unwrap_or(0),
+        );
+        let mut around: Vec<(&RouteKey, &RouteRec)> = map.iter().filter(|(k, _)| k.1 >= VERIFY_START).collect();
+        around.sort_by(|a, b| a.1.margin.total_cmp(&b.1.margin));
+        print!("    tightest verify routes:");
+        for (k, rec) in around.iter().take(8) {
+            print!(" il{}pos{}.occ{}(m={:.2e},{}v{})", k.0, k.1, k.2, rec.margin, rec.kth_id, rec.next_id);
+        }
+        println!();
+    }
+    for a in 0..maps.len() {
+        for b in (a + 1)..maps.len() {
+            let (ia, ma) = (&maps[a].0, &maps[a].1);
+            let (ib, mb) = (&maps[b].0, &maps[b].1);
+            let only_a: Vec<&RouteKey> = ma.keys().filter(|k| !mb.contains_key(*k)).collect();
+            let only_b: Vec<&RouteKey> = mb.keys().filter(|k| !ma.contains_key(*k)).collect();
+            let la: std::collections::BTreeSet<usize> = ma.keys().map(|k| k.0).collect();
+            let lb: std::collections::BTreeSet<usize> = mb.keys().map(|k| k.0).collect();
+            let missing_layers_a: Vec<usize> = lb.difference(&la).copied().collect();
+            let missing_layers_b: Vec<usize> = la.difference(&lb).copied().collect();
+            if !only_a.is_empty() || !only_b.is_empty() {
+                structural_bad = true;
+            }
+            let mut set_diff = Vec::new();
+            let mut order_diff = Vec::new();
+            let mut margin_diff = Vec::new();
+            let mut wts_diff = Vec::new();
+            let mut wts_diff_count = 0usize;
+            let mut dev_diff = 0usize;
+            let mut shared = 0usize;
+            for (k, ra) in ma {
+                let Some(rb) = mb.get(k) else { continue };
+                shared += 1;
+                let (mut sa, mut sb) = (ra.ids.clone(), rb.ids.clone());
+                sa.sort_unstable();
+                sb.sort_unstable();
+                if sa != sb {
+                    set_diff.push((k.0, k.1, k.2, ra.margin, rb.margin, ra.kth_id, ra.next_id));
+                } else if ra.ids != rb.ids {
+                    order_diff.push((k.0, k.1, k.2, ra.margin, rb.margin));
+                }
+                if ra.margin_bits != rb.margin_bits {
+                    margin_diff.push((k.0, k.1, k.2, ra.margin, rb.margin));
+                }
+                if ra.wts_bits != rb.wts_bits {
+                    wts_diff_count += 1;
+                    if wts_diff.len() < 8 {
+                        wts_diff.push((k.0, k.1, k.2, ra.wts_bits.clone(), rb.wts_bits.clone()));
+                    }
+                }
+                if ra.dev_match != rb.dev_match || !ra.dev_match || !rb.dev_match {
+                    dev_diff += 1;
+                }
+            }
+            let keys_differ = !only_a.is_empty() || !only_b.is_empty();
+            if !keys_differ && set_diff.is_empty() && order_diff.is_empty() && margin_diff.is_empty() && wts_diff_count == 0 && dev_diff == 0 {
+                println!(
+                    "  route diff {} rep {} vs {} rep {}: bit-identical margins/weights/ids on {} shared records (keysets identical)",
+                    runs[*ia].config, runs[*ia].rep + 1, runs[*ib].config, runs[*ib].rep + 1, shared
+                );
+                continue;
+            }
+            let prefill_margin = margin_diff.iter().filter(|x| x.1 < VERIFY_START).count();
+            let verify_margin = margin_diff.len() - prefill_margin;
+            println!(
+                "  route diff {} rep {} vs {} rep {}: shared {} records; only A {} only B {} (missing layers A {:?} B {:?}); expert-set diffs {} ordered-only diffs {} margin-bit diffs {} (prefill {} verify {}) weight-bit diffs {} dev mismatches {}{}",
+                runs[*ia].config, runs[*ia].rep + 1, runs[*ib].config, runs[*ib].rep + 1,
+                shared, only_a.len(), only_b.len(), missing_layers_a, missing_layers_b,
+                set_diff.len(), order_diff.len(), margin_diff.len(), prefill_margin, verify_margin,
+                wts_diff_count, dev_diff,
+                if keys_differ { " | FLAGGED: record sets differ, NOT bit-identical" } else { "" }
+            );
+            if !only_a.is_empty() || !only_b.is_empty() {
+                println!(
+                    "    missing keys (first 8): only A {:?} only B {:?}",
+                    &only_a[..only_a.len().min(8)],
+                    &only_b[..only_b.len().min(8)]
+                );
+            }
+            set_diff.sort_by_key(|x| (x.0, x.1, x.2));
+            for (il, pos, occ, ma_, mb_, ka, na) in set_diff.iter().take(12) {
+                println!("    set il={il} pos={pos} occ={occ} margin {ma_:.3e}->{mb_:.3e} kth {ka} next {na}");
+            }
+            margin_diff.sort_by_key(|x| (x.0, x.1, x.2));
+            for (il, pos, occ, ma_, mb_) in margin_diff.iter().take(6) {
+                println!("    margin il={il} pos={pos} occ={occ} {ma_:.6e}->{mb_:.6e}");
+            }
+            for (il, pos, occ, wa, wb) in wts_diff.iter().take(4) {
+                println!("    weights il={il} pos={pos} occ={occ} bits {wa:?} -> {wb:?}");
+            }
+            let verify_diffs: Vec<_> = set_diff.iter().filter(|x| x.1 >= VERIFY_START).collect();
+            if !verify_diffs.is_empty() {
+                println!("    verify-position route set diffs: {verify_diffs:?}");
+            }
+        }
+    }
+    Ok(structural_bad)
 }
 
 fn print_compare(label: &str, cmp: &Compare) {
     let rows = cmp.rows.len();
     println!(
-        "  {label}: argmax {}/{rows} relL2 {:.6e} maxabs {:.6e} median_row_relL2 {:.4e} finite={}",
-        cmp.argmax_matches, cmp.rel_l2, cmp.max_abs, cmp.median_row_rel_l2, cmp.finite
+        "  {label}: argmax {}/{rows} relL2 {:.6e} maxabs {:.6e} median_row_relL2 {:.4e} finite={} differing_rows={}",
+        cmp.argmax_matches, cmp.rel_l2, cmp.max_abs, cmp.median_row_rel_l2, cmp.finite, cmp.differing_rows
     );
+    if let Some((r, c, a, b)) = cmp.first_bit_diff {
+        println!(
+            "    earliest logit bit divergence: row {r} (pair {}, pair row {}) col {c}: ref {a:.6e} ({:#010x}) obs {b:.6e} ({:#010x})",
+            r / 2, r % 2, a.to_bits(), b.to_bits()
+        );
+    }
     let mut diffs: Vec<(usize, &RowDiff)> = cmp.rows.iter().enumerate().filter(|(_, d)| d.ref_argmax != d.obs_argmax).collect();
     diffs.sort_by_key(|(r, _)| *r);
     if !diffs.is_empty() {
@@ -383,88 +753,6 @@ fn print_compare(label: &str, cmp: &Compare) {
     println!("    tightest ref top-2 margins: {}", tight_s.join(", "));
 }
 
-fn print_route_diags(runs: &[Run]) {
-    let maps: Vec<(usize, BTreeMap<(usize, usize), RouteRec>)> = runs
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (i, parse_routes(&r.stderr)))
-        .filter(|(_, m)| !m.is_empty())
-        .collect();
-    println!("\n=== route diagnostics ({} runs with ROUTE records) ===", maps.len());
-    for (ri, map) in &maps {
-        let run = &runs[*ri];
-        let mut tight: Vec<(&(usize, usize), &RouteRec)> = map.iter().collect();
-        tight.sort_by(|a, b| a.1.margin.total_cmp(&b.1.margin));
-        let verify_tight: Vec<&(&(usize, usize), &RouteRec)> = tight.iter().filter(|(k, _)| k.1 >= VERIFY_START).collect();
-        let (first, first_verify) = (tight.first(), verify_tight.first());
-        println!(
-            "  {} rep {}: {} routed tokens; min margin overall il={} pos={} margin={:.3e} (kth {} next {}); min verify margin il={} pos={} margin={:.3e} (kth {} next {})",
-            run.config, run.rep + 1, map.len(),
-            first.map(|x| x.0.0).unwrap_or(0), first.map(|x| x.0.1).unwrap_or(0), first.map(|x| x.1.margin).unwrap_or(f32::NAN),
-            first.map(|x| x.1.kth_id).unwrap_or(0), first.map(|x| x.1.next_id).unwrap_or(0),
-            first_verify.map(|x| x.0.0).unwrap_or(0), first_verify.map(|x| x.0.1).unwrap_or(0), first_verify.map(|x| x.1.margin).unwrap_or(f32::NAN),
-            first_verify.map(|x| x.1.kth_id).unwrap_or(0), first_verify.map(|x| x.1.next_id).unwrap_or(0),
-        );
-        let mut around: Vec<(&(usize, usize), &RouteRec)> = map.iter().filter(|(k, _)| k.1 >= VERIFY_START).collect();
-        around.sort_by(|a, b| a.1.margin.total_cmp(&b.1.margin));
-        print!("    tightest verify routes:");
-        for (k, rec) in around.iter().take(8) {
-            print!(" il{}pos{}(m={:.2e},{}v{})", k.0, k.1, rec.margin, rec.kth_id, rec.next_id);
-        }
-        println!();
-    }
-    for a in 0..maps.len() {
-        for b in (a + 1)..maps.len() {
-            let (ma, mb) = (&maps[a].1, &maps[b].1);
-            let mut set_diff = Vec::new();
-            let mut order_diff = Vec::new();
-            let mut margin_diff = Vec::new();
-            for (k, ra) in ma {
-                let Some(rb) = mb.get(k) else { continue };
-                let (mut sa, mut sb) = (ra.ids.clone(), rb.ids.clone());
-                sa.sort_unstable();
-                sb.sort_unstable();
-                if sa != sb {
-                    set_diff.push((k.0, k.1, ra.margin, rb.margin, ra.kth_id, ra.next_id));
-                } else if ra.ids != rb.ids {
-                    order_diff.push((k.0, k.1, ra.margin, rb.margin));
-                }
-                if ra.margin.to_bits() != rb.margin.to_bits() {
-                    margin_diff.push((k.1, k.0, ra.margin, rb.margin));
-                }
-            }
-            if set_diff.is_empty() && order_diff.is_empty() && margin_diff.is_empty() {
-                println!(
-                    "  route diff {} rep {} vs {} rep {}: bit-identical margins/ids on {} shared tokens",
-                    runs[maps[a].0].config, runs[maps[a].0].rep + 1,
-                    runs[maps[b].0].config, runs[maps[b].0].rep + 1, ma.len()
-                );
-                continue;
-            }
-            let prefill_margin = margin_diff.iter().filter(|x| x.0 < VERIFY_START).count();
-            let verify_margin = margin_diff.len() - prefill_margin;
-            println!(
-                "  route diff {} rep {} vs {} rep {}: expert-set diffs {} ordered-only diffs {} margin diffs {} (prefill {} verify {})",
-                runs[maps[a].0].config, runs[maps[a].0].rep + 1,
-                runs[maps[b].0].config, runs[maps[b].0].rep + 1,
-                set_diff.len(), order_diff.len(), margin_diff.len(), prefill_margin, verify_margin
-            );
-            set_diff.sort_by_key(|x| (x.1, x.0));
-            for (il, pos, ma_, mb_, ka, na) in set_diff.iter().take(12) {
-                println!("    set il={il} pos={pos} margin {ma_:.3e}->{mb_:.3e} kth {ka} next {na}");
-            }
-            margin_diff.sort_by_key(|x| (x.0, x.1));
-            for (pos, il, ma_, mb_) in margin_diff.iter().take(6) {
-                println!("    margin il={il} pos={pos} {ma_:.6e}->{mb_:.6e}");
-            }
-            let verify_diffs: Vec<_> = set_diff.iter().filter(|x| x.1 >= VERIFY_START).collect();
-            if !verify_diffs.is_empty() {
-                println!("    verify-position route set diffs: {verify_diffs:?}");
-            }
-        }
-    }
-}
-
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut model: Option<String> = None;
@@ -472,6 +760,9 @@ fn main() -> Result<()> {
     let mut only: Option<String> = None;
     let mut reps_override: Option<usize> = None;
     let mut route_diag = false;
+    let mut allow_argmax_mismatch = false;
+    let mut allow_repeat_variation = false;
+    let mut allow_route_mismatch = false;
     let mut vocab = VOCAB_DEFAULT;
     let mut timeout = Duration::from_secs(240);
     while let Some(a) = args.next() {
@@ -485,6 +776,9 @@ fn main() -> Result<()> {
                 let s: u64 = args.next().ok_or_else(|| anyhow!("--timeout needs value"))?.parse()?;
                 timeout = Duration::from_secs(s);
             }
+            "--allow-argmax-mismatch" => allow_argmax_mismatch = true,
+            "--allow-repeat-variation" => allow_repeat_variation = true,
+            "--allow-route-mismatch" => allow_route_mismatch = true,
             x if x.starts_with("--") => return Err(anyhow!("unknown flag {x}")),
             x => {
                 ensure!(model.is_none(), "multiple model paths");
@@ -492,9 +786,13 @@ fn main() -> Result<()> {
             }
         }
     }
-    let usage = "usage: nemo_diff MODEL [--suite core|controls|all] [--only NAME] [--reps N] [--route-diag]";
+    let usage = "usage: nemo_diff MODEL [--suite core|controls|all] [--only NAME] [--reps N] [--route-diag] [--vocab 262144] [--timeout SECS] [--allow-argmax-mismatch] [--allow-repeat-variation] [--allow-route-mismatch]";
     let model = model.ok_or_else(|| anyhow!("{usage}"))?;
     ensure!(std::path::Path::new(&model).is_file(), "model not readable: {model}");
+    ensure!(
+        vocab == VOCAB_DEFAULT,
+        "--vocab {vocab} does not match the bounded harness expectation {VOCAB_DEFAULT} (54 rows x {VOCAB_DEFAULT})"
+    );
     let mut configs = match suite.as_str() {
         "core" => Config::core(),
         "controls" => Config::controls(),
@@ -537,28 +835,33 @@ fn main() -> Result<()> {
             std::io::stdout().flush().ok();
             let run = spawn_run(&model, cfg, rep, vocab, timeout)?;
             let finite = run.logits.iter().all(|v| v.is_finite());
+            let rows = run.logits.len() / vocab;
             let avail_mb = |kb: Option<u64>| kb.map(|k| k / 1024).unwrap_or(0);
             println!(
                 "exit {:?} {:.0} ms rows {} finite={} MemAvail {}->{} MiB | {} | {} | {}",
                 run.exit,
                 run.wall_ms,
-                run.logits.len() / vocab,
+                rows,
                 finite,
                 avail_mb(run.mem_before_avail_kb),
                 avail_mb(run.mem_after_avail_kb),
                 parse_prefill(&run.stderr),
                 parse_median(&run.stderr),
-                parse_mapped(&run.stderr)
+                regime_summary(&run.regime)
             );
             println!("    pressure before {} after {}", run.pressure_before, run.pressure_after);
             ensure!(finite, "{} rep {} produced nonfinite logits", cfg.name, rep + 1);
             ensure!(run.exit == Some(0), "{} rep {} exit {:?}; stderr tail:\n{}", cfg.name, rep + 1, run.exit, run.stderr);
+            ensure!(rows == EXPECTED_ROWS, "{} rep {} produced {} logit rows, expected {EXPECTED_ROWS} (check --vocab)", cfg.name, rep + 1, rows);
+            validate_regime(cfg, &run)?;
             runs.push(run);
         }
     }
     let ref_idx = runs.iter().position(|r| r.config == "A_res_8GB").ok_or_else(|| anyhow!("A_res_8GB reference missing"))?;
     let ref_logits = runs[ref_idx].logits.clone();
     let rows = ref_logits.len() / vocab;
+    ensure!(rows == EXPECTED_ROWS, "reference has {rows} rows, expected {EXPECTED_ROWS}");
+    ensure!(runs.iter().all(|r| r.logits.len() == ref_logits.len()), "runs produced different logit row counts");
     println!("\n=== comparison against {} (rep {}) ===", runs[ref_idx].config, runs[ref_idx].rep + 1);
     let mut repeat_floor_rel = 0f64;
     let mut repeat_floor_abs = 0f32;
@@ -573,11 +876,18 @@ fn main() -> Result<()> {
     }
     println!("\n=== repeat variation (same config, first rep vs later reps) ===");
     let mut first_of: BTreeMap<String, usize> = BTreeMap::new();
+    let mut any_repeat_variation = false;
     for (ri, run) in runs.iter().enumerate() {
         if let Some(&fi) = first_of.get(&run.config) {
             if fi != ri {
                 let cmp = compare(&runs[fi].logits, &run.logits, vocab);
-                println!("  {} rep {} vs rep 1", run.config, run.rep + 1);
+                let varies = cmp.first_bit_diff.is_some() || cmp.argmax_matches != rows || !cmp.finite;
+                if varies {
+                    any_repeat_variation = true;
+                    println!("  {} rep {} vs rep 1: NONZERO VARIATION", run.config, run.rep + 1);
+                } else {
+                    println!("  {} rep {} vs rep 1: bit-identical", run.config, run.rep + 1);
+                }
                 print_compare("same-config", &cmp);
                 if run.config.starts_with('A') || run.config == "A_res_8GB" {
                     repeat_floor_rel = repeat_floor_rel.max(cmp.rows.iter().map(|d| d.row_rel_l2).fold(0.0, f64::max));
@@ -609,9 +919,31 @@ fn main() -> Result<()> {
         }
     }
     let any_mismatch = summaries.iter().any(|(_, c)| c.argmax_matches != rows);
-    if route_diag {
-        print_route_diags(&runs);
+    let route_bad = if route_diag {
+        print_route_diags(&runs)?
+    } else {
+        false
+    };
+    println!(
+        "\ntotal wall {:.1}s for {} runs; any argmax mismatch vs reference: {}; any same-config repeat variation: {}; route structural issues: {}",
+        run_start.elapsed().as_secs_f64(),
+        runs.len(),
+        any_mismatch,
+        any_repeat_variation,
+        route_bad
+    );
+    let mut failures = Vec::new();
+    if any_mismatch && !allow_argmax_mismatch {
+        failures.push("argmax mismatch vs reference (pass --allow-argmax-mismatch to report without failing)".to_string());
     }
-    println!("\ntotal wall {:.1}s for {} runs; any argmax mismatch vs reference: {}", run_start.elapsed().as_secs_f64(), runs.len(), any_mismatch);
+    if any_repeat_variation && !allow_repeat_variation {
+        failures.push("nonzero same-config repeat variation (pass --allow-repeat-variation to report without failing)".to_string());
+    }
+    if route_bad && !allow_route_mismatch {
+        failures.push("route diagnostics flagged missing records/layers or dev_match failures (pass --allow-route-mismatch to report without failing)".to_string());
+    }
+    if !failures.is_empty() {
+        return Err(anyhow!("nemo_diff FAILED: {}", failures.join("; ")));
+    }
     Ok(())
 }
