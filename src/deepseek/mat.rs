@@ -354,6 +354,10 @@ pub(crate) mod dev {
         nemo_shared: Mutex<Option<Buf>>,
         /// Bulk expert tensors uploaded by `preload_experts`: data pointer -> (owner, base device address, stride, soa).
         nemo_bulk: std::collections::HashMap<usize, (Buf, u64, usize, bool)>,
+        /// Merged host pointer ranges registered through `pin_host` for zero-copy access
+        /// (whole-file `STRATA_MAP_EXPERTS` and private spilled-expert mappings). Kept sorted so
+        /// `resident` recognizes imported host data before a `mapped_tensor` id exists in O(log n).
+        nemo_host_ranges: Vec<(usize, usize)>,
         /// Reusable GPU scratch buffer for AoS->SoA repacking during model load (dropped/reused across tensors).
         repack_tmp: Option<Buf>,
         /// `mla_attn` key caches on the first GPU: caller key -> (buffer, rows uploaded).
@@ -786,6 +790,8 @@ pub(crate) mod dev {
         d.mapped_ids.insert((a + len - 8, 8), 4u32);
         d.mapped_ids.insert((a - 0x10, 0x20), 5u32);
         d.mapped_ids.insert((a - 0x20, 0x20), 6u32);
+        assert!(d.host_range_contains(a, a + len) && d.host_range_contains(a + 0x40, a + 0x80));
+        assert!(!d.host_range_contains(a - 1, a + 10), "range must cover the whole query");
         d.nemo_unregister_mapped(&[(a, len)]);
         assert!(!d.nemo_bulk_has(a), "imported bulk entry must be removed");
         assert!(d.nemo_bulk_has(outside), "unrelated bulk entry must stay");
@@ -795,6 +801,8 @@ pub(crate) mod dev {
         assert!(d.mapped_ids.contains_key(&(a - 0x20, 0x20)), "entry ending at the start boundary must stay");
         assert!(!d.mapped_ids.contains_key(&(a + len - 8, 8)), "overlapping tail entry must be removed");
         assert!(!d.mapped_ids.contains_key(&(a - 0x10, 0x20)), "overlapping head entry must be removed");
+        assert!(!d.host_range_contains(a, a + len), "unregistered import range must be removed");
+        assert!(d.host_range_contains(outside, outside + 0x100), "unrelated host range must stay");
         assert_eq!(d.parts[0].ts.len(), 2, "the imported tail slot must be reclaimed");
         assert_eq!(d.parts[0].free_ts.iter().copied().collect::<Vec<_>>(), vec![0], "the interior slot becomes a free hole");
         assert_eq!(d.parts[0].ts[0].ptr, 0, "imported tensor id must be zeroed");
@@ -804,6 +812,51 @@ pub(crate) mod dev {
         d.nemo_register_mapped(outside + 0x100, 0x300, 0x100, 16, false);
         d.nemo_unregister_mapped(&[(a, len)]);
         assert!(d.nemo_bulk_has(outside + 0x100), "boundary-adjacent entry must stay");
+    }
+
+    #[test]
+    fn resident_recognizes_imported_host_data_before_a_mapped_tensor_exists() {
+        let data = vec![0u8; 256];
+        let mut d = Dev::default();
+        d.nemo_register_mapped(data.as_ptr() as usize, 0x1000, data.len(), 16, false);
+        assert!(d.resident(&data), "registered bulk range is resident without mapped_ids/ex entries");
+        assert!(d.resident(&data[32..96]), "sub-slices within a registered tensor range are resident");
+        let other = vec![0u8; 64];
+        assert!(!d.resident(&other));
+        assert!(!d.resident(&[]));
+        d.nemo_unregister_mapped(&[(data.as_ptr() as usize, data.len())]);
+        assert!(!d.resident(&data), "removed imports must not report resident");
+    }
+
+    #[test]
+    fn mapped_tensor_reuses_freed_slots_and_caches_before_scanning() {
+        let data = vec![0u8; 256];
+        let base = data.as_ptr() as usize;
+        let empty = || Buf::new(0, 0, ());
+        let mut d = Dev::default();
+        d.parts.push(Part {
+            index: 0, be: crate::expert_cache::tests::pin_stub(vec![(base, base + data.len(), 0x9000)]),
+            ts: vec![], x: empty(), y: empty(), stage: empty(), bytes: 0, budget: 0, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
+        });
+        let s0 = &data[0..64];
+        let s1 = &data[64..128];
+        let s2 = &data[128..192];
+        let s3 = &data[192..256];
+        let id0 = d.mapped_tensor(s0, GgmlType::F32, 4, 16, 1.0).unwrap();
+        let id1 = d.mapped_tensor(s1, GgmlType::F32, 4, 16, 1.0).unwrap();
+        let id2 = d.mapped_tensor(s2, GgmlType::F32, 4, 16, 1.0).unwrap();
+        assert_eq!((id0, id1, id2), (0, 1, 2));
+        assert_eq!(d.mapped_tensor(s1, GgmlType::F32, 4, 16, 1.0), Some(id1), "cache lookup returns the existing id");
+        // Free the middle slot via the same unregister path model drop uses; the next import reuses it.
+        d.nemo_unregister_mapped(&[(s1.as_ptr() as usize, s1.len())]);
+        assert_eq!(d.parts[0].free_ts.iter().copied().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(d.parts[0].ts.len(), 3);
+        let id3 = d.mapped_tensor(s3, GgmlType::F32, 4, 16, 1.0).unwrap();
+        assert_eq!(id3, 1, "freed slot must be reused");
+        assert_eq!(d.parts[0].ts.len(), 3, "creating an id must not grow ts when a hole exists");
+        assert!(d.resident(s3));
+        assert!(!d.resident(s1), "unregistered import must not report resident");
     }
 
     #[test]
@@ -1846,13 +1899,21 @@ pub(crate) mod dev {
         /// `evict` false: a miss with no free room returns None, so the caller can run that expert on the CPU.
         /// Whether the expert that starts at `data` has a VRAM slot (no lookup is counted).
         pub fn resident(&self, data: &[u8]) -> bool {
-            self.mapped_ids.contains_key(&(data.as_ptr() as usize, data.len()))
-                || self.ex.get(&(data.as_ptr() as usize)).is_some_and(|&p| !self.pending.contains(&self.exs[p].0))
+            if data.is_empty() { return false; }
+            let ptr = data.as_ptr() as usize;
+            if self.mapped_ids.contains_key(&(ptr, data.len())) { return true; }
+            if self.ex.get(&ptr).is_some_and(|&p| !self.pending.contains(&self.exs[p].0)) { return true; }
+            // Imported host data (whole-file STRATA_MAP_EXPERTS or registered private zero-copy
+            // mappings) is resident before a `mapped_tensor` id is created; the merged range list
+            // is binary-searched so per-expert lookups stay O(log n).
+            self.host_range_contains(ptr, ptr.saturating_add(data.len()))
         }
         /// Pin a page-aligned model-file range into the device address space (unified memory, Vulkan). False when
         /// the backend cannot import host pages.
         pub fn map_host_range(&mut self, data: &[u8]) -> bool {
-            self.parts.first().is_some_and(|p| p.be.pin_host(data).unwrap_or(false))
+            let ok = self.parts.first().is_some_and(|p| p.be.pin_host(data).unwrap_or(false));
+            if ok { self.add_host_range(data.as_ptr() as usize, data.len()); }
+            ok
         }
         pub fn host_import_align(&self) -> usize {
             self.parts.first().map_or(0, |p| p.be.host_import_align())
@@ -1881,8 +1942,51 @@ pub(crate) mod dev {
         pub(crate) fn nemo_host_is_pinned(&self, data: &[u8]) -> bool {
             self.parts.first().is_some_and(|p| p.be.host_is_pinned(data))
         }
+        fn add_host_range(&mut self, start: usize, len: usize) {
+            let end = start.saturating_add(len);
+            if len == 0 || end <= start { return; }
+            self.nemo_host_ranges.push((start, end));
+            self.nemo_host_ranges.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.nemo_host_ranges.len());
+            for (s, e) in self.nemo_host_ranges.drain(..) {
+                match merged.last_mut() {
+                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                    _ => merged.push((s, e)),
+                }
+            }
+            self.nemo_host_ranges = merged;
+        }
+        fn remove_host_ranges(&mut self, ranges: &[(usize, usize)]) {
+            if ranges.is_empty() || self.nemo_host_ranges.is_empty() { return; }
+            let mut spans = std::mem::take(&mut self.nemo_host_ranges);
+            for &(a, l) in ranges {
+                let b = a.saturating_add(l);
+                if b <= a { continue; }
+                let mut next = Vec::with_capacity(spans.len() + 1);
+                for (s, e) in spans {
+                    if b <= s || e <= a { next.push((s, e)); continue; }
+                    if s < a { next.push((s, a)); }
+                    if e > b { next.push((b, e)); }
+                }
+                spans = next;
+            }
+            spans.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+            for (s, e) in spans {
+                match merged.last_mut() {
+                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                    _ => merged.push((s, e)),
+                }
+            }
+            self.nemo_host_ranges = merged;
+        }
+        fn host_range_contains(&self, ptr: usize, end: usize) -> bool {
+            let idx = self.nemo_host_ranges.partition_point(|&(_, e)| e <= ptr);
+            self.nemo_host_ranges.get(idx).is_some_and(|&(s, e)| s <= ptr && end <= e)
+        }
         /// Register an imported host tensor as a normal bulk-resident pair (no allocation, no eviction).
         pub(crate) fn nemo_register_mapped(&mut self, data_ptr: usize, base: u64, len: usize, stride: usize, soa: bool) {
+            self.add_host_range(data_ptr, len);
             self.nemo_bulk.insert(data_ptr, (Buf::new(base, len, ()), base, stride, soa));
         }
         /// Remove bulk registrations and cached mapped tensor ids whose host pointers fall inside
@@ -1907,6 +2011,7 @@ pub(crate) mod dev {
         }
         pub(crate) fn nemo_unregister_mapped(&mut self, ranges: &[(usize, usize)]) {
             if ranges.is_empty() { return; }
+            self.remove_host_ranges(ranges);
             let inside = |p: usize| ranges.iter().any(|&(a, l)| p >= a && p < a.saturating_add(l));
             let overlaps = |p: usize, n: usize| ranges.iter().any(|&(a, l)| p < a.saturating_add(l) && p.saturating_add(n) > a);
             self.nemo_bulk.retain(|&k, _| !inside(k));
@@ -2065,14 +2170,17 @@ pub(crate) mod dev {
         /// A GpuTensor id for a host-imported matrix, created on first use. None when the bytes are not imported.
         fn mapped_tensor(&mut self, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
             if std::env::var("STRATA_UMA_MAP").ok().as_deref() == Some("0") { return None; }
-            let addr = self.parts.first()?.be.host_ptr(data)?;
-            if addr % 8 != 0 { return None; }
+            // Cache hit first: avoid the backend host-pointer registration scan on repeated lookups.
             let key = (data.as_ptr() as usize, data.len());
             if let Some(&id) = self.mapped_ids.get(&key) { return Some(id); }
+            let addr = self.parts.first()?.be.host_ptr(data)?;
+            if addr % 8 != 0 { return None; }
             let p = &mut self.parts[0];
-            if p.ts.len() >= (1 << SHIFT) as usize { return None; }
-            let id = p.ts.len() as u32;
-            p.ts.push(GpuTensor::new(ty, rows, cols, Buf::new(addr, data.len(), ())).with_scale(scale));
+            // Reuse a freed tensor slot when one exists; only fail on exhaustion when no hole is available.
+            if p.free_ts.is_empty() && p.ts.len() >= (1 << SHIFT) as usize { return None; }
+            let t = GpuTensor::new(ty, rows, cols, Buf::new(addr, data.len(), ())).with_scale(scale);
+            let slot = take_ts(&mut p.ts, &mut p.free_ts, t);
+            let id = slot as u32; // imports always live on GPU 0
             self.mapped_ids.insert(key, id);
             Some(id)
         }

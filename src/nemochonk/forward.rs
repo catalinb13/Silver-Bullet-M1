@@ -186,6 +186,8 @@ pub struct NemoModel<'a> {
     admission: std::cell::RefCell<memory::AdmissionTracker>,
     /// Bytes pinned/imported into the device address space by `STRATA_MAP_EXPERTS=1` at load.
     pinned_host_bytes: usize,
+    /// Page ranges imported by `STRATA_MAP_EXPERTS=1`: (start, len), unpinned/unregistered on drop.
+    imported_host_ranges: Vec<(usize, usize)>,
     /// The K/V and indexer caches are current on the device (rows `0..dev_rows`) instead of in `kv`.
     kv_dev: bool,
     dev_rows: usize,
@@ -657,19 +659,27 @@ impl Drop for NemoModel<'_> {
     fn drop(&mut self) {
         if let Some(d) = crate::deepseek::mat::dev::get() {
             let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
-            if !self._host_imports.is_empty() {
-                for &(ptr, len) in &self._host_imports {
-                    let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-                    d.nemo_unpin_host(data);
-                }
-                // Drop bulk/mapped registrations after the GPU is idle and before the private
-                // mappings go away, so a later model cannot resolve stale device addresses.
-                d.nemo_unregister_mapped(&self._host_imports);
-            }
-            // Host-pointer-keyed staging cells must not survive into a later model that may
-            // reuse the same mmap virtual addresses.
+            // 1. Host-pointer-keyed staging cells must not survive into a later model that may
+            // reuse the same mmap virtual addresses; clear them first (syncs if busy).
             d.nemo_clear_staging_cache();
+            // 2. Make sure the GPU is idle before its registered addresses disappear.
+            if let Some(p) = d.parts.first() { let _ = p.be.sync(); }
+            // 3. Unregister bulk/mapped references while host pages and private maps are still
+            // alive, so no stale device address can be resolved during or after the free.
+            let mut all_ranges = self._host_imports.clone();
+            all_ranges.extend_from_slice(&self.imported_host_ranges);
+            if !all_ranges.is_empty() { d.nemo_unregister_mapped(&all_ranges); }
+            // 4. Unpin/free the host pages only after device references are gone.
+            for &(ptr, len) in &self._host_imports {
+                let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                d.nemo_unpin_host(data);
+            }
+            for &(start, len) in &self.imported_host_ranges {
+                let data = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+                d.nemo_unpin_host(data);
+            }
         }
+        // `_host_maps` drop after this body, after unregistering and unpinning.
     }
 }
 
@@ -701,6 +711,7 @@ impl<'a> NemoModel<'a> {
         let reserve = memory::reserve_bytes(&cfg, chunk);
         crate::deepseek::mat::dev_set_reserve(reserve);
         let mut pinned_host_bytes = 0usize;
+        let mut imported_host_ranges: Vec<(usize, usize)> = Vec::new();
         // Unified memory (Vulkan iGPU, VK_EXT_external_memory_host): import the expert page ranges once and let every
         // expert read in place. No copy into device memory, no second resident copy, and no CPU expert fallback.
         if std::env::var("STRATA_MAP_EXPERTS").ok().as_deref() == Some("1")
@@ -728,7 +739,11 @@ impl<'a> NemoModel<'a> {
             let (mut bytes, mut n) = (0usize, 0usize);
             for &(_, start, len) in &merged {
                 let slice = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
-                if d.map_host_range(slice) { bytes += len; n += 1; }
+                if d.map_host_range(slice) {
+                    bytes += len;
+                    n += 1;
+                    imported_host_ranges.push((start, len));
+                }
             }
             pinned_host_bytes = bytes;
             if bytes > 0 {
@@ -813,6 +828,7 @@ impl<'a> NemoModel<'a> {
             reserved_left: reserve,
             admission: std::cell::RefCell::new(memory::AdmissionTracker::from_env()),
             pinned_host_bytes,
+            imported_host_ranges,
             kv_dev: false,
             dev_rows: 0,
             force_host: false,
@@ -1416,6 +1432,11 @@ impl<'a> NemoModel<'a> {
 
     /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
     /// `STRATA_NEMO_CHUNK` tokens (default 1024; a tensor dump takes the prompt whole).
+    ///
+    /// Infallible-API contract: host K/V append panics with a clear limit message if the total
+    /// context exceeds `min(n_ctx, 262144)` (the supported host K/V row limit). Callers with
+    /// untrusted lengths should use `prefill_with_taps`/`verify_block`, which return an error
+    /// before allocating, or pre-check `host_kv_rows`.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
         let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.dumping() { usize::MAX } else { 1024 });
         let mut done = 0;
@@ -2463,9 +2484,9 @@ impl<'a> NemoModel<'a> {
         let xs: Vec<&[f32]> = curs.chunks_exact(n).collect();
         let mut p = proj(&[q, k, v, idx_k], &xs).into_iter();
         let (qp, kp, vp, ik) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
-        // Enforce the accounted host K/V row limit at the append boundary. The limit is the
-        // configured/trained context charged by `memory::host_kv_rows`, and capacity is reserved
-        // in bounded row steps so Vec growth cannot double past the accounted cache.
+        // Enforce the accounted host K/V row limit at the append boundary. The limit is
+        // `min(n_ctx, DEVICE_SPARSE_MAX_CTX)` charged by `memory::host_kv_rows`; capacity is
+        // reserved in bounded row steps so Vec growth cannot double past the accounted cache.
         let host_rows = p0.saturating_add(nt);
         assert!(memory::host_kv_append_fits(cfg, p0, nt),
             "nemochonk: host K/V cache row limit {} exceeded ({} + {}); host K/V above {} rows is unsupported (configure --ctx <= {})",

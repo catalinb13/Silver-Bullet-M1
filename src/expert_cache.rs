@@ -895,6 +895,10 @@ pub(crate) mod tests {
         stub.copy = Some(Box::new(copy));
         Box::new(stub)
     }
+    /// A backend stub whose `host_ptr` resolves ranges from `under` for mapped-tensor tests.
+    pub(crate) fn pin_stub(under: Vec<(usize, usize, u64)>) -> Box<dyn Backend> {
+        Box::new(StubPin::new(|_| Ok(false), under))
+    }
     impl Backend for StubPin {
         fn name(&self) -> &'static str { "stub-pin" }
         fn device(&self) -> String { "stub pin".into() }

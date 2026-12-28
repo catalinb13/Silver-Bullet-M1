@@ -53,12 +53,21 @@ enum WaitOutcome {
 /// Terminate a timed-out child and wait until it is reaped. `kill` is SIGKILL on Unix; poll
 /// briefly, then block in `wait` so the process cannot remain a zombie even if termination is slow.
 fn kill_and_reap(child: &mut Child, poll_window: Duration) -> std::io::Result<ExitStatus> {
-    if let Some(status) = child.try_wait()? { return Ok(status); }
+    match child.try_wait() {
+        Ok(Some(status)) => return Ok(status),
+        Ok(None) => {}
+        // A try_wait error still requires killing/waiting so the child cannot stay a zombie.
+        Err(_) => {}
+    }
     // A kill error here means the child may have exited between try_wait and kill; `wait` still reaps it.
     let _ = child.kill();
     let deadline = Instant::now() + poll_window;
     loop {
-        if let Some(status) = child.try_wait()? { return Ok(status); }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(_) => break,
+        }
         if Instant::now() >= deadline { break; }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -66,20 +75,50 @@ fn kill_and_reap(child: &mut Child, poll_window: Duration) -> std::io::Result<Ex
 }
 
 /// Wait up to `timeout` for a child; on expiry kill and fully reap it before returning, so a
-/// benchmark timeout cannot leave an unreaped child process behind.
+/// benchmark timeout cannot leave an unreaped child process behind. A `try_wait` error also
+/// kills/reaps before propagating the error.
 fn wait_child_with_timeout(child: &mut Child, timeout: Duration, reap_wait: Duration) -> std::io::Result<WaitOutcome> {
     let t0 = Instant::now();
     loop {
-        match child.try_wait()? {
-            Some(status) => return Ok(WaitOutcome::Exited(status)),
-            None => {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(WaitOutcome::Exited(status)),
+            Ok(None) => {
                 if t0.elapsed() > timeout {
                     return kill_and_reap(child, reap_wait).map(WaitOutcome::TimedOut);
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
+            Err(e) => {
+                let _ = kill_and_reap(child, reap_wait);
+                return Err(e);
+            }
         }
     }
+}
+
+/// Drain stdout/stderr of a spawned child while waiting for its bounded exit. On timeout the
+/// child is already killed and reaped; the reader threads are deliberately not joined because
+/// a descendant may still hold the pipe write ends open and reading to EOF would block forever.
+fn collect_child(child: &mut Child, timeout: Duration, reap_wait: Duration) -> Result<(WaitOutcome, Vec<u8>, String)> {
+    let mut out = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
+    let mut err = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
+    let out_handle = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out.read_to_end(&mut v);
+        v
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let outcome = wait_child_with_timeout(child, timeout, reap_wait)?;
+    if matches!(outcome, WaitOutcome::TimedOut(_)) {
+        return Ok((outcome, Vec::new(), String::new()));
+    }
+    let raw = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok((outcome, raw, stderr))
 }
 
 const VOCAB_DEFAULT: usize = 262144;
@@ -419,27 +458,13 @@ fn spawn_run(model: &str, cfg: &Config, rep: usize, vocab: usize, timeout: Durat
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let t0 = Instant::now();
     let mut child = cmd.spawn().with_context(|| format!("spawn nemo_slice for {}", cfg.name))?;
-    let mut out = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-    let mut err = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
-    let out_handle = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = out.read_to_end(&mut v);
-        v
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
-    });
-    let outcome = wait_child_with_timeout(&mut child, timeout, REAP_POLL_WINDOW)
+    let (outcome, raw, stderr) = collect_child(&mut child, timeout, REAP_POLL_WINDOW)
         .with_context(|| format!("wait nemo_slice for {}", cfg.name))?;
     let (status, timed_out) = match outcome {
         WaitOutcome::Exited(s) => (Some(s), false),
         WaitOutcome::TimedOut(s) => (Some(s), true),
     };
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let raw = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
     let exit = status.and_then(|s| s.code());
     let after_avail = mem_available_kb();
     let after_press = pressure_memory();
@@ -1368,6 +1393,20 @@ mod reaping_tests {
         let WaitOutcome::Exited(status) = outcome else { panic!("child exited before the timeout") };
         assert_eq!(status.code(), Some(7));
         assert!(t0.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn timed_out_child_with_descendant_holding_pipes_returns_promptly() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 3 & wait");
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let t0 = Instant::now();
+        let (outcome, raw, stderr) = collect_child(&mut child, Duration::from_millis(100), Duration::from_millis(300)).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(matches!(outcome, WaitOutcome::TimedOut(_)), "child must time out");
+        assert!(elapsed < Duration::from_millis(1500), "must not join pipe readers blocked by a descendant, took {elapsed:?}");
+        assert!(raw.is_empty() && stderr.is_empty(), "timeout path returns without draining pipes");
     }
 
     #[test]
