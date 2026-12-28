@@ -3040,8 +3040,10 @@ pub(crate) mod dev {
                 if !up_fused { p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, upact, nu, 0)?; }
                 Ok(())
             }).ok()?;
+            // The shared down GEMM reads `upact`; relu_sqr must stay outside the batch so its
+            // pipeline barrier orders that write before this read (batching them raced).
+            if !up_fused { p.be.relu_sqr(upact, nt * nu, lim).ok()?; }
             p.be.batch(&mut || {
-                if !up_fused { p.be.relu_sqr(upact, nt * nu, lim)?; }
                 p.be.nemo_route(lg, bias, ids, wts, inv, ne, k, norm, scale, nt)?;
                 p.be.gemm_dense(&ts[3], nt, upact, nu, shared, nd, 0)?;
                 Ok(())
