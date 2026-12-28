@@ -946,6 +946,25 @@ pub(crate) mod dev {
         // Degenerate memory queries (driver returned (1,1)) fail closed to ~0 rather than the heap.
         assert_eq!(unified_budget_cap(60 << 30, 1, None), 1);
     }
+    /// A non-unified (discrete) part uses the same `capped_budget`; restoring the host K/V cap at
+    /// 262,144 rows keeps the omitted-`--ctx` reserve near 14 GiB so an explicit 6 GiB budget on a
+    /// 20 GiB-free card is preserved, instead of being zeroed by 16 GiB of unused trained-context KV.
+    #[test]
+    fn non_unified_budget_is_not_zeroed_by_unused_trained_context_host_kv() {
+        let mib = 1usize << 20;
+        let cfg = crate::nemochonk::memory::target_config(1_048_576);
+        let reserve = crate::nemochonk::memory::reserve_breakdown(&cfg, &crate::nemochonk::memory::ReserveOptions::default()).total;
+        assert!(reserve >= 13 * (1 << 30) && reserve <= 15 * (1 << 30), "reserve {} MiB", reserve / mib);
+        assert_eq!(capped_budget(6 << 30, 20 << 30, 0, reserve), 6 << 30);
+        // Old 1,048,576-row host accounting: host_kv 20 GiB + growth 1 GiB in place of the 5 GiB + 256 MiB cap.
+        let width = (2 * 256 + 128) * 4 * 8;
+        let old_host_kv = 1_048_576 * width;
+        let new_host_kv = crate::nemochonk::memory::DEVICE_SPARSE_MAX_CTX * width;
+        let old_reserve = reserve - new_host_kv - crate::nemochonk::memory::DEVICE_SPARSE_MAX_CTX * 256 * 4
+            + old_host_kv + 1_048_576 * 256 * 4;
+        assert!(old_reserve > 29 * (1 << 30));
+        assert_eq!(capped_budget(6 << 30, 20 << 30, 0, old_reserve), 0, "old accounting zeroed the discrete budget");
+    }
     /// Gemma 4, Kolibri and Raon have a measured reserve that grows with `--ctx` and the chunk; the architectures
     /// without one keep the budget `free - margin`, which no `--ctx` or chunk changes.
     #[test]

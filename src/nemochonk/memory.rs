@@ -115,12 +115,14 @@ pub fn device_kv_rows(cfg: &NemoConfig) -> usize {
     if cfg.n_ctx > DENSE_KV_ROWS && cfg.n_ctx <= DEVICE_SPARSE_MAX_CTX { cfg.n_ctx } else { DENSE_KV_ROWS }
 }
 
-/// Row limit for the host K/V/index cache: the configured (possibly trained) context. Host K/V
-/// append is enforced against this bound so the reserve's `host_kv` term matches what can
-/// actually be allocated, including the trained 1,048,576 context when `--ctx` is omitted
-/// (`device_kv_rows` stays dense there, but host attention can still grow to `n_ctx`).
+/// Row limit for the host K/V/index cache: the configured context capped at the supported
+/// sparse/indexer limit (`DEVICE_SPARSE_MAX_CTX`, 262,144 rows). Host cache capacity above that
+/// is unsupported and rejected at the append/allocation boundary rather than silently growing
+/// past the accounted `host_kv` reserve. The trained 1,048,576 context reported when `--ctx` is
+/// omitted therefore keeps the bounded 262,144-row host cache and its 5 GiB reserve instead of
+/// charging unused 1M capacity.
 pub fn host_kv_rows(cfg: &NemoConfig) -> usize {
-    cfg.n_ctx
+    cfg.n_ctx.min(DEVICE_SPARSE_MAX_CTX)
 }
 
 /// Whether appending `nt` rows at position `p0` stays within the accounted host K/V cache.
@@ -223,9 +225,11 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     // Per-chunk device streams (`xs`, `curs`, `routed`, `upd`) and conservative host staging vectors.
     let prefill_buffers = 24usize.saturating_mul(chunk).saturating_mul(cfg.n_embd)
         .saturating_add(16usize.saturating_mul(chunk).saturating_mul(cfg.n_embd));
-    // `open` allocates x, y (4 * SCRATCH floats each) and the 16 MiB staging scratch before the budget.
+    // `open` allocates x, y (4 * SCRATCH floats each), the 16 MiB staging scratch and the
+    // backend transfer staging ring (64 MiB Vulkan) before the budget.
     let device_scratch = 2usize.saturating_mul(4 * crate::deepseek::mat::dev::SCRATCH)
-        .saturating_add(crate::deepseek::mat::dev::STAGE);
+        .saturating_add(crate::deepseek::mat::dev::STAGE)
+        .saturating_add(UPLOAD_STAGING);
     let logits_head = 4usize.saturating_mul(cfg.n_vocab).saturating_add(4usize.saturating_mul(cfg.n_embd));
     let staging = 2usize.saturating_mul(opts.stage_mb).saturating_mul(MIB);
 
@@ -719,48 +723,62 @@ mod tests {
         // Omitted --ctx reports the trained 1,048,576 context; build_ndev takes the 2048-row dense path.
         assert_eq!(device_kv_rows(&target_config(1_048_576)), DENSE_KV_ROWS);
         assert_eq!(host_kv_rows(&target_config(180_000)), 180_000);
-        assert_eq!(host_kv_rows(&target_config(1_048_576)), 1_048_576);
-        // The configured context bounds every host append.
-        assert!(host_kv_append_fits(&target_config(1_048_576), 1_048_575, 1));
-        assert!(!host_kv_append_fits(&target_config(1_048_576), 1_048_576, 1));
+        // Omitted --ctx reports 1,048,576, but the host cache is bounded at the supported 262,144 rows.
+        assert_eq!(host_kv_rows(&target_config(1_048_576)), DEVICE_SPARSE_MAX_CTX);
+        // The configured context (capped at the sparse/indexer limit) bounds every host append.
+        assert!(host_kv_append_fits(&target_config(1_048_576), DEVICE_SPARSE_MAX_CTX - 1, 1));
+        assert!(!host_kv_append_fits(&target_config(1_048_576), DEVICE_SPARSE_MAX_CTX, 1));
+        assert!(!host_kv_append_fits(&target_config(1_048_576), 1_048_575, 2), "cap applies even to trained context");
         assert!(!host_kv_append_fits(&target_config(180_000), 180_000, 1));
         assert!(host_kv_append_fits(&target_config(180_000), 179_999, 1));
         assert!(!host_kv_append_fits(&target_config(180_000), usize::MAX, 1), "overflow fails closed");
     }
 
     #[test]
-    fn host_kv_accounting_covers_full_trained_context_and_growth_overhead() {
+    fn host_kv_accounting_is_capped_at_the_enforced_limit_and_covers_growth() {
         let width = (2 * 256 + 128) * 4 * 8; // one f32 row across all eight attention layers
         let cfg = target_config(1_048_576);
         let full = reserve_breakdown(&cfg, &ReserveOptions::default());
-        assert_eq!(full.host_kv, 1_048_576 * width);
-        assert_eq!(full.host_kv_growth, 1_048_576 * 256 * 4);
-        // The old 262,144 cap under-reserved by exactly 15 GiB at full trained context.
-        let old_cap = DEVICE_SPARSE_MAX_CTX * width;
-        assert_eq!(full.host_kv - old_cap, 15 * GIB);
+        assert_eq!(full.host_kv, DEVICE_SPARSE_MAX_CTX * width, "host K/V reserve is capped at 262,144 rows");
+        assert_eq!(full.host_kv_growth, DEVICE_SPARSE_MAX_CTX * 256 * 4);
+        // The cap is enforced: appending past it is rejected and reserve allocation refuses it.
+        assert!(!host_kv_append_fits(&cfg, DEVICE_SPARSE_MAX_CTX, 1));
+        let mut v: Vec<f32> = Vec::new();
+        assert!(reserve_host_kv_rows(&mut v, DEVICE_SPARSE_MAX_CTX + 1, 256, host_kv_rows(&cfg)).is_err());
+        // Omitted --ctx must not charge the trained 1M capacity: total stays near the bounded ~14 GiB
+        // working reserve instead of ~29.5 GiB (which hard-failed dense load / zeroed GPU budgets).
+        assert!(full.total >= 13 * GIB && full.total <= 15 * GIB, "reserve {} MiB", full.total >> 20);
         assert!(full.total > full.device_kv + full.host_kv + full.host_kv_growth + 5 * GIB);
-        // Host K/V reserve is monotonic in context and follows the enforced row limit.
+        // The old under-reserved 1M accounting would have been 20 GiB host K/V + 1 GiB growth; with
+        // the cap those terms are 5 GiB + 256 MiB, so the 1M and 262,144 reserves differ only by growth.
+        let capped = reserve_breakdown(&target_config(DEVICE_SPARSE_MAX_CTX), &ReserveOptions::default());
+        assert_eq!(full.host_kv, capped.host_kv);
+        assert_eq!(full.host_kv_growth, capped.host_kv_growth);
+        // Beyond the sparse window the device cache is dense and the over-limit sparse allowance applies.
+        assert_eq!(full.total, capped.total - capped.device_kv + full.device_kv + HOST_SPARSE_MAX);
+        // Host K/V reserve is monotonic in context up to the cap and follows the enforced row limit.
         let a = reserve_breakdown(&target_config(2048), &ReserveOptions::default());
         let b = reserve_breakdown(&target_config(180_000), &ReserveOptions::default());
-        assert!(a.host_kv < b.host_kv && b.host_kv < full.host_kv);
+        assert!(a.host_kv < b.host_kv && b.host_kv <= full.host_kv);
         assert_eq!(b.host_kv, 180_000 * width);
         assert_eq!(b.host_kv_growth, 180_000 * 256 * 4);
         // Target configured 180k: the device cache stays long, host cache matches the same rows.
         assert_eq!(b.device_kv, b.host_kv);
 
         // Capacity growth is geometric from a 4096-row floor and capped at the enforced limit.
-        assert_eq!(host_kv_capacity_rows(1, 180_000), HOST_KV_GROW_ROWS);
-        assert_eq!(host_kv_capacity_rows(2_048, 180_000), HOST_KV_GROW_ROWS);
-        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS, 180_000), 2 * HOST_KV_GROW_ROWS);
-        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS + 1, 180_000), 2 * (HOST_KV_GROW_ROWS + 1));
-        assert_eq!(host_kv_capacity_rows(170_000, 180_000), 180_000);
-        assert_eq!(host_kv_capacity_rows(179_000, 180_000), 180_000);
-        assert_eq!(host_kv_capacity_rows(180_000, 180_000), 180_000);
+        let max = host_kv_rows(&target_config(180_000));
+        assert_eq!(host_kv_capacity_rows(1, max), HOST_KV_GROW_ROWS);
+        assert_eq!(host_kv_capacity_rows(2_048, max), HOST_KV_GROW_ROWS);
+        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS, max), 2 * HOST_KV_GROW_ROWS);
+        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS + 1, max), 2 * (HOST_KV_GROW_ROWS + 1));
+        assert_eq!(host_kv_capacity_rows(170_000, max), 180_000);
+        assert_eq!(host_kv_capacity_rows(179_000, max), 180_000);
+        assert_eq!(host_kv_capacity_rows(180_000, max), 180_000);
         assert_eq!(host_kv_capacity_rows(1, DENSE_KV_ROWS), DENSE_KV_ROWS);
         // Logarithmic growth count: 180k needs far fewer than n/step reallocations.
         let mut rows = 1usize;
         let mut steps = 0;
-        while rows < 180_000 { rows = host_kv_capacity_rows(rows, 180_000); steps += 1; }
+        while rows < 180_000 { rows = host_kv_capacity_rows(rows, max); steps += 1; }
         assert!(steps <= 8, "geometric growth should take <=8 steps, took {steps}");
 
         // `reserve_host_kv_rows` uses bounded exact reservation and rejects rows past the limit.

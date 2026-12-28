@@ -971,6 +971,10 @@ impl<'a> NemoModel<'a> {
         let nd = self.ndev.as_ref().unwrap();
         for il in 0..self.layers.len() {
             if nd.layers[il].kv.is_none() { continue; }
+            // Drop the old host layer before downloading its replacement: keeping both whole-layer
+            // vectors alive during `kv_down` would exceed the single-vector growth transient that
+            // `host_kv_growth` reserves.
+            self.kv[il] = Kv::default();
             let (k, v, idx) = nd.kv_down(&d, il, self.dev_rows, self.attn_dims()).expect("nemochonk: read back a K/V cache");
             self.kv[il] = Kv { k, v, idx, sparse: None };
         }
@@ -1152,6 +1156,12 @@ impl<'a> NemoModel<'a> {
     ) -> anyhow::Result<Vec<f32>> {
         use crate::deepseek::mat::dev;
         self.open_gdev();
+        anyhow::ensure!(!self.gdev.is_empty() && self.ndev.is_some(),
+            "nemochonk: GPU device path required for prefill_with_taps (recurrent device state or all-device attention path unavailable)");
+        anyhow::ensure!(self.toks.len().saturating_add(toks.len()) <= memory::host_kv_rows(&self.cfg)
+            && self.toks.len().saturating_add(toks.len()) <= self.cfg.n_ctx,
+            "nemochonk: prefill_with_taps exceeds supported context ({} + {} tokens; host K/V limit {}, configured n_ctx {})",
+            self.toks.len(), toks.len(), memory::host_kv_rows(&self.cfg), self.cfg.n_ctx);
         let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).min(1024).max(1);
         let n = self.cfg.n_embd;
         let n_taps = tap_layers.len();
@@ -1224,7 +1234,12 @@ impl<'a> NemoModel<'a> {
         anyhow::ensure!(nt >= 1 && nt <= snap.cap, "verify_block: nt {nt} out of range 1..={}", snap.cap);
         let p0 = self.toks.len();
         anyhow::ensure!(p0 + nt <= self.cfg.n_ctx, "verify_block: ctx overflow ({p0} + {nt} > {})", self.cfg.n_ctx);
+        anyhow::ensure!(p0 + nt <= memory::host_kv_rows(&self.cfg),
+            "verify_block: host K/V row limit {} exceeded ({p0} + {nt}); host K/V above {} rows is unsupported",
+            memory::host_kv_rows(&self.cfg), memory::DEVICE_SPARSE_MAX_CTX);
         self.open_gdev();
+        anyhow::ensure!(!self.gdev.is_empty() && self.ndev.is_some(),
+            "nemochonk: GPU device path required for speculative verify");
         self.rec_to_device();
         self.toks.extend_from_slice(toks);
         let n = self.cfg.n_embd;
@@ -2372,7 +2387,8 @@ impl<'a> NemoModel<'a> {
         // in bounded row steps so Vec growth cannot double past the accounted cache.
         let host_rows = p0.saturating_add(nt);
         assert!(memory::host_kv_append_fits(cfg, p0, nt),
-            "nemochonk: host K/V cache row limit {} exceeded ({} + {})", memory::host_kv_rows(cfg), p0, nt);
+            "nemochonk: host K/V cache row limit {} exceeded ({} + {}); host K/V above {} rows is unsupported (configure --ctx <= {})",
+            memory::host_kv_rows(cfg), p0, nt, memory::DEVICE_SPARSE_MAX_CTX, memory::DEVICE_SPARSE_MAX_CTX);
         let max_rows = memory::host_kv_rows(cfg);
         memory::reserve_host_kv_rows(&mut kv.idx, host_rows, id, max_rows).expect("nemochonk: host K/V cache allocation");
         memory::reserve_host_kv_rows(&mut kv.k, host_rows, hd, max_rows).expect("nemochonk: host K/V cache allocation");
