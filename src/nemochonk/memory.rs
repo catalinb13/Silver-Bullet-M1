@@ -1030,6 +1030,17 @@ mod tests {
         assert_eq!((zero_calls, zero_sleeps.len()), (1, 0));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preload_gate_latches_after_exhausting_its_bounded_retry() {
+        // A reserve larger than any live MemAvailable forces a deterministic refusal on Linux.
+        let mut gate = PreloadGate::new(PressurePolicy::default(), usize::MAX / 2, 0, Duration::ZERO);
+        assert!(gate.check(0, 0).is_err());
+        assert!(gate.stopped().is_some(), "exhausted gate must latch so callers stop preloading");
+        assert!(gate.check(0, 0).is_err(), "latched gate refuses further preloads immediately");
+        assert!(gate.tracker().refusals() >= 1);
+    }
+
     #[test]
     fn adaptive_upload_chunk_shrinks_with_headroom_and_respects_bounds() {
         let gb = GIB;
