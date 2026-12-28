@@ -1,0 +1,106 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 512) in;
+#include "common.glsl"
+// NemoChonk attention, a chunk of queries: plain causal attention over keys 0 .. p0 + t (n = p0 + t + 1, n <= 2048).
+// Fast path (nh == 16, hd == 256, 16B aligned): grid [1, nt, 1], 16 warps share one 16-key f16 K/V tile in 16 KB
+// shared memory (16x less K/V memory traffic) with single-pass online softmax in registers.
+// Fallback path: grid [nh, nt, 1] reuses the same 16 KB shared array.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 o; uint p0; uint nh; uint hd; float scale; } p;
+float hf(uint16_t b) { return float(uint16BitsToFloat16(b)); }
+
+shared uint skv[4096];  // 16 KB: sk[16][64] uvec2 (0..2047) + sv[16][64] uvec2 (2048..4095) OR sc[2048] floats.
+shared float red[32];
+
+float fast_exp(float x) {
+    return x < -88.0 ? 0.0 : exp2(x * 1.4426950408889634);
+}
+float block_max(float v) {
+    for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o));
+    barrier();
+    if (LANE == 0) red[WARP] = v;
+    barrier();
+    float m = -3.0e38;
+    for (uint i = 0; i < NWARPS; i++) m = max(m, red[i]);
+    return m;
+}
+void main() {
+    uint hd = p.hd, t = gl_WorkGroupID.y, n = p.p0 + t + 1u;
+    uint tid = gl_LocalInvocationID.x, lane = LANE, warp = WARP;
+    if (p.nh == 16u && hd == 256u && ((uint64_t(p.q) | uint64_t(p.kc) | uint64_t(p.vc) | uint64_t(p.o)) & 15ul) == 0ul && gl_NumWorkGroups.x == 1u) {
+        V4 qv = V4(uint64_t(p.q)), ov = V4(uint64_t(p.o));
+        U32R kv = U32R(uint64_t(p.kc)), vv = U32R(uint64_t(p.vc));
+        uint qa4 = (t * 16u + warp) * 64u;
+        vec4 q0 = qv.v[qa4 + lane];
+        vec4 q1 = qv.v[qa4 + lane + 32u];
+        vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+        float m = -3.0e38, l = 0.0;
+        uint c = tid & 63u, r0 = tid >> 6u;
+        for (uint j0 = 0u; j0 < n; j0 += 16u) {
+            uint lim = min(16u, n - j0);
+            [[unroll]] for (uint q = 0u; q < 2u; q++) {
+                uint rr = r0 + q * 8u;
+                if (rr < lim) {
+                    uint wi = (j0 + rr) * 128u + c * 2u;
+                    uint k0w = kv.v[wi], k1w = kv.v[wi + 1u];
+                    uint v0w = vv.v[wi], v1w = vv.v[wi + 1u];
+                    uint ko = (rr * 64u + c) * 2u;
+                    skv[ko] = k0w;
+                    skv[ko + 1u] = k1w;
+                    uint vo = 2048u + ko;
+                    skv[vo] = v0w;
+                    skv[vo + 1u] = v1w;
+                }
+            }
+            barrier();
+            for (uint k = 0u; k < lim; k++) {
+                uint ko0 = (k * 64u + lane) * 2u;
+                uint ko1 = ko0 + 64u;
+                vec4 k0 = vec4(vec2(unpackFloat2x16(skv[ko0])), vec2(unpackFloat2x16(skv[ko0 + 1u])));
+                vec4 k1 = vec4(vec2(unpackFloat2x16(skv[ko1])), vec2(unpackFloat2x16(skv[ko1 + 1u])));
+                float s = warp_sum(dot(q0, k0) + dot(q1, k1)) * p.scale;
+                float m_new = max(m, s);
+                float alpha = (j0 == 0u && k == 0u) ? 0.0 : fast_exp(m - m_new);
+                float pr = fast_exp(s - m_new);
+                m = m_new;
+                l = fma(l, alpha, pr);
+                uint vo0 = 2048u + ko0;
+                uint vo1 = vo0 + 64u;
+                vec4 v0 = vec4(vec2(unpackFloat2x16(skv[vo0])), vec2(unpackFloat2x16(skv[vo0 + 1u])));
+                vec4 v1 = vec4(vec2(unpackFloat2x16(skv[vo1])), vec2(unpackFloat2x16(skv[vo1 + 1u])));
+                acc0 = fma(acc0, vec4(alpha), v0 * pr);
+                acc1 = fma(acc1, vec4(alpha), v1 * pr);
+            }
+            barrier();
+        }
+        float inv_l = fdiv(1.0, l);
+        ov.v[qa4 + lane] = acc0 * inv_l;
+        ov.v[qa4 + lane + 32u] = acc1 * inv_l;
+        return;
+    }
+    uint h = gl_WorkGroupID.x, qa = (t * p.nh + h) * hd, nw = NWARPS;
+    for (uint j = warp; j < n; j += nw) {
+        float s = 0.0;
+        for (uint e = lane; e < hd; e += 32) s += p.q.v[qa + e] * hf(p.kc.v[j * hd + e]);
+        s = warp_sum(s);
+        if (lane == 0) skv[j] = floatBitsToUint(s * p.scale);
+    }
+    barrier();
+    float m = -3.0e38;
+    for (uint j = tid; j < n; j += 512u) m = max(m, uintBitsToFloat(skv[j]));
+    m = block_max(m);
+    float z = 0.0;
+    for (uint j = tid; j < n; j += 512u) { float e = expf_(uintBitsToFloat(skv[j]) - m); skv[j] = floatBitsToUint(e); z += e; }
+    z = block_sum(z);
+    float inv_z = fdiv(1.0, z);
+    barrier();
+    for (uint j = tid; j < n; j += 512u) skv[j] = floatBitsToUint(uintBitsToFloat(skv[j]) * inv_z);
+    barrier();
+    for (uint d = tid; d < hd; d += 512u) {
+        float acc = 0.0;
+        for (uint j = 0; j < n; j++) acc += uintBitsToFloat(skv[j]) * hf(p.vc.v[j * hd + d]);
+        p.o.v[qa + d] = acc;
+    }
+}

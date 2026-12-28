@@ -626,7 +626,14 @@ impl<'a> NemoModel<'a> {
                 _ => true,
             });
         let rows = if long { cfg.n_ctx } else { nd::CTX };
-        let alloc = |width| d.parts[0].be.alloc(4 * rows * width).ok();
+        let f16_kv = long && std::env::var("STRATA_NEMO_F16_KV").as_deref() != Ok("0") && d.parts[0].be.nemo_f16_kv();
+        if f16_kv {
+            let attn = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
+            crate::detail!("nemochonk: f16 target K/V/index caches: {} layers x {} positions, {} MiB instead of {} MiB",
+                attn, rows, (attn * rows * (2*cfg.head_dim + cfg.idx_dim) * 2) >> 20, (attn * rows * (2*cfg.head_dim + cfg.idx_dim) * 4) >> 20);
+        }
+        let elem = if f16_kv { 2 } else { 4 };
+        let alloc = |width| d.parts[0].be.alloc(elem * rows * width).ok();
         // One reusable 64 MiB score tile plus selected indices for 1024 rows.
         let sparse_work = if long { Some(d.parts[0].be.alloc(72 << 20).ok()?) } else { None };
         let mut layers = vec![];
@@ -651,7 +658,7 @@ impl<'a> NemoModel<'a> {
             };
             layers.push(DevLayer { attn_norm: nd::upload(d, &l.attn_norm)?, attn_hc: nd::hc_buf(d, &l.hc_attn.read, &l.hc_attn.write, &l.hc_attn.mix)?, ffn, kv });
         }
-        Some(nd::NemoDev { sparse_work,
+        Some(nd::NemoDev { sparse_work, f16_kv,
             n, xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: nd::zeros(d, cfg.n_vocab)?,
@@ -1181,7 +1188,8 @@ impl<'a> NemoModel<'a> {
     ) -> Vec<f32> {
         use crate::deepseek::mat::dev;
         let lock = || dev::get().unwrap().lock().unwrap();
-        let sparse = p0 + nt > super::dev::CTX;
+        let f16_kv = self.ndev.as_ref().is_some_and(|nd| nd.f16_kv);
+        let sparse = p0 + nt > super::dev::CTX || std::env::var_os("STRATA_NEMO_FORCE_SPARSE").is_some();
         let dev_attn = (!sparse || (nt <= 1024 && p0 + nt <= self.cfg.n_ctx
             && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()))) && std::env::var_os("STRATA_NEMO_NO_DEV_ATTN").is_none()
             && self.cfg.head_dim <= 256 && self.cfg.idx_dim <= 256
@@ -1366,7 +1374,7 @@ impl<'a> NemoModel<'a> {
                         Some((idx_q, idx_w, kv.qw.addr(), kv.qb.addr(), nd.sparse_work.as_ref().unwrap().addr()))
                     } else { None };
                     if d.nemo_attn_chunk_dev([q, k, v, o, idx_k], index, kv.nw.addr(), kv.nb.addr(), kv.kc.addr(), kv.vc.addr(), kv.ic.addr(),
-                        curs_dev.addr(), upd_dev.addr(), p0, nt, dims.nh, dims.hd, dims.id, cfg.norm_eps).is_some()
+                        curs_dev.addr(), upd_dev.addr(), p0, nt, dims.nh, dims.hd, dims.id, cfg.norm_eps, f16_kv).is_some()
                     {
                         attn_on_dev = true;
                     }
@@ -1616,8 +1624,9 @@ impl<'a> NemoModel<'a> {
         let gpu_chunk = nt > 1 && !dump && !self.force_host && !self.gdev.is_empty() && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none();
         // Past the dense KV window only attention needs the sparse indexer.
         // Keep the recurrent layers, experts and residual streams on device.
-        if gpu_gdp && p0 >= super::dev::CTX && p0 < self.cfg.n_ctx
-            && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()) {
+        if gpu_gdp && (p0 >= super::dev::CTX || self.ndev.as_ref().is_some_and(|nd| nd.f16_kv)
+            || std::env::var_os("STRATA_NEMO_FORCE_SPARSE").is_some())
+            && p0 < self.cfg.n_ctx && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()) {
             self.rec_to_device();
             let mut emb = vec![0f32; n];
             self.embed_tok(toks[0], &mut emb);

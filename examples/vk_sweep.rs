@@ -363,6 +363,91 @@ fn main() {
             };
             check("attend_fast", o_fast_p);
             check("attend2", o_new_p);
+            if std::env::var_os("STRATA_SWEEP_F16").is_some() {
+                // Compare f32 and f16 cache kernels on identical f16-rounded values.
+                let (_, _, ks32, ks32_p) = ctx.alloc_host(4*n*128, None);
+                let (_, _, ks16, ks16_p) = ctx.alloc_host(2*n*128, None);
+                let mut seed = 0x9e3779b9u32;
+                for i in 0..n*128 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let v = half::f16::from_f32(seed as i32 as f32 / 2.15e9).to_f32();
+                    unsafe { *ks32_p.cast::<f32>().add(i) = v; *ks16_p.cast::<u16>().add(i) = half::f16::from_f32(v).to_bits(); }
+                }
+                let (_, _, os32, os32_p) = ctx.alloc_host(4*nt*n, None);
+                let (_, _, os16, os16_p) = ctx.alloc_host(4*nt*n, None);
+                let score_run = |name: &str, k: u64, scores: u64| {
+                    let mut pc = Vec::new();
+                    for &a in &[inputs[0], inputs[1], k, scores] { push_u64(&mut pc, a); }
+                    push_u32(&mut pc, nt as u32); push_u32(&mut pc, n as u32); push_f32(&mut pc, 512f32.sqrt().recip());
+                    let pipe = ctx.load_pipe(&format!("src/vulkan/spv/{name}.spv"), &[]);
+                    let dt = ctx.run_timed(pipe, &pc, n.div_ceil(32) as u32, nt.div_ceil(24) as u32, 3, 3);
+                    println!("{name} f16-check: {:.1} us", dt * 1e6);
+                    unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+                };
+                score_run("nemo_scores_tile_q24", ks32, os32);
+                score_run("nemo_scores_tile_q24_f16", ks16, os16);
+                let a32 = unsafe { std::slice::from_raw_parts(os32_p.cast::<u32>(), nt*n) };
+                let a16 = unsafe { std::slice::from_raw_parts(os16_p.cast::<u32>(), nt*n) };
+                let mut diff = 0usize;
+                for i in 0..nt*n { if a32[i] != a16[i] { diff += 1; } }
+                println!("scores f16 vs f32: {diff} differing words");
+                assert_eq!(diff, 0, "f16 scores differ");
+                // Attend on identical f16-rounded K/V.
+                let (_, _, qf, qf_p) = ctx.alloc_host(4*nt*4096, None);
+                let (_, _, k32, k32_p) = ctx.alloc_host(4*n*256, None);
+                let (_, _, v32, v32_p) = ctx.alloc_host(4*n*256, None);
+                let (_, _, k16, k16_p) = ctx.alloc_host(2*n*256, None);
+                let (_, _, v16, v16_p) = ctx.alloc_host(2*n*256, None);
+                let mut seed = 0x1234567u32;
+                for i in 0..nt*4096 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    unsafe { *qf_p.cast::<f32>().add(i) = seed as i32 as f32 / 2.15e9; }
+                }
+                for i in 0..n*256 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let x = half::f16::from_f32(seed as i32 as f32 / 2.15e9).to_f32();
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let y = half::f16::from_f32(seed as i32 as f32 / 2.15e9).to_f32();
+                    unsafe {
+                        *k32_p.cast::<f32>().add(i) = x; *v32_p.cast::<f32>().add(i) = y;
+                        *k16_p.cast::<u16>().add(i) = half::f16::from_f32(x).to_bits();
+                        *v16_p.cast::<u16>().add(i) = half::f16::from_f32(y).to_bits();
+                    }
+                }
+                let (subgroup_size, max_smem) = {
+                    let mut props6 = vk::PhysicalDeviceVulkan11Properties::default();
+                    let mut devp = vk::PhysicalDeviceProperties2::default().push_next(&mut props6);
+                    unsafe { ctx.instance.get_physical_device_properties2(ctx.pd, &mut devp); }
+                    let smem = devp.properties.limits.max_compute_shared_memory_size;
+                    drop(devp);
+                    (props6.subgroup_size, smem)
+                };
+                let (_, _, oa32, oa32_p) = ctx.alloc_host(4*nt*4096, None);
+                let (_, _, oa16, oa16_p) = ctx.alloc_host(4*nt*4096, None);
+                let two_head = subgroup_size == 32 && nt >= 7 && max_smem >= 32768;
+                let (ka, va, name32, name16, gx) = if two_head {
+                    (k32, v32, "nemo_attend2", "nemo_attend2_f16", 8)
+                } else { (k32, v32, "nemo_attend_fast", "nemo_attend_fast_f16", 16) };
+                let _ = (ka, va);
+                let att = |name: &str, k: u64, v: u64, out: u64| {
+                    let mut pc = Vec::new();
+                    for &a in &[qf, k, v, ids, out] { push_u64(&mut pc, a); }
+                    push_u32(&mut pc, (n - nt) as u32); push_u32(&mut pc, 16); push_f32(&mut pc, 1.0/16.0);
+                    let pipe = ctx.load_pipe(&format!("src/vulkan/spv/{name}.spv"), &[]);
+                    let dt = ctx.run_timed(pipe, &pc, gx as u32, nt as u32, 2, 3);
+                    println!("{name} f16-check: {:.1} us", dt * 1e6);
+                    unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+                };
+                att(name32, k32, v32, oa32);
+                att(name16, k16, v16, oa16);
+                let b32 = unsafe { std::slice::from_raw_parts(oa32_p.cast::<f32>(), nt*4096) };
+                let b16 = unsafe { std::slice::from_raw_parts(oa16_p.cast::<f32>(), nt*4096) };
+                let mut bad = 0usize; let mut max_abs = 0f32;
+                for (&a, &b) in b32.iter().zip(b16) { if a.to_bits()!=b.to_bits() { bad+=1; } max_abs = max_abs.max((a-b).abs()); }
+                println!("attend f16 vs f32: {bad} differing floats, max abs {max_abs:e}");
+                assert!(max_abs < 1e-6, "f16 attend differs: {max_abs}");
+                let _ = (qf_p, k32_p, v32_p, k16_p, v16_p, oa32_p, oa16_p, ks32_p, ks16_p, os32, os16);
+            }
         }
         "nemo-attn" => {
             // nemo-attn target|draft start nt window(0=full) iters spv:groups_x ...

@@ -1,0 +1,25 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// One logical warp per causal key. Convert floats to monotonically increasing unsigned keys.
+layout(push_constant) uniform P { F32 q; F32 w; U16 k; U32 scores; uint nt; uint nk; float scale; } p;
+float hf(uint16_t b) { return float(uint16BitsToFloat16(b)); }
+
+void main() {
+    uint t = gl_WorkGroupID.y, j = gl_WorkGroupID.x * 8 + WARP;
+    if (j > p.nk - p.nt + t) return;
+    // Each lane owns the same four key coordinates across all index heads.
+    // Keep head accumulation and the 32-lane butterfly in their original order.
+    uint k = j * 128 + LANE;
+    vec4 keys = vec4(hf(p.k.v[k]), hf(p.k.v[k+32]), hf(p.k.v[k+64]), hf(p.k.v[k+96]));
+    float sum = 0.0;
+    [[unroll]] for (uint h = 0; h < 4; ++h) {
+        uint q = (t*4+h)*128 + LANE;
+        float s = 0.0;
+        [[unroll]] for (uint i = 0; i < 4; i++) s = fma(p.q.v[q + 32*i], keys[i], s);
+        sum += max(0.0, warp_sum(s)) * p.w.v[t*4+h] * p.scale;
+    }
+    uint u = floatBitsToUint(sum);
+    if (LANE == 0) p.scores.v[t*p.nk+j] = u ^ (u >> 31 != 0 ? 0xffffffffu : 0x80000000u);
+}

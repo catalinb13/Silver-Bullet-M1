@@ -301,15 +301,24 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_pair256", include_bytes!("spv/nemo_pair256.spv")),
     ("nemo_index_norm", include_bytes!("spv/nemo_index_norm.spv")),
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
+    ("nemo_kv_f16", include_bytes!("spv/nemo_kv_f16.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
+    ("nemo_attn_f16", include_bytes!("spv/nemo_attn_f16.spv")),
+    ("nemo_attn_chunk_f16", include_bytes!("spv/nemo_attn_chunk_f16.spv")),
+    ("nemo_scores_tile_f16", include_bytes!("spv/nemo_scores_tile_f16.spv")),
+    ("nemo_scores_tile_q24_f16", include_bytes!("spv/nemo_scores_tile_q24_f16.spv")),
+    ("nemo_scores_f16", include_bytes!("spv/nemo_scores_f16.spv")),
     ("nemo_scores_tile", include_bytes!("spv/nemo_scores_tile.spv")),
     ("nemo_scores_tile_q24", include_bytes!("spv/nemo_scores_tile_q24.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
     ("nemo_select_wide", include_bytes!("spv/nemo_select_wide.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
+    ("nemo_attend_f16", include_bytes!("spv/nemo_attend_f16.spv")),
     ("nemo_attend_fast", include_bytes!("spv/nemo_attend_fast.spv")),
+    ("nemo_attend_fast_f16", include_bytes!("spv/nemo_attend_fast_f16.spv")),
     ("nemo_attend2", include_bytes!("spv/nemo_attend2.spv")),
+    ("nemo_attend2_f16", include_bytes!("spv/nemo_attend2_f16.spv")),
     ("nemo_attn_rows", include_bytes!("spv/nemo_attn_rows.spv")),
     ("dflash_attn_rows", include_bytes!("spv/dflash_attn_rows.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
@@ -3359,6 +3368,46 @@ impl Backend for Vk {
             return self.run("nemo_attend2", &[], [nh / 2, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
         }
         self.run("nemo_attend_fast", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
+    }
+    fn nemo_f16_kv(&self) -> bool { true }
+    fn nemo_kv_f16(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256, "nemo_kv_f16: indexer width {id} is over 256");
+        self.run("nemo_kv_f16", &[], [1, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
+    }
+    fn nemo_kv_batch_f16(&self, k: u64, v: u64, ik: u64, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64, pos: usize, nt: usize, hd: usize, id: usize, eps: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(id <= 256, "nemo_kv_batch_f16: indexer width {id} is over 256");
+        if nt == 0 { return Ok(()); }
+        self.run("nemo_kv_f16", &[], [nt, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
+    }
+    fn nemo_select_f16(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        let qtiles = std::env::var("STRATA_VK_NEMO_SCORE_TILE_Q").as_deref() != Ok("0");
+        let (shader, grid) = if self.0.nemo_score_tile && (q | k) & 15 == 0 {
+            if qtiles { ("nemo_scores_tile_q24_f16", [nk.div_ceil(32), nt.div_ceil(24), 1]) }
+            else { ("nemo_scores_tile_f16", [nk.div_ceil(32), nt.div_ceil(4), 1]) }
+        } else {
+            ("nemo_scores_f16", [nk.div_ceil(8), nt, 1])
+        };
+        self.run(shader, &[], grid, &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
+        let select = if self.0.nemo_wide { "nemo_select_wide" } else { "nemo_select" };
+        self.run(select, &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
+    }
+    fn nemo_attend_f16(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        if std::env::var("STRATA_VK_NEMO_ATTEND_OPT").as_deref() == Ok("0") {
+            return self.run("nemo_attend_f16", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
+        }
+        if nh % 2 == 0 && nt >= 7 && self.0.smem_limit >= 32768 {
+            return self.run("nemo_attend2_f16", &[], [nh / 2, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
+        }
+        self.run("nemo_attend_fast_f16", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
+    }
+    fn nemo_attn_f16(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn_f16: {n} keys of {hd} are over the kernel's limits");
+        self.run("nemo_attn_f16", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
+    }
+    fn nemo_attn_chunk_f16(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk_f16: {} keys of {hd} are over the kernel's limits", p0 + nt);
+        let gx = if nh == 16 && hd == 256 && ((q | kc | vc | o) & 15) == 0 { 1 } else { nh };
+        self.run("nemo_attn_chunk_f16", &[], [gx, nt, 1], &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale])
     }
 
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {

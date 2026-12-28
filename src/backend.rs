@@ -822,6 +822,32 @@ pub trait Backend: Send {
     fn nemo_attn_chunk(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _p0: usize, _nt: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_attn_chunk not implemented", self.name())
     }
+    /// Whether the f16 NemoChonk target K/V/index cache layout is available.
+    fn nemo_f16_kv(&self) -> bool { false }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv_f16(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv_f16 not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv_batch_f16(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _nt: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv_batch_f16 not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_select_f16(&self, _q: u64, _w: u64, _k: u64, _scratch: u64, _ids: u64, _nt: usize, _nk: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_select_f16 unavailable", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attend_f16(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_attend_f16 unavailable", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn_f16(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _n: usize, _hd: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_attn_f16 not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn_chunk_f16(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _p0: usize, _nt: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_attn_chunk_f16 not implemented", self.name())
+    }
     /// Nemo prompt experts with the CPU Q8_K reduction order. Each tile holds a weight
     /// address, a first output row and a count of up to four input rows.
     fn nemo_iq(&self, _ty: GgmlType, _tiles: u64, _ntiles: usize, _ids: u64, _x: u64, _q: u64,

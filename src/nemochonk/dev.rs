@@ -22,6 +22,8 @@ pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Op
 
 pub(super) struct NemoDev {
     pub sparse_work: Option<Buf>,
+    /// Target K/V/index caches are stored as f16 values (long contexts).
+    pub f16_kv: bool,
     pub n: usize,
     pub xs: Buf,
     pub cur: Buf,
@@ -174,8 +176,13 @@ impl NemoDev {
                 b.gemv(&ts[2], cur, Self::a(&self.v)).ok()?;
                 b.gemv(&ts[3], cur, Self::a(&self.ik)).ok()?;
             }
-            b.nemo_kv(Self::a(&self.k), Self::a(&self.v), Self::a(&self.ik), Self::a(&kv.nw), Self::a(&kv.nb), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&kv.ic), pos, hd, id, norm_eps).ok()?;
-            b.nemo_attn(Self::a(&self.q), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&self.att), pos + 1, hd, nh, 1.0 / (hd as f32).sqrt()).ok()?;
+            if self.f16_kv {
+                b.nemo_kv_f16(Self::a(&self.k), Self::a(&self.v), Self::a(&self.ik), Self::a(&kv.nw), Self::a(&kv.nb), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&kv.ic), pos, hd, id, norm_eps).ok()?;
+                b.nemo_attn_f16(Self::a(&self.q), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&self.att), pos + 1, hd, nh, 1.0 / (hd as f32).sqrt()).ok()?;
+            } else {
+                b.nemo_kv(Self::a(&self.k), Self::a(&self.v), Self::a(&self.ik), Self::a(&kv.nw), Self::a(&kv.nb), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&kv.ic), pos, hd, id, norm_eps).ok()?;
+                b.nemo_attn(Self::a(&self.q), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&self.att), pos + 1, hd, nh, 1.0 / (hd as f32).sqrt()).ok()?;
+            }
             b.gemv(&ts[4], Self::a(&self.att), Self::a(&self.upd)).ok()
         })?;
         drop(owned);
@@ -288,17 +295,34 @@ impl NemoDev {
 
     /// Rows `0..rows` of layer `il`'s caches: K, V, indexer keys.
     pub fn kv_down(&self, d: &Dev, il: usize, rows: usize, dims: AttnDims) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        use half::f16;
         let kv = self.layers[il].kv.as_ref()?;
         crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
         let b = be(d);
-        Some((b.get(&kv.kc, 0, rows * dims.hd).ok()?, b.get(&kv.vc, 0, rows * dims.hd).ok()?, b.get(&kv.ic, 0, rows * dims.id).ok()?))
+        if self.f16_kv {
+            let f = |v: Vec<u16>| v.into_iter().map(|u| f16::from_bits(u).to_f32()).collect::<Vec<f32>>();
+            Some((f(b.get::<u16>(&kv.kc, 0, rows * dims.hd).ok()?), f(b.get::<u16>(&kv.vc, 0, rows * dims.hd).ok()?),
+                  f(b.get::<u16>(&kv.ic, 0, rows * dims.id).ok()?)))
+        } else {
+            Some((b.get(&kv.kc, 0, rows * dims.hd).ok()?, b.get(&kv.vc, 0, rows * dims.hd).ok()?, b.get(&kv.ic, 0, rows * dims.id).ok()?))
+        }
     }
 
     /// Replace layer `il`'s caches with the host's rows.
     pub fn kv_up(&self, d: &Dev, il: usize, k: &[f32], v: &[f32], idx: &[f32]) -> Option<()> {
+        use half::f16;
         let kv = self.layers[il].kv.as_ref()?;
         let b = be(d);
-        if !k.is_empty() { b.put(k, &kv.kc, 0).ok()?; b.put(v, &kv.vc, 0).ok()?; b.put(idx, &kv.ic, 0).ok()?; }
+        if !k.is_empty() {
+            if self.f16_kv {
+                let p = |xs: &[f32]| xs.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
+                b.put(&p(k), &kv.kc, 0).ok()?;
+                b.put(&p(v), &kv.vc, 0).ok()?;
+                b.put(&p(idx), &kv.ic, 0).ok()?;
+            } else {
+                b.put(k, &kv.kc, 0).ok()?; b.put(v, &kv.vc, 0).ok()?; b.put(idx, &kv.ic, 0).ok()?;
+            }
+        }
         Some(())
     }
 }

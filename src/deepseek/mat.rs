@@ -3367,7 +3367,7 @@ pub(crate) mod dev {
         /// output projection `o` into `y`. Zero host copies.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_attn_chunk_dev(&self, ms: [&Mat; 5], index: Option<(&Mat, &Mat, u64, u64, u64)>, nw: u64, nb: u64, kc: u64, vc: u64, ic: u64,
-                                   x: u64, y: u64, p0: usize, nt: usize, nh: usize, hd: usize, id: usize, norm_eps: f32) -> Option<()> {
+                                   x: u64, y: u64, p0: usize, nt: usize, nh: usize, hd: usize, id: usize, norm_eps: f32, f16_kv: bool) -> Option<()> {
             let p = self.parts.first()?;
             let [q, k, v, o, idx_k] = ms;
             let all = [*q, *k, *v, *idx_k, *o];
@@ -3404,7 +3404,8 @@ pub(crate) mod dev {
                     Ok(())
                 }).ok()?;
             }
-            be.nemo_kv_batch(ka, va, ika, nw, nb, kc, vc, ic, p0, nt, hd, id, norm_eps).ok()?;
+            if f16_kv { be.nemo_kv_batch_f16(ka, va, ika, nw, nb, kc, vc, ic, p0, nt, hd, id, norm_eps).ok()?; }
+            else { be.nemo_kv_batch(ka, va, ika, nw, nb, kc, vc, ic, p0, nt, hd, id, norm_eps).ok()?; }
             if let Some((iq, iw, qw, qb, scores)) = index {
                 let (_keep, mats) = self.tensors(p, &[&[*iq, *iw][..]])?;
                 let norm = base + 4 * off;
@@ -3425,11 +3426,20 @@ pub(crate) mod dev {
                 for lo in (0..nt).step_by(tile) {
                     let len = tile.min(nt - lo);
                     let row = |width: usize| (4 * lo * width) as u64;
-                    be.nemo_select(query + row(512), weight + row(4), ic, scores, ids,
-                        len, p0 + lo + len, 1.0 / 512f32.sqrt()).ok()?;
-                    be.nemo_attend(qa + row(4096), kc, vc, ids, atta + row(4096),
-                        p0 + lo, len, 16, 1.0 / 16.0).ok()?;
+                    if f16_kv {
+                        be.nemo_select_f16(query + row(512), weight + row(4), ic, scores, ids,
+                            len, p0 + lo + len, 1.0 / 512f32.sqrt()).ok()?;
+                        be.nemo_attend_f16(qa + row(4096), kc, vc, ids, atta + row(4096),
+                            p0 + lo, len, 16, 1.0 / 16.0).ok()?;
+                    } else {
+                        be.nemo_select(query + row(512), weight + row(4), ic, scores, ids,
+                            len, p0 + lo + len, 1.0 / 512f32.sqrt()).ok()?;
+                        be.nemo_attend(qa + row(4096), kc, vc, ids, atta + row(4096),
+                            p0 + lo, len, 16, 1.0 / 16.0).ok()?;
+                    }
                 }
+            } else if f16_kv {
+                be.nemo_attn_chunk_f16(qa, kc, vc, atta, p0, nt, nh, hd, 1.0 / (hd as f32).sqrt()).ok()?;
             } else {
                 be.nemo_attn_chunk(qa, kc, vc, atta, p0, nt, nh, hd, 1.0 / (hd as f32).sqrt()).ok()?;
             }
