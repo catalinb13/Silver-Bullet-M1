@@ -177,6 +177,9 @@ pub struct NemoModel<'a> {
     on_device: bool,
     /// The streams, norms and caches of the all-device decode (`dev.rs`); None when an attention layer or the head is not in VRAM.
     ndev: Option<super::dev::NemoDev>,
+    /// Off-budget reserve remaining after the device K/V path allocated by `build_ndev`, used by
+    /// later device-buffer admissions (verify snapshots). Initialized to the full model reserve.
+    reserved_left: usize,
     /// The K/V and indexer caches are current on the device (rows `0..dev_rows`) instead of in `kv`.
     kv_dev: bool,
     dev_rows: usize,
@@ -733,6 +736,7 @@ impl<'a> NemoModel<'a> {
             gdev: vec![],
             on_device: false,
             ndev: None,
+            reserved_left: reserve,
             kv_dev: false,
             dev_rows: 0,
             force_host: false,
@@ -867,31 +871,31 @@ impl<'a> NemoModel<'a> {
         }
         self.gdev = out;
         // The attention and residual stream kernels are still Vulkan-only.
-        if !cuda { self.ndev = self.build_ndev(&d); }
+        if !cuda && let Some((nd, reserve_left)) = self.build_ndev(&d) {
+            self.ndev = Some(nd);
+            self.reserved_left = reserve_left;
+        }
     }
 
     /// The device streams, norms and caches of the all-device decode; None unless every attention layer's matrices and the
-    /// output head are in VRAM.
-    fn build_ndev(&self, d: &crate::deepseek::mat::dev::Dev) -> Option<super::dev::NemoDev> {
+    /// output head are in VRAM and the planned device K/V path is safely admitted (else host fallback).
+    fn build_ndev(&self, d: &crate::deepseek::mat::dev::Dev) -> Option<(super::dev::NemoDev, usize)> {
         use super::dev::{self as nd, DevFfn, DevKv, DevLayer};
         if std::env::var_os("STRATA_NEMO_NODEV").is_some() { return None; }
         let cfg = &self.cfg;
         let n = cfg.n_embd;
         let ok = |m: &Mat| m.gpu.is_some() && m.gpu != Some(crate::deepseek::mat::dev::STAGED);
         if !ok(&self.out_w) { return None; }
-        // Re-read live memory/pressure before the long target K/V caches, sparse workspace and
-        // decode buffers are allocated. This is advisory only: required device paths (bounded
-        // slices, run-nemochonk) must not fail because of ambient background pressure; zero-copy
-        // pinning remains the fail-closed admission point. Keep the warning in verbose logs.
+        // Decide and admit the device K/V path from live memory/pressure/swap telemetry. If the
+        // long sparse cache is refused, try the supported dense 2048-row fallback; if even that
+        // is refused, return None so the caller uses the host path instead of overcommitting.
         let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(memory::DEFAULT_CHUNK).max(1);
-        let reserve = memory::reserve_bytes(cfg, chunk);
+        let breakdown = memory::reserve_breakdown(cfg, &memory::ReserveOptions::from_env(chunk));
+        let policy = memory::PressurePolicy::from_env();
         let pinned = self._host_maps.iter().map(|m| m.len()).sum::<usize>();
-        if let Err(e) = memory::runtime_admission_ok(&memory::PressurePolicy::from_env(), pinned, reserve, 0) {
-            crate::detail!("nemochonk: device KV/sparse admission warning: {e} (reserve {} MiB, pinned mapped {} MiB); continuing", reserve >> 20, pinned >> 20);
-        }
         // Allocate only one copy of the long cache. No zero fill is needed:
         // every causal row is written before it can be selected.
-        let long = fast() && cfg.n_ctx > nd::CTX && cfg.n_ctx <= 262144
+        let long_requested = fast() && cfg.n_ctx > nd::CTX && cfg.n_ctx <= 262144
             && (cfg.idx_heads, cfg.idx_dim, cfg.idx_top_k, cfg.n_head, cfg.head_dim) == (4,128,2048,16,256)
             && std::env::var("STRATA_NEMO_DEVICE_SPARSE").as_deref() != Ok("0")
             && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
@@ -900,7 +904,21 @@ impl<'a> NemoModel<'a> {
                 Mixer::Attn { idx_q, idx_w, .. } => [idx_q, idx_w].iter().all(|m| ok(m) && d.part_of(m) == Some(0)),
                 _ => true,
             });
-        let rows = if long { cfg.n_ctx } else { nd::CTX };
+        let plan = match memory::plan_device_path(cfg, &breakdown, long_requested, |reserve| {
+            memory::runtime_admission_ok(&policy, pinned, reserve, 0)
+        }) {
+            Ok(plan) => plan,
+            Err(e) => {
+                crate::detail!("nemochonk: device K/V/sparse allocation refused: {e} (reserve {} MiB, pinned mapped {} MiB); using host path instead", breakdown.total >> 20, pinned >> 20);
+                return None;
+            }
+        };
+        if plan.dense_fallback {
+            crate::detail!("nemochonk: dense device K/V fallback after long sparse admission refusal ({} rows, reserve {} MiB)", plan.rows, plan.reserve >> 20);
+        }
+        let long = plan.device_sparse;
+        let rows = plan.rows;
+        let reserve_left = plan.reserve.saturating_sub(plan.consumed);
         let f16_kv = long && std::env::var("STRATA_NEMO_F16_KV").as_deref() != Ok("0") && d.parts[0].be.nemo_f16_kv();
         if f16_kv {
             let attn = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
@@ -933,12 +951,12 @@ impl<'a> NemoModel<'a> {
             };
             layers.push(DevLayer { attn_norm: nd::upload(d, &l.attn_norm)?, attn_hc: nd::hc_buf(d, &l.hc_attn.read, &l.hc_attn.write, &l.hc_attn.mix)?, ffn, kv });
         }
-        Some(nd::NemoDev { sparse_work, f16_kv,
+        Some((nd::NemoDev { sparse_work, f16_kv,
             n, xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: nd::zeros(d, cfg.n_vocab)?,
             head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, layers,
-        })
+        }, reserve_left))
     }
 
     fn attn_dims(&self) -> super::dev::AttnDims {
@@ -1078,11 +1096,12 @@ impl<'a> NemoModel<'a> {
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         let ch = h * (dk + r * (dk + dv));
         let state_len = h * dv * dk;
-        let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(memory::DEFAULT_CHUNK).max(1);
-        let reserve = memory::reserve_bytes(cfg, chunk);
+        // The device K/V path already consumed its share of the reserve; require the remainder
+        // to stay available and fail explicitly rather than allocating verify buffers under pressure.
+        let reserve = self.reserved_left;
         let pinned = self._host_maps.iter().map(|m| m.len()).sum::<usize>();
         if let Err(e) = memory::runtime_admission_ok(&memory::PressurePolicy::from_env(), pinned, reserve, 0) {
-            crate::detail!("nemochonk: verify snapshot admission warning: {e} (reserve {} MiB, pinned mapped {} MiB); continuing", reserve >> 20, pinned >> 20);
+            anyhow::bail!("nemochonk: verify snapshot allocation refused by memory admission: {e} (remaining reserve {} MiB, pinned mapped {} MiB)", reserve >> 20, pinned >> 20);
         }
         let d_arc = dev::get().unwrap();
         let d = d_arc.lock().unwrap();

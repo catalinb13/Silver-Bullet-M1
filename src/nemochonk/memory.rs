@@ -221,6 +221,62 @@ fn reserve_verify_snap(cfg: &NemoConfig, max_nt: usize, ch: usize, state_len: us
         .into_iter().fold(0usize, usize::saturating_add)
 }
 
+/// Device path selected for `build_ndev`: either the configured long sparse cache or a dense
+/// fallback. `reserve` is the path-adjusted reserve and `consumed` the reserve terms the
+/// allocations for this path cover, so later (verify snapshot) checks start from `reserve - consumed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevicePathPlan {
+    pub rows: usize,
+    pub device_sparse: bool,
+    pub reserve: usize,
+    pub consumed: usize,
+    pub dense_fallback: bool,
+}
+
+/// Path-adjusted reserve and consumed terms for a device K/V allocation (`rows`, optional sparse
+/// workspace). Starts from the configured reserve, replacing its worst-case device K/V term with
+/// this path's rows and dropping the sparse-workspace term when the dense path is planned.
+fn planned_device_path(cfg: &NemoConfig, breakdown: &ReserveBreakdown, rows: usize, device_sparse: bool) -> (usize, usize) {
+    let kv = kv_cache_bytes(cfg, rows);
+    // For cfg contexts beyond the sparse indexer limit the host-sparse allowance stays reserved.
+    let keep_sparse = if device_sparse || cfg.n_ctx > DEVICE_SPARSE_MAX_CTX { breakdown.sparse_work } else { 0 };
+    let reserve = breakdown.total
+        .saturating_sub(breakdown.device_kv).saturating_add(kv)
+        .saturating_sub(breakdown.sparse_work).saturating_add(keep_sparse);
+    (reserve, kv.saturating_add(keep_sparse))
+}
+
+/// Choose the long sparse device K/V path when admitted, else try the supported dense 2048-row
+/// fallback; `None`/Err when even that cannot be safely admitted. Pure decision so the fallback
+/// transition is unit-testable without live telemetry.
+pub fn plan_device_path(
+    cfg: &NemoConfig,
+    breakdown: &ReserveBreakdown,
+    long_requested: bool,
+    mut admit: impl FnMut(usize) -> Result<(), AdmissionFailure>,
+) -> Result<DevicePathPlan, AdmissionFailure> {
+    let plan = |rows: usize, sparse: bool, dense_fallback: bool| {
+        let (reserve, consumed) = planned_device_path(cfg, breakdown, rows, sparse);
+        (DevicePathPlan { rows, device_sparse: sparse, reserve, consumed, dense_fallback }, reserve)
+    };
+    if long_requested {
+        let (p, reserve) = plan(cfg.n_ctx, true, false);
+        match admit(reserve) {
+            Ok(()) => return Ok(p),
+            Err(first) => {
+                let (fallback, reserve) = plan(DENSE_KV_ROWS, false, true);
+                return match admit(reserve) {
+                    Ok(()) => Ok(fallback),
+                    Err(_) => Err(first),
+                };
+            }
+        }
+    }
+    let (p, reserve) = plan(DENSE_KV_ROWS, false, false);
+    admit(reserve)?;
+    Ok(p)
+}
+
 /// Default reserve in bytes for the configured model and chunk.
 pub fn reserve_bytes(cfg: &NemoConfig, chunk: usize) -> usize {
     reserve_breakdown(cfg, &ReserveOptions::from_env(chunk)).total
@@ -729,6 +785,65 @@ mod tests {
         });
         assert_eq!((bad.some_avg10_max, bad.full_avg10_max), (5.0, 2.0));
         assert_eq!(bad.swap_delta_max, 32 * MIB);
+    }
+
+    #[test]
+    fn device_path_falls_back_to_dense_when_long_sparse_is_refused() {
+        let cfg = target_config(180_000);
+        let breakdown = reserve_breakdown(&cfg, &ReserveOptions::default());
+        let width_bytes = (2 * 256 + 128) * 4 * 8; // f32 rows across attention layers
+        let long_kv = 180_000 * width_bytes;
+        let dense_kv = DENSE_KV_ROWS * width_bytes;
+
+        // Long path admitted: keeps the configured long K/V and sparse workspace reserve.
+        let long = plan_device_path(&cfg, &breakdown, true, |_| Ok(())).unwrap();
+        assert!(!long.dense_fallback && long.device_sparse && long.rows == 180_000);
+        assert_eq!(long.reserve, breakdown.total);
+        assert_eq!(long.consumed, long_kv + breakdown.sparse_work);
+        assert_eq!(long.reserve - long.consumed, breakdown.total - long_kv - breakdown.sparse_work);
+
+        // Long path refused, dense fallback admitted: shrinks K/V and drops device sparse work.
+        let mut calls = 0;
+        let dense = plan_device_path(&cfg, &breakdown, true, |reserve| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(reserve, breakdown.total);
+                Err(AdmissionFailure::PressureSome(6.0))
+            } else {
+                assert_eq!(reserve, breakdown.total - long_kv + dense_kv - breakdown.sparse_work);
+                Ok(())
+            }
+        }).unwrap();
+        assert!(dense.dense_fallback && !dense.device_sparse && dense.rows == DENSE_KV_ROWS);
+        assert_eq!(dense.consumed, dense_kv);
+        assert_eq!(dense.reserve, breakdown.total - long_kv + dense_kv - breakdown.sparse_work);
+        assert!(dense.reserve < long.reserve);
+
+        // Both paths refused: caller must fall back to the host path rather than allocate.
+        let both = plan_device_path(&cfg, &breakdown, true, |_| Err(AdmissionFailure::Headroom {
+            available: 0, pinned: 0, reserve: 1, need: 0,
+        }));
+        assert!(both.is_err());
+
+        // No long path requested: only one dense admission check, never a "fallback" transition.
+        let mut dense_calls = 0;
+        let mut seen = 0usize;
+        let dense_only = plan_device_path(&cfg, &breakdown, false, |reserve| {
+            dense_calls += 1;
+            seen = reserve;
+            Ok(())
+        }).unwrap();
+        assert_eq!(dense_calls, 1);
+        assert_eq!(seen, breakdown.total - long_kv + dense_kv - breakdown.sparse_work);
+        assert_eq!(dense_only.rows, DENSE_KV_ROWS);
+        assert!(!dense_only.dense_fallback && !dense_only.device_sparse);
+
+        // Trained context beyond the sparse window already plans the dense device path; its host-sparse term stays.
+        let trained = target_config(1_048_576);
+        let trained_breakdown = reserve_breakdown(&trained, &ReserveOptions::default());
+        let dense_trained = plan_device_path(&trained, &trained_breakdown, false, |_| Ok(())).unwrap();
+        assert_eq!(dense_trained.rows, DENSE_KV_ROWS);
+        assert_eq!(dense_trained.reserve, trained_breakdown.total);
     }
 
     #[test]
