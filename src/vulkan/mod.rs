@@ -2445,6 +2445,10 @@ impl Backend for Vk {
             self.0.ring_wait(&mut st, 0, c.len())?;  // transfer-queue copies may still read staging
             let cb = self.0.cb(&mut st)?;
             let r = vk::BufferCopy::default().src_offset(o).size(c.len() as u64);
+            // Order prior compute/transfer writes of `b` before the copy that reads it, then expose the
+            // copy's write to the host read below. Without the first barrier a copy racing the last
+            // compute dispatch can read the buffer before it is written.
+            self.0.barrier(cb, false);
             unsafe { self.0.dev.cmd_copy_buffer(cb, b, st.staging.0, &[r]) };
             self.0.barrier(cb, true);
             self.0.flush(&mut st)?;
@@ -4623,4 +4627,20 @@ fn vulkan_copy_beside_and_independent_round_trip() {
     let got_l2 = read_f32(&vk, &acc_l, n_large);
     for i in 0..n_small { assert_eq!(got_s2[i], 2.0 * (4.0 + small_src[i]) + small2[i], "copy_independent small[{i}]"); }
     for i in 0..n_large { assert_eq!(got_l2[i], (3.0 + large_src[i]) + large2[i], "copy_independent large[{i}]"); }
+}
+
+#[test]
+fn dtoh_orders_after_compute_write() {
+    let Ok(gpu) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &gpu as &dyn Backend;
+    let n = 4096usize;
+    let x = b.zeros::<f32>(n).unwrap();
+    let y = b.alloc(4 * n).unwrap();
+    b.put(&vec![1.0f32; n], &y, 0).unwrap();
+    b.sync().unwrap();
+    for i in 1..=32u32 {
+        b.add(x.addr(), y.addr(), n).unwrap();
+        let got = b.get::<f32>(&x, 0, n).unwrap();
+        assert!(got.iter().all(|&v| v == i as f32), "immediate dtoh missed compute write at iteration {i}");
+    }
 }
