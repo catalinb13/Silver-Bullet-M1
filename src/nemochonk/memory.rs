@@ -45,7 +45,8 @@ pub const PRELOAD_RETRY_MS: u64 = 100;
 pub const RECOVERY_POLL_MS: u64 = 25;
 /// Per-transfer staging allowance for a device upload (Vulkan staging ring is 64 MiB).
 pub const UPLOAD_STAGING: usize = 64 * MIB;
-/// Rows per host K/V capacity growth step; bounds allocation growth overshoot.
+/// Minimum host K/V capacity rows and geometric growth floor (growth doubles from here, capped
+/// at the configured row limit so capacity never exceeds the accounted cache).
 pub const HOST_KV_GROW_ROWS: usize = 4096;
 
 /// One measured or computed reserve term in bytes.
@@ -127,17 +128,18 @@ pub fn host_kv_append_fits(cfg: &NemoConfig, p0: usize, nt: usize) -> bool {
     p0.checked_add(nt).is_some_and(|rows| rows <= host_kv_rows(cfg))
 }
 
-/// Capacity in rows for a host K/V vector that must hold `rows`, grown in bounded
-/// `HOST_KV_GROW_ROWS` steps (capped at `max_rows`) so Vec doubling never overshoots the
-/// accounted cache capacity by more than one step.
+/// Capacity in rows for a host K/V vector that must hold `rows`: geometric growth starting at
+/// `HOST_KV_GROW_ROWS`, capped at `max_rows` so capacity never exceeds the accounted cache and
+/// long contexts avoid O(n^2) copying from tiny growth increments. The old-capacity copy during
+/// reallocation is covered by `host_kv_growth_bytes` in the reserve.
 pub fn host_kv_capacity_rows(rows: usize, max_rows: usize) -> usize {
     if rows >= max_rows { return max_rows; }
-    rows.div_ceil(HOST_KV_GROW_ROWS).saturating_mul(HOST_KV_GROW_ROWS).min(max_rows).max(rows)
+    rows.saturating_mul(2).max(HOST_KV_GROW_ROWS).min(max_rows).max(rows)
 }
 
 /// Reserve capacity for `rows * width` f32 values in `v`, bounded by `max_rows * width`, using
-/// `try_reserve_exact` in bounded row steps so Vec doubling does not place an unchecked capacity
-/// spike on the host cache. Fails with a message when `rows > max_rows` or allocation fails.
+/// `try_reserve_exact` to the geometric target capped at the limit. Returns without reallocating
+/// while existing capacity covers the request. Fails when `rows > max_rows` or allocation fails.
 pub fn reserve_host_kv_rows(v: &mut Vec<f32>, rows: usize, width: usize, max_rows: usize) -> Result<(), String> {
     if rows > max_rows { return Err(format!("host K/V rows {rows} exceed limit {max_rows}")); }
     let needed = rows.checked_mul(width).ok_or_else(|| "host K/V size overflow".to_string())?;
@@ -746,24 +748,30 @@ mod tests {
         // Target configured 180k: the device cache stays long, host cache matches the same rows.
         assert_eq!(b.device_kv, b.host_kv);
 
-        // Capacity growth is bounded in fixed row steps and capped at the enforced limit.
+        // Capacity growth is geometric from a 4096-row floor and capped at the enforced limit.
         assert_eq!(host_kv_capacity_rows(1, 180_000), HOST_KV_GROW_ROWS);
-        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS, 180_000), HOST_KV_GROW_ROWS);
-        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS + 1, 180_000), 2 * HOST_KV_GROW_ROWS);
+        assert_eq!(host_kv_capacity_rows(2_048, 180_000), HOST_KV_GROW_ROWS);
+        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS, 180_000), 2 * HOST_KV_GROW_ROWS);
+        assert_eq!(host_kv_capacity_rows(HOST_KV_GROW_ROWS + 1, 180_000), 2 * (HOST_KV_GROW_ROWS + 1));
+        assert_eq!(host_kv_capacity_rows(170_000, 180_000), 180_000);
+        assert_eq!(host_kv_capacity_rows(179_000, 180_000), 180_000);
         assert_eq!(host_kv_capacity_rows(180_000, 180_000), 180_000);
         assert_eq!(host_kv_capacity_rows(1, DENSE_KV_ROWS), DENSE_KV_ROWS);
-        assert_eq!(host_kv_capacity_rows(170_000, 180_000), 172_032);
-        assert_eq!(host_kv_capacity_rows(179_000, 180_000), 180_000);
+        // Logarithmic growth count: 180k needs far fewer than n/step reallocations.
+        let mut rows = 1usize;
+        let mut steps = 0;
+        while rows < 180_000 { rows = host_kv_capacity_rows(rows, 180_000); steps += 1; }
+        assert!(steps <= 8, "geometric growth should take <=8 steps, took {steps}");
 
         // `reserve_host_kv_rows` uses bounded exact reservation and rejects rows past the limit.
         let mut v: Vec<f32> = Vec::new();
         reserve_host_kv_rows(&mut v, HOST_KV_GROW_ROWS + 1, 256, 180_000).unwrap();
         let cap1 = v.capacity();
-        assert!(cap1 >= 2 * HOST_KV_GROW_ROWS * 256);
+        assert!(cap1 >= 2 * (HOST_KV_GROW_ROWS + 1) * 256);
         assert!(cap1 < 180_000 * 256);
         v.resize((HOST_KV_GROW_ROWS + 1) * 256, 0.0);
         reserve_host_kv_rows(&mut v, HOST_KV_GROW_ROWS + 2, 256, 180_000).unwrap();
-        assert_eq!(v.capacity(), cap1, "rows within the bounded step do not reallocate");
+        assert_eq!(v.capacity(), cap1, "rows within the reserved capacity do not reallocate");
         assert!(reserve_host_kv_rows(&mut v, 180_001, 256, 180_000).is_err());
     }
 
