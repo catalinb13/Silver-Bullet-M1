@@ -4,18 +4,39 @@
 //! logits in memory, and compares each run against the 8 GB resident reference and against
 //! same-configuration repeats. No logits or profile files are written.
 //!
+//! Gates (exit nonzero unless the matching --allow-* flag is passed):
+//!   - argmax mismatch against the resident reference;
+//!   - per-row relative-L2 or max-abs error above the calibrated budget (defaults
+//!     `--max-row-rel-l2 0.002`, `--max-max-abs 0.02`), or any anomaly row;
+//!   - nonzero same-configuration logit repeat variation;
+//!   - route-diagnostic structural/value failures: missing MoE layers, records or keys,
+//!     `dev_match` failures, wrong layer/record counts, or same-config expert-set, order,
+//!     margin-bit or weight-bit differences;
+//!   - control runs whose observable switch state disagrees with the requested config.
+//!
 //! Usage:
-//!   nemo_diff MODEL [--suite core|controls|all] [--only NAME] [--reps N]
-//!                   [--route-diag] [--vocab 262144] [--timeout SECS]
-//!                   [--allow-argmax-mismatch] [--allow-repeat-variation] [--allow-route-mismatch]
+//!   nemo_diff MODEL [--suite core|controls|all] [--only NAME] [--reps N] [--route-diag]
+//!                   [--vocab 262144] [--timeout SECS] [--max-row-rel-l2 F] [--max-max-abs F]
+//!                   [--allow-argmax-mismatch] [--allow-error-budget]
+//!                   [--allow-repeat-variation] [--allow-route-mismatch]
+//!                   [--allow-control-mismatch]
+//!
+//! `NEMO_DIFF_CPUS` sets the `taskset -c` CPU mask for every child (default `2-9`, used for
+//! this host); `NEMO_SLICE_BIN` overrides the slice binary.
 //!
 //! `--route-diag` adds `STRATA_NEMO_ROUTE_DIAG=1 STRATA_NEMO_NO_VERIFY_GRAPH=1` to every
 //! selected configuration. The diagnostic host-reads each MoE router's gate scores and
-//! prints `ROUTE il= p0= t= pos= margin= kth_id= next_id= ids=[...] wts=[...]`, which this
-//! harness summarizes and diffs across runs. It synchronizes after each MoE layer and
-//! disables verify graphs, so use it separately from timing runs.
+//! prints `ROUTE il= p0= t= pos= margin= margin_bits= kth_id= next_id= dev_match= ids=[...]
+//! wts_bits=[...]`, which this harness summarizes and diffs across runs using occurrence-keyed
+//! records and exact margin/weight bits. It synchronizes after each MoE layer and disables
+//! verify graphs, so use it separately from timing runs.
+//!
+//! Control configurations also set `STRATA_VERBOSE=1` and the harness checks the optional
+//! `nemochonk stage2:` (host/cache staging) and `nemochonk verify:` (direct MoE, group verify,
+//! graph enable, f16 KV) diagnostics against the requested switches. Switches with no
+//! observable trace in a run are reported as unobservable instead of failing.
 use anyhow::{anyhow, ensure, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,6 +45,13 @@ const VOCAB_DEFAULT: usize = 262144;
 const EXPECTED_ROWS: usize = 54; // 27 overlapping verify pairs x 2 rows in nemo_slice
 const PREFILL_TOKENS: usize = 3072;
 const VERIFY_START: usize = PREFILL_TOKENS;
+/// MoE layer indices in the fixed six-layer NemoChonk prefix (`prefix MoE` mask 0,0,0,+,+,+).
+const EXPECTED_MOE_LAYERS: [usize; 3] = [3, 4, 5];
+/// Router records per MoE layer: every prefill token plus every verify invocation (27 pairs x 2 rows).
+const EXPECTED_ROUTE_PER_LAYER: usize = PREFILL_TOKENS + EXPECTED_ROWS;
+const DEFAULT_MAX_ROW_REL_L2: f64 = 2.0e-3;
+const DEFAULT_MAX_MAX_ABS: f32 = 2.0e-2;
+const DEFAULT_CPUS: &str = "2-9";
 
 #[derive(Clone)]
 struct Config {
@@ -44,6 +72,8 @@ impl Config {
     }
 
     fn controls() -> Vec<Config> {
+        // Two reps minimum: controls still gate repeat determinism, and stage/verify diagnostics
+        // are emitted under STRATA_VERBOSE so the harness can verify observable switch effects.
         let mk = |name: &'static str, base: &str, extra: &[(&'static str, &str)]| {
             let mut env = match base {
                 "C" => vec![("STRATA_DS_GPU_EXPERTS", "1.5".into()), ("STRATA_NEMO_ZERO_COPY_MB", "4500".into())],
@@ -52,11 +82,12 @@ impl Config {
             for &(k, v) in extra {
                 env.push((k, v.into()));
             }
-            Config { name, env, reps: 1 }
+            env.push(("STRATA_VERBOSE", "1".into()));
+            Config { name, env, reps: 2 }
         };
         vec![
-            Config { name: "A_nograph", env: vec![("STRATA_DS_GPU_EXPERTS", "8".into()), ("STRATA_NEMO_NO_VERIFY_GRAPH", "1".into())], reps: 2 },
-            Config { name: "A_groupverify", env: vec![("STRATA_DS_GPU_EXPERTS", "8".into()), ("STRATA_NEMO_GROUP_VERIFY", "1".into())], reps: 2 },
+            Config { name: "A_nograph", env: vec![("STRATA_DS_GPU_EXPERTS", "8".into()), ("STRATA_NEMO_NO_VERIFY_GRAPH", "1".into()), ("STRATA_VERBOSE", "1".into())], reps: 2 },
+            Config { name: "A_groupverify", env: vec![("STRATA_DS_GPU_EXPERTS", "8".into()), ("STRATA_NEMO_GROUP_VERIFY", "1".into()), ("STRATA_VERBOSE", "1".into())], reps: 2 },
             mk("C_nograph", "C", &[("STRATA_NEMO_NO_VERIFY_GRAPH", "1")]),
             mk("C_groupverify", "C", &[("STRATA_NEMO_GROUP_VERIFY", "1")]),
             mk("C_hoststage0", "C", &[("STRATA_NEMO_HOST_STAGE", "0")]),
@@ -82,6 +113,8 @@ struct Regime {
     skipped: Option<(usize, usize)>,
     staged_mats: Option<usize>,
     staged_mib: Option<f64>,
+    /// `prefix MoE=[...]`: expert width per layer in the truncated prefix.
+    prefix_moe: Option<Vec<usize>>,
 }
 
 struct Run {
@@ -185,6 +218,15 @@ fn parse_regime(stderr: &str) -> Regime {
                     r.skipped = Some((b, l));
                 }
             }
+        } else if let Some(i) = line.find("prefix MoE=[") {
+            let rest = &line[i + "prefix MoE=[".len()..];
+            if let Some((body, _)) = rest.split_once(']') {
+                r.prefix_moe = Some(
+                    body.split(',')
+                        .filter_map(|x| x.trim().parse::<usize>().ok())
+                        .collect(),
+                );
+            }
         } else if line.starts_with("STAGE_PROF ") {
             let get_usize = |key: &str| {
                 line.split_whitespace()
@@ -271,6 +313,20 @@ fn validate_regime(cfg: &Config, run: &Run) -> Result<()> {
     if zero_copy_off {
         ensure!(mapped_layers == 0, "{} rep {}: zero-copy disabled but mapped {mapped_layers} layers", cfg.name, run.rep + 1);
     }
+    let moe = run
+        .regime
+        .prefix_moe
+        .as_ref()
+        .with_context(|| format!("{} rep {}: missing prefix MoE mask line", cfg.name, run.rep + 1))?;
+    ensure!(moe.len() == 6, "{} rep {}: prefix MoE mask has {} layers, expected the 6-layer slice", cfg.name, run.rep + 1, moe.len());
+    let active: Vec<usize> = moe.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, _)| i).collect();
+    ensure!(
+        active == EXPECTED_MOE_LAYERS,
+        "{} rep {}: prefix MoE layers {:?}, expected {EXPECTED_MOE_LAYERS:?} (check STRATA_SLICE_LAYERS and model)",
+        cfg.name,
+        run.rep + 1,
+        active
+    );
     Ok(())
 }
 
@@ -289,12 +345,13 @@ fn slice_bin() -> std::path::PathBuf {
 fn spawn_run(model: &str, cfg: &Config, rep: usize, vocab: usize, timeout: Duration) -> Result<Run> {
     let before_avail = mem_available_kb();
     let before_press = pressure_memory();
+    let cpus = std::env::var("NEMO_DIFF_CPUS").unwrap_or_else(|_| DEFAULT_CPUS.into());
     let mut cmd = Command::new("taskset");
-    cmd.arg("-c").arg("2-9").arg(slice_bin()).arg(model);
+    cmd.arg("-c").arg(&cpus).arg(slice_bin()).arg(model);
     // Start from a clean STRATA environment so inherited experimental switches cannot
-    // silently change configurations between runs.
-    for (k, _) in std::env::vars() {
-        if k.starts_with("STRATA_") {
+    // silently change configurations between runs. Use vars_os so non-UTF-8 keys do not panic.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("STRATA_") {
             cmd.env_remove(&k);
         }
     }
@@ -566,7 +623,26 @@ fn print_route_diags(runs: &[Run]) -> Result<bool> {
     for (ri, map) in &maps {
         let run = &runs[*ri];
         let records = map.len();
-        let layers: std::collections::BTreeSet<usize> = map.keys().map(|k| k.0).collect();
+        let layers: BTreeSet<usize> = map.keys().map(|k| k.0).collect();
+        let per_layer: BTreeMap<usize, usize> = {
+            let mut m = BTreeMap::new();
+            for k in map.keys() {
+                *m.entry(k.0).or_insert(0usize) += 1;
+            }
+            m
+        };
+        let expected_layers: BTreeSet<usize> = EXPECTED_MOE_LAYERS.into_iter().collect();
+        let expected_records = EXPECTED_ROUTE_PER_LAYER * EXPECTED_MOE_LAYERS.len();
+        let count_ok = records == expected_records
+            && layers == expected_layers
+            && per_layer.values().all(|&n| n == EXPECTED_ROUTE_PER_LAYER);
+        if !count_ok {
+            structural_bad = true;
+            println!(
+                "  FLAGGED {} rep {}: route records/layers {:?} total {}; expected MoE layers {:?} x {} records = {}",
+                run.config, run.rep + 1, per_layer, records, EXPECTED_MOE_LAYERS, EXPECTED_ROUTE_PER_LAYER, expected_records
+            );
+        }
         let dev_bad = map.values().filter(|r| !r.dev_match).count();
         let wts_bad = map
             .values()
@@ -582,6 +658,10 @@ fn print_route_diags(runs: &[Run]) -> Result<bool> {
                 wts_bad
             );
         }
+        println!(
+            "    layer record counts {:?} (expected {} each on MoE layers {:?})",
+            per_layer, EXPECTED_ROUTE_PER_LAYER, EXPECTED_MOE_LAYERS
+        );
         let mut tight: Vec<(&RouteKey, &RouteRec)> = map.iter().collect();
         tight.sort_by(|a, b| a.1.margin.total_cmp(&b.1.margin));
         let verify_tight: Vec<&(&RouteKey, &RouteRec)> = tight.iter().filter(|(k, _)| k.1 >= VERIFY_START).collect();
@@ -656,7 +736,9 @@ fn print_route_diags(runs: &[Run]) -> Result<bool> {
                 }
             }
             let keys_differ = !only_a.is_empty() || !only_b.is_empty();
-            if !keys_differ && set_diff.is_empty() && order_diff.is_empty() && margin_diff.is_empty() && wts_diff_count == 0 && dev_diff == 0 {
+            let same_config = runs[*ia].config == runs[*ib].config;
+            let value_differs = !set_diff.is_empty() || !order_diff.is_empty() || !margin_diff.is_empty() || wts_diff_count > 0;
+            if !keys_differ && !value_differs && dev_diff == 0 {
                 println!(
                     "  route diff {} rep {} vs {} rep {}: bit-identical margins/weights/ids on {} shared records (keysets identical)",
                     runs[*ia].config, runs[*ia].rep + 1, runs[*ib].config, runs[*ib].rep + 1, shared
@@ -671,8 +753,21 @@ fn print_route_diags(runs: &[Run]) -> Result<bool> {
                 shared, only_a.len(), only_b.len(), missing_layers_a, missing_layers_b,
                 set_diff.len(), order_diff.len(), margin_diff.len(), prefill_margin, verify_margin,
                 wts_diff_count, dev_diff,
-                if keys_differ { " | FLAGGED: record sets differ, NOT bit-identical" } else { "" }
+                if keys_differ {
+                    " | FLAGGED: record sets differ, NOT bit-identical"
+                } else if same_config && value_differs {
+                    " | FLAGGED: same-config repeats differ, NOT bit-identical"
+                } else {
+                    ""
+                }
             );
+            if same_config && (keys_differ || value_differs || dev_diff > 0) {
+                structural_bad = true;
+                println!(
+                    "    FLAGGED: same-config {} rep {} vs rep {} differs in expert-set/order/margin/weight records",
+                    runs[*ia].config, runs[*ia].rep + 1, runs[*ib].rep + 1
+                );
+            }
             if !only_a.is_empty() || !only_b.is_empty() {
                 println!(
                     "    missing keys (first 8): only A {:?} only B {:?}",
@@ -698,6 +793,201 @@ fn print_route_diags(runs: &[Run]) -> Result<bool> {
         }
     }
     Ok(structural_bad)
+}
+
+fn token_flag(line: &str, key: &str) -> Option<bool> {
+    line.split_whitespace().find_map(|w| {
+        w.strip_prefix(key).and_then(|v| match v {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        })
+    })
+}
+
+fn token_usize(line: &str, key: &str) -> Option<usize> {
+    line.split_whitespace()
+        .find_map(|w| w.strip_prefix(key).and_then(|v| v.parse().ok()))
+}
+
+#[derive(Default)]
+struct ControlObs {
+    stage_lines: usize,
+    staged_max: usize,
+    host_true: bool,
+    host_false: bool,
+    cache_true: bool,
+    cache_false: bool,
+    verify_lines: usize,
+    verify_small: usize,
+    direct_true: bool,
+    direct_false: bool,
+    group_true: bool,
+    group_false: bool,
+    graph_env_true: bool,
+    graph_env_false: bool,
+    graph_ready_true: bool,
+    graph_ready_false: bool,
+    f16_true: bool,
+    f16_false: bool,
+}
+
+fn parse_control_obs(stderr: &str) -> ControlObs {
+    let mut o = ControlObs::default();
+    for line in stderr.lines() {
+        if let Some(pos) = line.find("nemochonk stage2:") {
+            let l = &line[pos..];
+            o.stage_lines += 1;
+            if let Some(n) = token_usize(l, "staged=") {
+                o.staged_max = o.staged_max.max(n);
+            }
+            if let Some(v) = token_flag(l, "host=") {
+                if v { o.host_true = true } else { o.host_false = true }
+            }
+            if let Some(v) = token_flag(l, "cache=") {
+                if v { o.cache_true = true } else { o.cache_false = true }
+            }
+        } else if let Some(pos) = line.find("nemochonk verify:") {
+            let l = &line[pos..];
+            o.verify_lines += 1;
+            let small = token_usize(l, "nt=").is_some_and(|nt| nt <= 4);
+            if small {
+                o.verify_small += 1;
+                if let Some(v) = token_flag(l, "direct_moe=") {
+                    if v { o.direct_true = true } else { o.direct_false = true }
+                }
+            }
+            if let Some(v) = token_flag(l, "group_verify=") {
+                if v { o.group_true = true } else { o.group_false = true }
+            }
+            if let Some(v) = token_flag(l, "graph_env_ok=") {
+                if v { o.graph_env_true = true } else { o.graph_env_false = true }
+            }
+            if let Some(v) = token_flag(l, "graph_ready=") {
+                if v { o.graph_ready_true = true } else { o.graph_ready_false = true }
+            }
+            if let Some(v) = token_flag(l, "f16_kv=") {
+                if v { o.f16_true = true } else { o.f16_false = true }
+            }
+        }
+    }
+    o
+}
+
+fn tri(t: bool, f: bool) -> &'static str {
+    match (t, f) {
+        (false, false) => "n/a",
+        (true, false) => "1",
+        (false, true) => "0",
+        (true, true) => "mixed",
+    }
+}
+
+/// Validate control switches against the `STRATA_VERBOSE` diagnostics emitted by the slice run. A switch that
+/// is observable and disagrees with the requested configuration is a gate failure; a switch with no observable
+/// code path in this configuration (e.g. hoststage0 on a fully mapped prefix) is reported as unobservable.
+fn print_control_checks(runs: &[Run], configs: &[Config]) -> Result<bool> {
+    let mut checked = 0usize;
+    let mut bad = false;
+    let mut out = Vec::new();
+    for run in runs {
+        let Some(cfg) = configs.iter().find(|c| c.name == run.config) else { continue };
+        let env = |key: &str| cfg.env.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+        // Route diagnostics also add STRATA_NEMO_NO_VERIFY_GRAPH to every config; only the control suite
+        // (which sets STRATA_VERBOSE for diagnostics) is validated here.
+        let has_control = env("STRATA_VERBOSE").is_some()
+            && [
+                "STRATA_NEMO_NO_VERIFY_GRAPH",
+                "STRATA_NEMO_GROUP_VERIFY",
+                "STRATA_NEMO_HOST_STAGE",
+                "STRATA_NEMO_STAGE_CACHE",
+                "STRATA_NEMO_F16_KV",
+            ]
+            .iter()
+            .any(|k| env(k).is_some());
+        if !has_control {
+            continue;
+        }
+        checked += 1;
+        let o = parse_control_obs(&run.stderr);
+        if o.stage_lines == 0 && o.verify_lines == 0 {
+            out.push(format!("  control {} rep {}: FLAGGED no observability diagnostics emitted", run.config, run.rep + 1));
+            bad = true;
+            continue;
+        }
+        let mut issues: Vec<String> = Vec::new();
+        let mut unobs: Vec<String> = Vec::new();
+        if env("STRATA_NEMO_HOST_STAGE") == Some("0") {
+            if o.stage_lines == 0 || o.staged_max == 0 {
+                unobs.push("HOST_STAGE=0: no staged matrices observed in stage2 calls".into());
+            } else if o.host_true {
+                issues.push("HOST_STAGE=0 but stage2 reported host=1".into());
+            }
+        }
+        if env("STRATA_NEMO_STAGE_CACHE") == Some("0") {
+            if o.stage_lines == 0 || o.staged_max == 0 {
+                unobs.push("STAGE_CACHE=0: no staged matrices observed in stage2 calls".into());
+            } else if o.cache_true {
+                issues.push("STAGE_CACHE=0 but stage2 reported cache=1".into());
+            }
+        }
+        if env("STRATA_NEMO_F16_KV") == Some("0") {
+            if o.verify_lines == 0 {
+                unobs.push("F16_KV=0: no verify diagnostic".into());
+            } else if o.f16_true {
+                issues.push("F16_KV=0 but verify reported f16_kv=1".into());
+            }
+        } else if o.verify_lines > 0 && o.f16_false {
+            issues.push("default f16 KV expected but verify reported f16_kv=0".into());
+        }
+        if env("STRATA_NEMO_GROUP_VERIFY").is_some() {
+            if o.verify_small == 0 {
+                unobs.push("GROUP_VERIFY: no small verify diagnostic".into());
+            } else if !o.group_true || o.direct_true {
+                issues.push(format!(
+                    "GROUP_VERIFY=1 but verify reported direct_moe={} group_verify={} on nt<=4",
+                    tri(o.direct_true, o.direct_false), tri(o.group_true, o.group_false)
+                ));
+            }
+        } else if o.verify_small > 0 && (o.group_true || !o.direct_true) {
+            issues.push(format!(
+                "default direct verify expected but reported direct_moe={} group_verify={} on nt<=4",
+                tri(o.direct_true, o.direct_false), tri(o.group_true, o.group_false)
+            ));
+        }
+        if env("STRATA_NEMO_NO_VERIFY_GRAPH") == Some("1") {
+            if o.verify_lines == 0 {
+                unobs.push("NO_VERIFY_GRAPH=1: no verify diagnostic".into());
+            } else if o.graph_env_true {
+                issues.push("NO_VERIFY_GRAPH=1 but verify reported graph_env_ok=1".into());
+            }
+        } else if env("STRATA_NEMO_GROUP_VERIFY").is_none() && o.verify_lines > 0 && o.graph_env_false {
+            issues.push("default verify graph expected but verify reported graph_env_ok=0".into());
+        }
+        out.push(format!(
+            "  control {} rep {}: host={} cache={} direct_moe={} group_verify={} graph_env_ok={} graph_ready={} f16_kv={} stage_lines={} verify_lines={} | {}",
+            run.config, run.rep + 1,
+            tri(o.host_true, o.host_false), tri(o.cache_true, o.cache_false),
+            tri(o.direct_true, o.direct_false), tri(o.group_true, o.group_false),
+            tri(o.graph_env_true, o.graph_env_false), tri(o.graph_ready_true, o.graph_ready_false),
+            tri(o.f16_true, o.f16_false), o.stage_lines, o.verify_lines,
+            if issues.is_empty() { "ok" } else { "FLAGGED" }
+        ));
+        for u in unobs {
+            out.push(format!("    unobservable: {u}"));
+        }
+        for i in issues {
+            out.push(format!("    FLAGGED: {i}"));
+            bad = true;
+        }
+    }
+    if checked > 0 {
+        println!("\n=== control switch observability ({} runs) ===", checked);
+        for line in out {
+            println!("{line}");
+        }
+    }
+    Ok(bad)
 }
 
 fn print_compare(label: &str, cmp: &Compare) {
@@ -761,24 +1051,36 @@ fn main() -> Result<()> {
     let mut reps_override: Option<usize> = None;
     let mut route_diag = false;
     let mut allow_argmax_mismatch = false;
+    let mut allow_error_budget = false;
     let mut allow_repeat_variation = false;
     let mut allow_route_mismatch = false;
+    let mut allow_control_mismatch = false;
+    let mut max_row_rel_l2 = DEFAULT_MAX_ROW_REL_L2;
+    let mut max_max_abs = DEFAULT_MAX_MAX_ABS;
     let mut vocab = VOCAB_DEFAULT;
     let mut timeout = Duration::from_secs(240);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--suite" => suite = args.next().ok_or_else(|| anyhow!("--suite needs value"))?,
-            "--only" => only = args.next(),
-            "--reps" => reps_override = Some(args.next().ok_or_else(|| anyhow!("--reps needs value"))?.parse()?),
+            "--only" => only = Some(args.next().ok_or_else(|| anyhow!("--only needs value"))?),
+            "--reps" => {
+                let n: usize = args.next().ok_or_else(|| anyhow!("--reps needs value"))?.parse()?;
+                ensure!(n >= 1, "--reps must be at least 1");
+                reps_override = Some(n);
+            }
             "--route-diag" => route_diag = true,
             "--vocab" => vocab = args.next().ok_or_else(|| anyhow!("--vocab needs value"))?.parse()?,
             "--timeout" => {
                 let s: u64 = args.next().ok_or_else(|| anyhow!("--timeout needs value"))?.parse()?;
                 timeout = Duration::from_secs(s);
             }
+            "--max-row-rel-l2" => max_row_rel_l2 = args.next().ok_or_else(|| anyhow!("--max-row-rel-l2 needs value"))?.parse()?,
+            "--max-max-abs" => max_max_abs = args.next().ok_or_else(|| anyhow!("--max-max-abs needs value"))?.parse()?,
             "--allow-argmax-mismatch" => allow_argmax_mismatch = true,
+            "--allow-error-budget" => allow_error_budget = true,
             "--allow-repeat-variation" => allow_repeat_variation = true,
             "--allow-route-mismatch" => allow_route_mismatch = true,
+            "--allow-control-mismatch" => allow_control_mismatch = true,
             x if x.starts_with("--") => return Err(anyhow!("unknown flag {x}")),
             x => {
                 ensure!(model.is_none(), "multiple model paths");
@@ -786,12 +1088,20 @@ fn main() -> Result<()> {
             }
         }
     }
-    let usage = "usage: nemo_diff MODEL [--suite core|controls|all] [--only NAME] [--reps N] [--route-diag] [--vocab 262144] [--timeout SECS] [--allow-argmax-mismatch] [--allow-repeat-variation] [--allow-route-mismatch]";
+    let usage = "usage: nemo_diff MODEL [--suite core|controls|all] [--only NAME] [--reps N] [--route-diag] [--vocab 262144] [--timeout SECS] [--max-row-rel-l2 F] [--max-max-abs F] [--allow-argmax-mismatch] [--allow-error-budget] [--allow-repeat-variation] [--allow-route-mismatch] [--allow-control-mismatch]";
     let model = model.ok_or_else(|| anyhow!("{usage}"))?;
     ensure!(std::path::Path::new(&model).is_file(), "model not readable: {model}");
     ensure!(
         vocab == VOCAB_DEFAULT,
         "--vocab {vocab} does not match the bounded harness expectation {VOCAB_DEFAULT} (54 rows x {VOCAB_DEFAULT})"
+    );
+    ensure!(
+        max_row_rel_l2.is_finite() && max_row_rel_l2 > 0.0,
+        "--max-row-rel-l2 must be a positive finite number"
+    );
+    ensure!(
+        max_max_abs.is_finite() && max_max_abs > 0.0,
+        "--max-max-abs must be a positive finite number"
     );
     let mut configs = match suite.as_str() {
         "core" => Config::core(),
@@ -825,7 +1135,12 @@ fn main() -> Result<()> {
             c.env.push(("STRATA_NEMO_NO_VERIFY_GRAPH", "1".into()));
         }
     }
-    println!("nemo_diff: {} configs, vocab {vocab}, slice {}", configs.len(), slice_bin().display());
+    let cpus = std::env::var("NEMO_DIFF_CPUS").unwrap_or_else(|_| DEFAULT_CPUS.into());
+    println!(
+        "nemo_diff: {} configs, vocab {vocab}, cpus {cpus}, error budget row_relL2<={max_row_rel_l2:.3e} maxabs<={max_max_abs:.3e}, slice {}",
+        configs.len(),
+        slice_bin().display()
+    );
     let mut runs: Vec<Run> = Vec::new();
     let run_start = Instant::now();
     for cfg in &configs {
@@ -900,22 +1215,51 @@ fn main() -> Result<()> {
     }
     println!("\n=== divergence screen (outlier rows vs same-config repeat variation) ===");
     println!("reference repeat floor (resident configs): max row relL2 {repeat_floor_rel:.6e}, max maxabs {repeat_floor_abs:.6e}");
+    let mut any_error_budget_bad = false;
     for (ri, cmp) in &summaries {
         let run = &runs[*ri];
         // A row is an anomaly when argmax changes or its relative error departs from both
         // the repeat noise floor and this comparison's own ordinary row-error scale. This
         // separates deterministic arithmetic differences between paths from an outlier.
         let threshold = (repeat_floor_rel * 4.0).max(cmp.median_row_rel_l2 * 8.0).max(1e-4);
-        let first_err = cmp.rows.iter().enumerate().find(|(_, d)| d.ref_argmax != d.obs_argmax || d.row_rel_l2 > threshold);
+        let mut anomaly_rows = 0usize;
+        let mut first_err: Option<(usize, &RowDiff)> = None;
+        let mut over_row = 0usize;
+        let mut worst_over: Option<(usize, &RowDiff)> = None;
+        for (r, d) in cmp.rows.iter().enumerate() {
+            if d.ref_argmax != d.obs_argmax || d.row_rel_l2 > threshold {
+                anomaly_rows += 1;
+                if first_err.is_none() {
+                    first_err = Some((r, d));
+                }
+            }
+            if d.row_rel_l2 > max_row_rel_l2 {
+                over_row += 1;
+                if worst_over.is_none() {
+                    worst_over = Some((r, d));
+                }
+            }
+        }
+        let over_abs = cmp.max_abs > max_max_abs;
+        if anomaly_rows > 0 || over_row > 0 || over_abs {
+            any_error_budget_bad = true;
+        }
         match first_err {
             Some((r, d)) => println!(
-                "  {} rep {}: first anomaly row {r} (pair {}, pair row {}) argmax {}->{} row_relL2 {:.4e} maxabs {:.4e} margins {:.4e}->{:.4e} (threshold relL2 {:.4e})",
-                run.config, run.rep + 1, r / 2, r % 2, d.ref_argmax, d.obs_argmax, d.row_rel_l2, d.row_max_abs, d.ref_margin, d.obs_margin, threshold
+                "  {} rep {}: first anomaly row {r} (pair {}, pair row {}) argmax {}->{} row_relL2 {:.4e} maxabs {:.4e} margins {:.4e}->{:.4e} (threshold relL2 {:.4e}, {} anomaly rows)",
+                run.config, run.rep + 1, r / 2, r % 2, d.ref_argmax, d.obs_argmax, d.row_rel_l2, d.row_max_abs, d.ref_margin, d.obs_margin, threshold, anomaly_rows
             ),
             None => println!(
                 "  {} rep {}: no outlier rows (median row relL2 {:.4e}, argmax-diff rows {})",
                 run.config, run.rep + 1, cmp.median_row_rel_l2, cmp.rows.iter().filter(|d| d.ref_argmax != d.obs_argmax).count()
             ),
+        }
+        if over_row > 0 || over_abs || anomaly_rows > 0 {
+            let worst = worst_over.map(|(r, d)| format!(" (row {r}: {:.4e})", d.row_rel_l2)).unwrap_or_default();
+            println!(
+                "  {} rep {}: FLAGGED error budget: {over_row} rows > row relL2 {max_row_rel_l2:.3e}{worst}; maxabs {:.4e} (limit {max_max_abs:.3e}); anomaly rows {anomaly_rows} (threshold {threshold:.3e})",
+                run.config, run.rep + 1, cmp.max_abs
+            );
         }
     }
     let any_mismatch = summaries.iter().any(|(_, c)| c.argmax_matches != rows);
@@ -924,23 +1268,32 @@ fn main() -> Result<()> {
     } else {
         false
     };
+    let control_bad = print_control_checks(&runs, &configs)?;
     println!(
-        "\ntotal wall {:.1}s for {} runs; any argmax mismatch vs reference: {}; any same-config repeat variation: {}; route structural issues: {}",
+        "\ntotal wall {:.1}s for {} runs; any argmax mismatch vs reference: {}; error budget/anomaly rows: {}; any same-config repeat variation: {}; route issues: {}; control issues: {}",
         run_start.elapsed().as_secs_f64(),
         runs.len(),
         any_mismatch,
+        any_error_budget_bad,
         any_repeat_variation,
-        route_bad
+        route_bad,
+        control_bad
     );
     let mut failures = Vec::new();
     if any_mismatch && !allow_argmax_mismatch {
         failures.push("argmax mismatch vs reference (pass --allow-argmax-mismatch to report without failing)".to_string());
     }
+    if any_error_budget_bad && !allow_error_budget {
+        failures.push("row/max-abs error budget or anomaly rows exceeded (pass --allow-error-budget to report without failing)".to_string());
+    }
     if any_repeat_variation && !allow_repeat_variation {
         failures.push("nonzero same-config repeat variation (pass --allow-repeat-variation to report without failing)".to_string());
     }
     if route_bad && !allow_route_mismatch {
-        failures.push("route diagnostics flagged missing records/layers or dev_match failures (pass --allow-route-mismatch to report without failing)".to_string());
+        failures.push("route diagnostics flagged missing records/layers, dev_match failures or same-config route value differences (pass --allow-route-mismatch to report without failing)".to_string());
+    }
+    if control_bad && !allow_control_mismatch {
+        failures.push("control switch observability mismatch (pass --allow-control-mismatch to report without failing)".to_string());
     }
     if !failures.is_empty() {
         return Err(anyhow!("nemo_diff FAILED: {}", failures.join("; ")));
