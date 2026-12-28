@@ -1,0 +1,69 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Two query heads share one selected-ID list and one K/V pass. Each head keeps
+// its own score normalization and value accumulation order, matching nemo_attend.
+layout(push_constant) uniform P { F32 q; F32 kc; F32 vc; U32 ids; F32 o; uint p0; uint nh; float scale; } p;
+shared uint sel[2048];
+shared float sc0[2048];
+shared float sc1[2048];
+shared float red[32];
+float block_max(float v) {
+    for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o));
+    barrier();
+    if (LANE == 0) red[WARP] = v;
+    barrier();
+    float m = -3.0e38;
+    for (uint i = 0; i < NWARPS; i++) m = max(m, red[i]);
+    return m;
+}
+void main() {
+    uint h0 = gl_WorkGroupID.x * 2, h1 = h0 + 1, t = gl_WorkGroupID.y, hd = 256;
+    uint n = min(2048u, p.p0 + t + 1), tid = gl_LocalInvocationID.x;
+    uint lane = LANE, warp = WARP, nw = NWARPS;
+    uint qa0 = (t * p.nh + h0) * hd, qa1 = (t * p.nh + h1) * hd;
+    for (uint j = tid; j < n; j += 256) sel[j] = p.ids.v[t*2048+j];
+    barrier();
+    for (uint j = warp; j < n; j += nw) {
+        float s0 = 0.0, s1 = 0.0;
+        uint base = sel[j] * hd;
+        for (uint e = lane; e < hd; e += 32) {
+            float k = p.kc.v[base + e];
+            s0 += p.q.v[qa0 + e] * k;
+            s1 += p.q.v[qa1 + e] * k;
+        }
+        s0 = warp_sum(s0);
+        s1 = warp_sum(s1);
+        if (lane == 0) { sc0[j] = s0 * p.scale; sc1[j] = s1 * p.scale; }
+    }
+    barrier();
+    float m0 = -3.0e38;
+    for (uint j = tid; j < n; j += 256) m0 = max(m0, sc0[j]);
+    m0 = block_max(m0);
+    float z0 = 0.0;
+    for (uint j = tid; j < n; j += 256) { float e = expf_(sc0[j] - m0); sc0[j] = e; z0 += e; }
+    z0 = block_sum(z0);
+    barrier();
+    for (uint j = tid; j < n; j += 256) sc0[j] = fdiv(sc0[j], z0);
+    barrier();
+    float m1 = -3.0e38;
+    for (uint j = tid; j < n; j += 256) m1 = max(m1, sc1[j]);
+    m1 = block_max(m1);
+    float z1 = 0.0;
+    for (uint j = tid; j < n; j += 256) { float e = expf_(sc1[j] - m1); sc1[j] = e; z1 += e; }
+    z1 = block_sum(z1);
+    barrier();
+    for (uint j = tid; j < n; j += 256) sc1[j] = fdiv(sc1[j], z1);
+    barrier();
+    for (uint d = tid; d < hd; d += 256) {
+        float a0 = 0.0, a1 = 0.0;
+        for (uint j = 0; j < n; j++) {
+            float vv = p.vc.v[sel[j] * hd + d];
+            a0 += sc0[j] * vv;
+            a1 += sc1[j] * vv;
+        }
+        p.o.v[qa0 + d] = a0;
+        p.o.v[qa1 + d] = a1;
+    }
+}

@@ -333,8 +333,31 @@ fn main() {
                 assert!(got == expected, "causal top-k mismatch for {name}");
             }
             if nt > 16 && std::env::var_os("STRATA_SWEEP_ATTEND").is_none() { return; }
-            run("nemo_attend", &[input(nt*4096), input(n*256), input(n*256), ids, input(nt*4096)],
-                &[n-nt,16], Some(1.0/16.0), 16, nt);
+            let (q_a, k_a, v_a) = (input(nt*4096), input(n*256), input(n*256));
+            let (_, _, o_old, o_old_p) = ctx.alloc_host(4*nt*4096, None);
+            let (_, _, o_new, o_new_p) = ctx.alloc_host(4*nt*4096, None);
+            let attend = |name: &str, out: u64, gx: usize| {
+                let mut pc = Vec::new();
+                for &a in &[q_a, k_a, v_a, ids, out] { push_u64(&mut pc, a); }
+                push_u32(&mut pc, (n - nt) as u32); push_u32(&mut pc, 16); push_f32(&mut pc, 1.0/16.0);
+                let pipe = ctx.load_pipe(&format!("src/vulkan/spv/{name}.spv"), &[]);
+                let dt = ctx.run_timed(pipe, &pc, gx as u32, nt as u32, if nt > 16 { 2 } else { 6 }, 3);
+                println!("{name}: {:.1} us", dt * 1e6);
+                unsafe { ctx.dev.destroy_pipeline(pipe, None); }
+            };
+            attend("nemo_attend", o_old, 16);
+            attend("nemo_attend2", o_new, 8);
+            let old = unsafe { std::slice::from_raw_parts(o_old_p.cast::<f32>(), nt * 4096) };
+            let new = unsafe { std::slice::from_raw_parts(o_new_p.cast::<f32>(), nt * 4096) };
+            let mut max_abs = 0f32;
+            let mut bad = 0usize;
+            for (&a, &b) in old.iter().zip(new) {
+                if a.to_bits() != b.to_bits() { bad += 1; }
+                max_abs = max_abs.max((a - b).abs());
+            }
+            println!("attend2 vs attend: {bad} differing floats, max abs {max_abs:e}");
+            assert!(max_abs < 1e-5, "attend output drift {max_abs:e}");
+            assert_eq!(bad, 0, "attend2 no longer bit-exact");
         }
         "nemo-attn" => {
             // nemo-attn target|draft start nt window(0=full) iters spv:groups_x ...

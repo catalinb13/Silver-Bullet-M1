@@ -307,6 +307,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_select_wide", include_bytes!("spv/nemo_select_wide.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
+    ("nemo_attend2", include_bytes!("spv/nemo_attend2.spv")),
     ("nemo_attn_rows", include_bytes!("spv/nemo_attn_rows.spv")),
     ("dflash_attn_rows", include_bytes!("spv/dflash_attn_rows.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
@@ -3344,6 +3345,11 @@ impl Backend for Vk {
     }
 
     fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        // Two heads share selected IDs and K/V reads (24.3 KiB shared, fits the 32 KiB limit).
+        // At nt <= 4 the halved grid (nh/2 * nt) underfills the cores; keep one head per group there.
+        if nh % 2 == 0 && nt >= 8 && self.0.smem_limit >= 32768 && std::env::var("STRATA_VK_NEMO_ATTEND2").as_deref() != Ok("0") {
+            return self.run("nemo_attend2", &[], [nh / 2, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
+        }
         self.run("nemo_attend", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
     }
 
