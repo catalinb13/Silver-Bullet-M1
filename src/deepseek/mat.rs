@@ -40,11 +40,42 @@ pub(crate) mod dev {
     /// One fixed 2 MiB cell in a host staging buffer. NemoChonk routed matrices are <= 1.7 MiB.
     const HOST_CELL: usize = 2 << 20;
     #[derive(Clone, Copy, Default)]
-    struct HostCell { key: usize, len: usize, stamp: u64 }
+    struct HostCell { key: usize, len: usize, stamp: u64, layer: usize }
     struct HostCache {
         cells: [Vec<HostCell>; 2],
         map: std::collections::HashMap<usize, (usize, usize)>,
         stamp: u64,
+    }
+    impl HostCache {
+        /// Pick an untouched cell for a miss in `layer`, respecting the per-layer fair share:
+        /// the current layer's oldest cell first, then the oldest cell of a layer holding more
+        /// than `total_cells / active_layers` cells, then the oldest cell anywhere (a working
+        /// set may borrow above its share). Free cells (`key == 0`) and cells touched in the
+        /// current call (`stamp >= cur`) are never returned.
+        fn victim(&self, cur: u64, layer: usize) -> Option<(usize, usize)> {
+            let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            let total_cells: usize = self.cells.iter().map(Vec::len).sum();
+            for si in 0..2 {
+                for c in &self.cells[si] {
+                    if c.key != 0 { *counts.entry(c.layer).or_insert(0) += 1; }
+                }
+            }
+            let active_layers = counts.len() + usize::from(!counts.contains_key(&layer));
+            let fair = (total_cells / active_layers.max(1)).max(1);
+            let oldest = |pred: &dyn Fn(usize) -> bool| -> Option<(usize, usize)> {
+                let mut best: Option<(usize, usize, u64)> = None;
+                for si in 0..2 {
+                    for (ci, c) in self.cells[si].iter().enumerate() {
+                        if c.key == 0 || c.stamp >= cur || !pred(c.layer) { continue; }
+                        if best.is_none_or(|(_, _, s)| c.stamp < s) { best = Some((si, ci, c.stamp)); }
+                    }
+                }
+                best.map(|(si, ci, _)| (si, ci))
+            };
+            if let Some(v) = oldest(&|l| l == layer) { return Some(v); }
+            if let Some(v) = oldest(&|l| l != layer && counts.get(&l).copied().unwrap_or(0) > fair) { return Some(v); }
+            oldest(&|_| true)
+        }
     }
     pub(crate) struct HostStage {
         slots: [HostSlot; 2],
@@ -166,17 +197,32 @@ pub(crate) mod dev {
     }
     pub type NemoJob = (NemoRoutes, u64, u64, [u64; 3]);
 
-    fn mem_available() -> usize {
-        #[cfg(target_os = "linux")]
-        if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
-            for line in s.lines() {
-                if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    let kb: usize = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    if kb > 0 { return kb * 1024; }
-                }
+    /// Parse `MemAvailable` from `/proc/meminfo` text. Missing, malformed or non-positive telemetry fails closed.
+    fn parse_mem_available(text: &str) -> Option<usize> {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: usize = rest.split_whitespace().next().and_then(|v| v.parse().ok())?;
+                return (kb > 0).then_some(kb).and_then(|kb| kb.checked_mul(1024));
             }
         }
-        usize::MAX
+        None
+    }
+
+    /// Available RAM when Linux telemetry is readable; `None` fails closed for admission decisions.
+    pub(crate) fn mem_available_opt() -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+            parse_mem_available(&s)
+        }
+        #[cfg(not(target_os = "linux"))]
+        { None }
+    }
+    pub(crate) fn mem_available() -> usize {
+        #[cfg(target_os = "linux")]
+        { return mem_available_opt().unwrap_or(usize::MAX); }
+        #[cfg(not(target_os = "linux"))]
+        { usize::MAX }
     }
 
     #[derive(Default)]
@@ -593,6 +639,105 @@ pub(crate) mod dev {
     fn plain_first_enabled_from(v: Option<&str>) -> bool { v.is_some_and(|v| v != "0") }
     fn plain_first_enabled() -> bool { plain_first_enabled_from(std::env::var("STRATA_DS_PLAIN_FIRST").ok().as_deref()) }
     #[test]
+    fn mem_available_opt_reads_linux_telemetry() {
+        #[cfg(target_os = "linux")]
+        assert!(mem_available_opt().is_some_and(|v| v > 0), "Linux MemAvailable must be readable and positive");
+        #[cfg(not(target_os = "linux"))]
+        assert!(mem_available_opt().is_none());
+    }
+
+    #[test]
+    fn mem_available_parse_fails_closed() {
+        assert_eq!(parse_mem_available("MemTotal: 100 kB\nMemAvailable: 2048 kB\n"), Some(2048 * 1024));
+        assert_eq!(parse_mem_available("MemAvailable:\t 0 kB\n"), None, "zero is not usable telemetry");
+        assert_eq!(parse_mem_available("MemAvailable: oops kB\n"), None, "malformed value fails closed");
+        assert_eq!(parse_mem_available("MemAvailable:\n"), None, "missing value fails closed");
+        assert_eq!(parse_mem_available("MemTotal: 4096 kB\n"), None, "missing field fails closed");
+    }
+
+    #[test]
+    fn nemo_unregister_mapped_clears_only_imported_ranges() {
+        let mut d = Dev::default();
+        let empty = || Buf::new(0, 0, ());
+        d.parts.push(Part { index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
+            stage: empty(), bytes: 0, budget: 0, room: 0, device: 0, hits: 0, fills: 0, scr: Mutex::new(empty()),
+            slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None });
+        let (a, outside) = (0x1000usize, 0x8000usize);
+        let len = 0x100usize;
+        d.nemo_register_mapped(a, 0x100, 0x100, 16, false);
+        d.nemo_register_mapped(outside, 0x200, 0x100, 16, false);
+        // Slots: 0 is an imported interior slot, 1 is unrelated, 2 is an imported tail slot.
+        d.parts[0].ts.push(GpuTensor::new(GgmlType::F32, 4, 4, Buf::new(a as u64, 64, ())));
+        d.parts[0].ts.push(GpuTensor::new(GgmlType::F32, 4, 4, Buf::new(outside as u64, 64, ())));
+        d.parts[0].ts.push(GpuTensor::new(GgmlType::F32, 4, 4, Buf::new((a + 0x80) as u64, 64, ())));
+        d.mapped_ids.insert((a + 0x40, 0x20), 0u32);
+        d.mapped_ids.insert((outside, 0x20), 1u32);
+        d.mapped_ids.insert((a + 0x80, 0x20), 2u32);
+        // Boundary and overlap edges: [a, a+len) is half-open.
+        d.mapped_ids.insert((a + len, 0x20), 3u32);
+        d.mapped_ids.insert((a + len - 8, 8), 4u32);
+        d.mapped_ids.insert((a - 0x10, 0x20), 5u32);
+        d.mapped_ids.insert((a - 0x20, 0x20), 6u32);
+        d.nemo_unregister_mapped(&[(a, len)]);
+        assert!(!d.nemo_bulk_has(a), "imported bulk entry must be removed");
+        assert!(d.nemo_bulk_has(outside), "unrelated bulk entry must stay");
+        assert!(!d.mapped_ids.contains_key(&(a + 0x40, 0x20)), "imported mapped id must be removed");
+        assert!(d.mapped_ids.contains_key(&(outside, 0x20)), "unrelated mapped id must stay");
+        assert!(d.mapped_ids.contains_key(&(a + len, 0x20)), "entry starting at the end boundary must stay");
+        assert!(d.mapped_ids.contains_key(&(a - 0x20, 0x20)), "entry ending at the start boundary must stay");
+        assert!(!d.mapped_ids.contains_key(&(a + len - 8, 8)), "overlapping tail entry must be removed");
+        assert!(!d.mapped_ids.contains_key(&(a - 0x10, 0x20)), "overlapping head entry must be removed");
+        assert_eq!(d.parts[0].ts.len(), 2, "the imported tail slot must be reclaimed");
+        assert_eq!(d.parts[0].free_ts.iter().copied().collect::<Vec<_>>(), vec![0], "the interior slot becomes a free hole");
+        assert_eq!(d.parts[0].ts[0].ptr, 0, "imported tensor id must be zeroed");
+        assert_eq!(d.parts[0].ts[0].rows, 0);
+        assert_eq!(d.parts[0].ts[1].ptr, outside as u64, "unrelated tensor id must stay");
+        // A range starting at the end of the imported span does not match it (half-open).
+        d.nemo_register_mapped(outside + 0x100, 0x300, 0x100, 16, false);
+        d.nemo_unregister_mapped(&[(a, len)]);
+        assert!(d.nemo_bulk_has(outside + 0x100), "boundary-adjacent entry must stay");
+    }
+
+    #[test]
+    fn expert_pair_strides_rejects_malformed_shapes() {
+        let (us, ds) = (4 * 12, 3 * 16); // 4 rows x 3 cols and 3 rows x 4 cols of f32 per expert
+        let up_data = vec![0u8; us * 2];
+        let dn_data = vec![0u8; ds * 2];
+        let up = Mat { data: &up_data, ty: GgmlType::F32, rows: 8, cols: 3, cpu: true, gpu: None, scale: 1.0 };
+        let down = Mat { data: &dn_data, ty: GgmlType::F32, rows: 6, cols: 4, cpu: true, gpu: None, scale: 1.0 };
+        assert_eq!(Dev::expert_pair_strides(&up, &down, 2), Some((us, ds)));
+        assert_eq!(Dev::expert_pair_strides(&up, &down, 0), None, "zero experts must not divide");
+        assert_eq!(Dev::expert_pair_strides(&up, &down, 3), None, "rows not divisible by n_expert");
+        let scaled = Mat { scale: 2.0, ..up };
+        assert_eq!(Dev::expert_pair_strides(&scaled, &down, 2), None, "non-unit scale");
+        let short = Mat { data: &up_data[..up_data.len() - 4], ..up };
+        assert_eq!(Dev::expert_pair_strides(&short, &down, 2), None, "stride * n_expert mismatch");
+        let bad_data = vec![0u8; 64 * 2]; // 4 rows x 4 cols of f32 per expert
+        let mismatched = Mat { data: &bad_data, cols: 4, ..up };
+        assert_eq!(Dev::expert_pair_strides(&mismatched, &down, 2), None, "up/down dimensions must match");
+    }
+
+    #[test]
+    fn host_cache_victim_respects_layer_fair_share() {
+        let cell = |key, stamp, layer| HostCell { key, len: 64, stamp, layer };
+        let cache = |cells: [Vec<HostCell>; 2]| HostCache { cells, map: Default::default(), stamp: 0 };
+        // Own layer's oldest untouched cell wins over another layer's older cell.
+        let c = cache([vec![cell(1, 1, 1), cell(2, 10, 2)], vec![cell(3, 0, 2), cell(4, 5, 1)]]);
+        assert_eq!(c.victim(20, 1), Some((0, 0)));
+        // No own cells: donate only from a layer above total_cells / active_layers (4 / 3 = 1).
+        let c = cache([vec![cell(1, 1, 2), cell(2, 2, 2)], vec![cell(3, 3, 2), cell(4, 0, 3)]]);
+        assert_eq!(c.victim(20, 1), Some((0, 0)), "layer 2 has 3 cells, layer 3 only 1");
+        // No layer above its fair share: borrow the oldest untouched cell, never a free one.
+        let c = cache([vec![cell(1, 1, 2), cell(0, 0, 0)], vec![cell(2, 2, 3), cell(0, 0, 0), cell(0, 0, 0)]]);
+        assert_eq!(c.victim(20, 1), Some((0, 0)), "fallback ignores free cells");
+        // Cells touched in the current call are protected; all-protected returns None.
+        let c = cache([vec![cell(1, 20, 1), cell(2, 20, 2)], vec![cell(3, 20, 2), cell(4, 10, 3)]]);
+        assert_eq!(c.victim(20, 1), Some((1, 1)), "only the untouched layer-3 cell is evictable");
+        let c = cache([vec![cell(1, 20, 1), cell(2, 21, 2)], vec![cell(3, 22, 2), cell(4, 23, 3)]]);
+        assert_eq!(c.victim(20, 1), None, "all cells are protected hits");
+    }
+
+    #[test]
     fn gpu_fraction_takes_one_value_or_a_pair() {
         let gb = |n: usize| n << 30;
         assert_eq!([gpu_fraction("", gb(4)), gpu_fraction("0.9", gb(4)), gpu_fraction("x", gb(4))], [0.8, 0.9, 0.8]);
@@ -671,7 +816,7 @@ pub(crate) mod dev {
         let mut d = Dev::default();
         d.parts.push(Part { index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
             stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
-            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None });
         let heap: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
         crate::weights::NO_FIT.set(true);
         let src = [0u8; 64];
@@ -687,7 +832,7 @@ pub(crate) mod dev {
         let mut d = Dev::default();
         d.parts.push(Part { index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
             stage: empty(), bytes: 0, budget: 1 << 30, room: 1 << 30, device: 0, hits: 0, fills: 0,
-            scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None });
         let (tensor, other) = ([0u8; 64], [0u8; 64]);
         let first: Vec<u8> = (0..4usize << 20).map(|i| (i % 251) as u8 + 1).collect();
         let id = d.upload_heap(&tensor, &first, GgmlType::F32, 1024, 1024, 1.0);
@@ -744,7 +889,7 @@ pub(crate) mod dev {
                 }
                 let empty = || Buf::new(0, 0, ());
                 d.parts.push(Part { index: device, be, ts, x: empty(), y: empty(), stage: empty(), bytes: 384, budget: 384, room: 0,
-                    device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), free_ts: Default::default(), arena: vec![], dense: None });
+                    device, hits: 0, fills: 0, scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None });
             }
             (d, mem, fail)
         };
@@ -929,7 +1074,7 @@ pub(crate) mod dev {
         let slots = Mutex::new(Buf::new(0, 0, ()));
         let part = Part {
             index: 0, be, ts: vec![], x, y, stage, bytes: 0, budget: 256 << 20, room: 0, device: 0, hits: 0, fills: 0,
-            scr, slots, free_ts: Default::default(), arena: vec![], dense: None,
+            scr, slots, host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
         };
         let mut d = Dev { parts: vec![part], ..Default::default() };
         let (n_exp, nl, nf, k, lim, eps) = (4usize, 256usize, 256usize, 2usize, 16.0f32, 1e-5f32);
@@ -1409,15 +1554,98 @@ pub(crate) mod dev {
         pub fn nemo_resident_pair(&self, up: &Mat, down: &Mat) -> bool {
             [up, down].iter().all(|m| self.nemo_bulk.contains_key(&(m.data.as_ptr() as usize)))
         }
+        /// Whether a stacked tensor's host pointer is registered as a bulk resident/mapped pair.
+        pub(crate) fn nemo_bulk_has(&self, ptr: usize) -> bool { self.nemo_bulk.contains_key(&ptr) }
+        /// Host import alignment of the first backend (0 when unsupported).
+        pub(crate) fn nemo_host_import_align(&self) -> usize {
+            self.parts.first().map_or(0, |p| p.be.host_import_align())
+        }
+        pub(crate) fn nemo_unified(&self) -> bool {
+            self.parts.first().is_some_and(|p| p.be.unified_memory() && !p.be.pin_cold_only())
+        }
+        pub(crate) fn nemo_pin_host(&mut self, data: &[u8]) -> anyhow::Result<bool> {
+            match self.parts.first() { Some(p) => p.be.pin_host(data), None => Ok(false) }
+        }
+        pub(crate) fn nemo_unpin_host(&mut self, data: &[u8]) {
+            if let Some(p) = self.parts.first() { p.be.unpin_host(data); }
+        }
+        pub(crate) fn nemo_host_ptr(&self, data: &[u8]) -> Option<u64> {
+            self.parts.first()?.be.host_ptr(data)
+        }
+        pub(crate) fn nemo_host_is_pinned(&self, data: &[u8]) -> bool {
+            self.parts.first().is_some_and(|p| p.be.host_is_pinned(data))
+        }
+        /// Register an imported host tensor as a normal bulk-resident pair (no allocation, no eviction).
+        pub(crate) fn nemo_register_mapped(&mut self, data_ptr: usize, base: u64, len: usize, stride: usize, soa: bool) {
+            self.nemo_bulk.insert(data_ptr, (Buf::new(base, len, ()), base, stride, soa));
+        }
+        /// Remove bulk registrations and cached mapped tensor ids whose host pointers fall inside
+        /// imported tensor ranges, before the mappings are unpinned/dropped. A later model must not
+        /// resolve stale registrations to freed device addresses. Dead `ts` slots go back to their
+        /// part's free list so repeated model loads do not grow the tensor table.
+        /// Drop the persistent host-cell cache and pending slot signals (sync first) so a later
+        /// model cannot alias stale host-pointer-keyed cells after mmap address reuse.
+        pub(crate) fn nemo_clear_staging_cache(&mut self) {
+            if let Some(p) = self.parts.first() {
+                let busy = p.host_stage.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                    .is_some_and(|h| h.cache.is_some() || h.pending.is_some() || h.slots.iter().any(|s| s.signal.is_some()));
+                if busy { let _ = p.be.sync(); }
+            }
+            if let Some(p) = self.parts.first_mut() {
+                if let Some(h) = p.host_stage.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    h.cache = None;
+                    h.pending = None;
+                    for s in h.slots.iter_mut() { s.signal = None; }
+                }
+            }
+        }
+        pub(crate) fn nemo_unregister_mapped(&mut self, ranges: &[(usize, usize)]) {
+            if ranges.is_empty() { return; }
+            let inside = |p: usize| ranges.iter().any(|&(a, l)| p >= a && p < a.saturating_add(l));
+            let overlaps = |p: usize, n: usize| ranges.iter().any(|&(a, l)| p < a.saturating_add(l) && p.saturating_add(n) > a);
+            self.nemo_bulk.retain(|&k, _| !inside(k));
+            let mut dead = Vec::new();
+            self.mapped_ids.retain(|&(p, n), &mut id| {
+                if overlaps(p, n) { dead.push(id); false } else { true }
+            });
+            dead.sort_unstable();
+            dead.dedup();
+            for id in dead {
+                let gpu = gpu_of(id);
+                let slot = (id & ((1 << SHIFT) - 1)) as usize;
+                if let Some(p) = self.parts.get_mut(gpu) {
+                    if slot < p.ts.len() {
+                        give_ts(&mut p.ts, &mut p.free_ts, slot);
+                    }
+                }
+            }
+        }
+
+        /// Per-expert byte strides of a stacked expert pair when it has the layout `preload_experts`
+        /// and zero-copy import accept: unit scale, whole rows per expert and matching up/down
+        /// dimensions, with stacked byte lengths exactly `stride * n_expert`.
+        pub(crate) fn expert_pair_strides(up: &Mat, down: &Mat, n_expert: usize) -> Option<(usize, usize)> {
+            if n_expert == 0 || up.scale != 1.0 || down.scale != 1.0 { return None; }
+            let upr = up.rows.checked_div(n_expert)?;
+            let dnr = down.rows.checked_div(n_expert)?;
+            if up.rows % n_expert != 0 || down.rows % n_expert != 0
+                || upr == 0 || dnr == 0 || up.cols == 0 || down.cols == 0
+                || up.cols != dnr || upr != down.cols { return None; }
+            let row_bytes = |m: &Mat| m.cols.checked_div(m.ty.block_elems())?.checked_mul(m.ty.block_bytes());
+            let us = upr.checked_mul(row_bytes(up)?)?;
+            let ds = dnr.checked_mul(row_bytes(down)?)?;
+            if us == 0 || ds == 0
+                || us.checked_mul(n_expert)? != up.data.len()
+                || ds.checked_mul(n_expert)? != down.data.len() { return None; }
+            Some((us, ds))
+        }
 
         /// Upload two whole stacked expert tensors into device memory and register every expert slice as resident.
         /// Returns the number of experts registered (0 when the budget has no room or the shape is inconsistent).
         pub fn preload_experts(&mut self, up: &Mat, down: &Mat, n_expert: usize) -> usize {
-            if self.parts.is_empty() || n_expert == 0 || up.scale != 1.0 || down.scale != 1.0 { return 0; }
+            if self.parts.is_empty() { return 0; }
+            let Some((us, ds)) = Self::expert_pair_strides(up, down, n_expert) else { return 0 };
             let (upr, dnr) = (up.rows / n_expert, down.rows / n_expert);
-            if up.rows % n_expert != 0 || down.rows % n_expert != 0 { return 0; }
-            let (us, ds) = (upr * up.ty.row_bytes(up.cols as u64), dnr * down.ty.row_bytes(down.cols as u64));
-            if us * n_expert != up.data.len() || ds * n_expert != down.data.len() { return 0; }
             let d = 0usize;
             let p = &mut self.parts[d];
             let total = up.data.len() + down.data.len();
@@ -2871,7 +3099,7 @@ pub(crate) mod dev {
         /// in expert batches while every projection, route, combine and finish stays on the device. None when a
         /// batch cannot fit or the matrices have inconsistent layouts (the caller falls back).
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_moe_chunk_experts_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: u64, nt: usize, k: usize,
+        pub fn nemo_moe_chunk_experts_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], layer: usize, x: u64, nt: usize, k: usize,
             lim: f32, combined_addr: u64, act_exp: u64, down_exp: u64, lat_up: &Mat, rnorm: u64, shared: u64, out: u64, eps: f32) -> Option<()> {
             use crate::backend::GEMM_BM;
             let p = self.parts.first()?;
@@ -2926,7 +3154,7 @@ pub(crate) mod dev {
             }
             // Bounded reusable staging buffer: only missing matrices are copied, in expert batches.
             let cap: usize = std::env::var("STRATA_NEMO_STAGE_MB").ok().and_then(|v| v.parse::<usize>().ok())
-                .map_or(192 << 20, |mb| mb << 20);
+                .map_or(192 << 20, |mb| mb.saturating_mul(1 << 20));
             let need = |m: &Mat| if staged(m) { m.data.len().next_multiple_of(64) } else { 0 };
             let mut needs = vec![0usize; n];
             for i in 0..n { needs[i] = need(&ups[i]) + need(&downs[i]); }
@@ -2963,10 +3191,15 @@ pub(crate) mod dev {
             let mut dev_slots = p.slots.lock().unwrap();
             let mut host_stage = p.host_stage.lock().unwrap();
             let slot_cap = max_batch.next_multiple_of(256) + 4 * tile_words;
+            let host_mem_ok = if cfg!(target_os = "linux") {
+                mem_available_opt().is_some_and(|m| m >= slot_cap.saturating_mul(2).saturating_add(4usize << 30))
+            } else {
+                mem_available() >= slot_cap.saturating_mul(2).saturating_add(4usize << 30)
+            };
             let mut host_mode = std::env::var("STRATA_NEMO_HOST_STAGE").as_deref() != Ok("0")
                 && max_batch > 0
                 && p.be.signal_waiter().is_some()
-                && mem_available() >= slot_cap.saturating_mul(2).saturating_add(4usize << 30);
+                && host_mem_ok;
             if host_mode {
                 let grow = host_stage.as_ref().is_none_or(|h| h.slots.iter().any(|s| s.cap < slot_cap));
                 if grow {
@@ -2987,7 +3220,8 @@ pub(crate) mod dev {
             if !host_mode && dev_slots.len() < max_batch { *dev_slots = p.be.alloc(max_batch.next_multiple_of(256)).ok()?; }
             // Short verification batches reuse expert matrices across consecutive tokens (one
             // token is shared between adjacent verify pairs). Fixed 2 MiB cells in both host
-            // staging slots act as an LRU cache; misses still fill in parallel.
+            // staging slots act as a layer-partitioned fair-share LRU cache; misses still fill in
+            // parallel.
             let (mut staged_count, mut cells_ok) = (0usize, true);
             for i in 0..n {
                 for m in [&ups[i], &downs[i]] {
@@ -3007,7 +3241,9 @@ pub(crate) mod dev {
                 let cells = [vec![HostCell::default(); st.slots[0].cap / HOST_CELL],
                              vec![HostCell::default(); st.slots[1].cap / HOST_CELL]];
                 st.cache = Some(HostCache { cells, map: std::collections::HashMap::new(), stamp: 0 });
-            } else if !cache_mode && let Some(st) = host_stage.as_mut() {
+            } else if !cache_mode && staged_count > 0 && let Some(st) = host_stage.as_mut() {
+                // Calls with no staged matrices (resident or zero-copy mapped layers) do not use the
+                // host staging slots, so keep the persistent cache for the remaining spilled layers.
                 if st.cache.is_some() {
                     let waiter = st.waiter.clone();
                     for s in st.slots.iter_mut() {
@@ -3032,13 +3268,13 @@ pub(crate) mod dev {
                     let cache = st.cache.as_mut().unwrap();
                     cache.stamp += 1;
                     let cur = cache.stamp;
-                    let mut misses: Vec<(usize, &[u8])> = Vec::new(); // (destination cell index encoded, src)
+                    let mut misses: Vec<(usize, usize, &[u8])> = Vec::new(); // (slot, cell, src)
                     // Mark all hits first so they cannot become eviction victims this call.
                     let mut staged_list: Vec<(usize, usize, &Mat)> = Vec::new();
                     for i in s..e {
                         for (side, m) in [(0usize, &ups[i]), (1usize, &downs[i])] {
                             if !staged(m) { continue; }
-                            staged_mats += 1; staged_bytes += m.data.len();
+                            staged_mats += 1;
                             staged_list.push((side, i, m));
                         }
                     }
@@ -3058,44 +3294,39 @@ pub(crate) mod dev {
                         miss_idx.push(idx);
                     }
                     // Evict the coldest cells if no free cell remains, then wait for prior GPU reads.
+                    // Fair-share per layer keeps earlier layers' cells from thrashing each other.
                     let mut evict_wait = false;
                     for &idx in &miss_idx {
                         let (side, i, m) = staged_list[idx];
                         let key = m.data.as_ptr() as usize;
                         let len = m.data.len();
+                        if len > HOST_CELL { return None; }
                         let mut slot0_free = cache.cells[0].iter().position(|c| c.key == 0);
                         if slot0_free.is_none() { slot0_free = cache.cells[1].iter().position(|c| c.key == 0).map(|p| p + cache.cells[0].len()); }
                         let loc = if let Some(flat) = slot0_free {
                             if flat < cache.cells[0].len() { (0, flat) } else { (1, flat - cache.cells[0].len()) }
                         } else {
-                            let mut best: Option<(usize, usize, u64)> = None;
-                            for si in 0..2 {
-                                for (ci, c) in cache.cells[si].iter().enumerate() {
-                                    if c.stamp >= cur { continue; }
-                                    if best.is_none_or(|(_, _, s)| c.stamp < s) { best = Some((si, ci, c.stamp)); }
-                                }
-                            }
-                            let (si, ci) = match best { Some((a, b, _)) => (a, b), None => return None };
+                            let (si, ci) = cache.victim(cur, layer)?;
                             let old = cache.cells[si][ci].key;
                             if old != 0 { cache.map.remove(&old); }
                             evict_wait = true;
                             (si, ci)
                         };
                         let cell = &mut cache.cells[loc.0][loc.1];
-                        *cell = HostCell { key, len, stamp: cur };
+                        *cell = HostCell { key, len, stamp: cur, layer };
                         cache.map.insert(key, loc);
                         let ptr = st.slots[loc.0].buf.addr() + (loc.1 * HOST_CELL) as u64;
                         if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
-                        misses.push((loc.0 * 4096 + loc.1, m.data));
+                        misses.push((loc.0, loc.1, m.data));
                         cache_misses += 1;
+                        // Physical upload traffic only; cache hits transfer nothing.
+                        staged_bytes += len;
                     }
                     if evict_wait {
                         if let Some(sig) = st.pending.take() { (st.waiter)(sig).ok()?; }
                     }
                     let bases = st.slots.iter().map(|s| s.ptr).collect::<Vec<_>>();
-                    misses.par_iter().for_each(|(cell, src)| unsafe {
-                        let si = cell / 4096;
-                        let ci = cell % 4096;
+                    misses.par_iter().for_each(|&(si, ci, src)| unsafe {
                         let base = bases[si] + ci * HOST_CELL;
                         std::ptr::copy_nonoverlapping(src.as_ptr(), base as *mut u8, src.len())
                     });
@@ -3516,6 +3747,7 @@ pub(crate) mod dev {
                                   q: &[f32], iq: &[f32], iw: &[f32], nt: usize, n: usize) -> Option<Vec<f32>> {
             let p = self.parts.first()?;
             let be = &*p.be;
+            if !be.nemo_sparse_ok() { return None; }
             // One score workgroup per eight keys on Vulkan. Keep CUDA's
             // existing limit and slice long prompt chunks by query rows.
             let limit = match be.name() { "vulkan" => 262144, "cuda" => 32768, _ => return None };
@@ -3566,7 +3798,7 @@ pub(crate) mod dev {
             let p = self.parts.first()?;
             // CUDA currently uses host attention. Avoid uploading Q and the full
             // prefix K/V only to hit the unsupported backend method.
-            if p.be.name() == "cuda" { return None; }
+            if p.be.name() == "cuda" || !p.be.nemo_sparse_ok() { return None; }
             let n = p0 + nt;
             if nt == 0 || nh == 0 || hd == 0 || n > 2048 || hd > 256 || q.len() != nt * nh * hd
                 || kc.len() < n * hd || vc.len() < n * hd { return None; }

@@ -824,6 +824,8 @@ pub trait Backend: Send {
     }
     /// Whether the f16 NemoChonk target K/V/index cache layout is available.
     fn nemo_f16_kv(&self) -> bool { false }
+    /// Whether the backend's sparse/dense NemoChonk attention kernels fit this device's workgroup and shared-memory limits.
+    fn nemo_sparse_ok(&self) -> bool { true }
     #[allow(clippy::too_many_arguments)]
     fn nemo_kv_f16(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv_f16 not implemented", self.name())

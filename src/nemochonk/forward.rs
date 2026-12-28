@@ -188,6 +188,10 @@ pub struct NemoModel<'a> {
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
+    /// Tensor slices imported for zero-copy spilled experts: (address, length), unregistered on drop.
+    _host_imports: Vec<(usize, usize)>,
+    /// Private writable file mappings backing imported expert tensor slices. Must outlive every `Mat` slice.
+    _host_maps: Vec<memmap2::MmapMut>,
 }
 
 /// A small tensor as f32 values, read from the host map (a GPU copy of it would never be used).
@@ -375,6 +379,148 @@ fn proj(ms: &[&Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
 
 fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f16::from_f32(v).to_f32()) }
 
+/// A private writable (copy-on-write) mapping of a model tensor, with enough padding that the
+/// absolute range rounded outward to `align` stays inside the mapping. Returns the mapping and
+/// the byte offset of the tensor data inside it.
+fn private_tensor_map(file: &std::fs::File, file_off: u64, len: usize, align: usize) -> Option<(memmap2::MmapMut, usize)> {
+    let align = align.max(4096) as u64;
+    let file_len = file.metadata().ok()?.len();
+    let aligned_off = file_off & !(align - 1);
+    let map_off = aligned_off.saturating_sub(align);
+    let in_map = (file_off - map_off) as usize;
+    let want = in_map.checked_add(len)?.checked_add(2 * align as usize)?;
+    let avail = usize::try_from(file_len.saturating_sub(map_off)).ok()?;
+    let map_len = want.min(avail);
+    if in_map.checked_add(len)? > map_len { return None; }
+    let map = unsafe { memmap2::MmapOptions::new().offset(map_off).len(map_len).map_copy(&*file).ok()? };
+    let start = map.as_ptr() as usize + in_map;
+    let aligned_base = start & !(align as usize - 1);
+    let aligned_end = (start + len + align as usize - 1) & !(align as usize - 1);
+    if aligned_base < map.as_ptr() as usize || aligned_end > map.as_ptr() as usize + map.len() { return None; }
+    Some((map, in_map))
+}
+
+/// Shape/type invariants for a spilled expert pair that `import_spilled_experts` may map from the
+/// file. Mirrors `preload_experts` and requires `data.len()` to equal the file tensor span and
+/// `stride * n_expert`, so malformed or repacked tensors fall back to staging instead of mapping.
+fn importable_expert_pair(up: &Mat, down: &Mat, n_expert: usize,
+    up_file: (crate::quant::GgmlType, usize), down_file: (crate::quant::GgmlType, usize)) -> Option<(usize, usize)> {
+    let (us, ds) = crate::deepseek::mat::dev::Dev::expert_pair_strides(up, down, n_expert)?;
+    (up.ty == up_file.0 && down.ty == down_file.0
+        && up.data.len() == up_file.1 && down.data.len() == down_file.1
+        && us.checked_mul(n_expert)? == up_file.1
+        && ds.checked_mul(n_expert)? == down_file.1).then_some((us, ds))
+}
+
+/// Import spilled routed-expert tensors zero-copy on a unified-memory backend when there is enough
+/// headroom, replacing repeated staging copies and enabling the direct GPU verify path for them.
+fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deepseek::mat::dev::Dev) {
+    if std::env::var("STRATA_NEMO_ZERO_COPY").as_deref() == Ok("0") { return; }
+    if !dev.nemo_unified() { return; }
+    let align = dev.nemo_host_import_align();
+    if align == 0 { return; }
+    let cfg = &model.cfg;
+    let attn_layers = cfg.n_head_kv.iter().filter(|&&h| h > 0).count();
+    // Reserve for the worst-case (f32) cache format; f16 is smaller when active. Fail closed if
+    // the Linux memory telemetry cannot be read. Also leave the two host-staging slots for any
+    // remaining spilled layers so indirect imports do not disable the faster staging path.
+    let kv_bytes = attn_layers.saturating_mul(cfg.n_ctx).saturating_mul((2 * cfg.head_dim + cfg.idx_dim) * 4);
+    let stage_mb = std::env::var("STRATA_NEMO_STAGE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(192);
+    let reserve = kv_bytes.saturating_add(5usize << 30).saturating_add(2usize.saturating_mul(stage_mb.saturating_mul(1 << 20)));
+    let Some(available) = crate::deepseek::mat::dev::mem_available_opt() else { return; };
+    let mut budget = available.saturating_sub(reserve);
+    if let Some(mb) = std::env::var("STRATA_NEMO_ZERO_COPY_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
+        budget = budget.min(mb.saturating_mul(1 << 20));
+    }
+    if budget < 1 << 20 { return; }
+    let t0 = std::time::Instant::now();
+    let (mut used, mut layers, mut imported, mut skipped) = (0usize, 0usize, 0usize, 0usize);
+    for il in 0..model.layers.len() {
+        let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &model.layers[il].ffn else { continue };
+        let (up_ty, down_ty) = (up_exps.ty, down_exps.ty);
+        let (up_ptr, down_ptr) = (up_exps.data.as_ptr() as usize, down_exps.data.as_ptr() as usize);
+        if dev.nemo_bulk_has(up_ptr) || dev.nemo_bulk_has(down_ptr) { continue; }
+        // Whole-file `STRATA_MAP_EXPERTS` pins these tensors already; importing them again would
+        // register overlapping pages and count their budget twice.
+        if dev.nemo_host_is_pinned(up_exps.data) || dev.nemo_host_is_pinned(down_exps.data) { continue; }
+        let (up_name, down_name) = (format!("blk.{il}.ffn_up_exps.weight"), format!("blk.{il}.ffn_down_exps.weight"));
+        let (up_span, down_span) = match (g.tensor_file_span(&up_name), g.tensor_file_span(&down_name)) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => { skipped += 1; continue; }
+        };
+        let file_ty = |name: &str| g.tensors.get(name).and_then(|t| crate::quant::GgmlType::from_u32(t.ty).ok());
+        let (Some(up_ft), Some(down_ft)) = (file_ty(&up_name), file_ty(&down_name)) else { skipped += 1; continue; };
+        let Some((up_stride, down_stride)) = importable_expert_pair(up_exps, down_exps, cfg.n_expert,
+            (up_ft, up_span.2), (down_ft, down_span.2)) else { skipped += 1; continue; };
+        let (up_len, down_len) = (up_span.2, down_span.2);
+        let pair = up_len.saturating_add(down_len);
+        if used.saturating_add(pair) > budget { skipped += 1; continue; }
+        if let (Some((up_map, up_at)), Some((down_map, down_at))) = (
+            private_tensor_map(&up_span.0, up_span.1, up_len, align),
+            private_tensor_map(&down_span.0, down_span.1, down_len, align)) {
+            let up_slice = unsafe { std::slice::from_raw_parts(up_map.as_ptr().add(up_at), up_len) };
+            let down_slice = unsafe { std::slice::from_raw_parts(down_map.as_ptr().add(down_at), down_len) };
+            let up_ok = dev.nemo_pin_host(up_slice).unwrap_or(false);
+            let down_ok = up_ok && dev.nemo_pin_host(down_slice).unwrap_or(false);
+            if down_ok {
+                let (Some(up_addr), Some(down_addr)) = (dev.nemo_host_ptr(up_slice), dev.nemo_host_ptr(down_slice)) else {
+                    dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice); skipped += 1; continue;
+                };
+                let aligned = |ty: crate::quant::GgmlType, addr: u64, stride: usize| match ty {
+                    crate::quant::GgmlType::MXFP4 => (addr & 3) == 0 && (stride & 3) == 0,
+                    crate::quant::GgmlType::IQ3S | crate::quant::GgmlType::IQ3XXS => (addr & 1) == 0 && (stride & 1) == 0,
+                    _ => false,
+                };
+                if !aligned(up_ty, up_addr, up_stride) || !aligned(down_ty, down_addr, down_stride) {
+                    dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice); skipped += 1; continue;
+                }
+                let (up_key, down_key) = (up_slice.as_ptr() as usize, down_slice.as_ptr() as usize);
+                let (up_len_used, down_len_used) = (up_slice.len(), down_slice.len());
+                if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &mut model.layers[il].ffn {
+                    up_exps.data = unsafe { std::slice::from_raw_parts(up_slice.as_ptr(), up_len_used) };
+                    down_exps.data = unsafe { std::slice::from_raw_parts(down_slice.as_ptr(), down_len_used) };
+                }
+                model._host_imports.push((up_slice.as_ptr() as usize, up_len));
+                model._host_imports.push((down_slice.as_ptr() as usize, down_len));
+                model._host_maps.push(up_map);
+                model._host_maps.push(down_map);
+                dev.nemo_register_mapped(up_key, up_addr, up_len, up_stride, false);
+                dev.nemo_register_mapped(down_key, down_addr, down_len, down_stride, false);
+                used += pair; layers += 1; imported += 2;
+                continue;
+            }
+            if up_ok { dev.nemo_unpin_host(up_slice); }
+        }
+        skipped += 1;
+    }
+    if layers > 0 {
+        crate::say!("nemochonk: zero-copy mapped {} spilled expert tensors ({} layers, {} MiB) in {:.1} s; {} MiB left for long context/draft",
+            imported, layers, used >> 20, t0.elapsed().as_secs_f64(), available.saturating_sub(used) >> 20);
+    } else if skipped > 0 {
+        crate::say!("nemochonk: zero-copy expert mapping skipped ({} MiB budget, {} layers)", budget >> 20, skipped);
+    }
+}
+
+impl Drop for NemoModel<'_> {
+    fn drop(&mut self) {
+        if let Some(d) = crate::deepseek::mat::dev::get() {
+            let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
+            if !self._host_imports.is_empty() {
+                for &(ptr, len) in &self._host_imports {
+                    let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                    d.nemo_unpin_host(data);
+                }
+                // Drop bulk/mapped registrations after the GPU is idle and before the private
+                // mappings go away, so a later model cannot resolve stale device addresses.
+                d.nemo_unregister_mapped(&self._host_imports);
+            }
+            // Host-pointer-keyed staging cells must not survive into a later model that may
+            // reuse the same mmap virtual addresses.
+            d.nemo_clear_staging_cache();
+        }
+    }
+}
+
 impl<'a> NemoModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = NemoConfig::from_gguf(g)?;
@@ -464,7 +610,7 @@ impl<'a> NemoModel<'a> {
             crate::detail!("nemochonk: {} BF16 matrices on the FP8 grid repacked as MXFP8: {:.2} GB -> {:.2} GB, load {:.1} s",
                 packs.boxes.len(), packs.bf16 as f64 / 1e9, packs.fp8 as f64 / 1e9, t0.elapsed().as_secs_f64());
         }
-        let model = NemoModel {
+        let mut model = NemoModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             emb_cache: Default::default(),
             out_norm: vec_f32(g, "output_norm.weight")?,
@@ -490,6 +636,8 @@ impl<'a> NemoModel<'a> {
             chk: vec![],
             chk_mid: vec![],
             _repacked: packs.boxes,
+            _host_imports: Vec::new(),
+            _host_maps: Vec::new(),
         };
         if let Some(d) = crate::deepseek::mat::dev::get() {
             let t0 = std::time::Instant::now();
@@ -505,6 +653,9 @@ impl<'a> NemoModel<'a> {
             dev.drop_repack_tmp();
             drop(dev);
             crate::say!("nemochonk: {} of {} expert pairs resident on GPU ({} MiB) in {:.1} s", ok, total, bytes >> 20, t0.elapsed().as_secs_f64());
+            let mut dev = d.lock().unwrap();
+            import_spilled_experts(g, &mut model, &mut dev);
+            drop(dev);
         }
         Ok(model)
     }
@@ -1163,7 +1314,7 @@ impl<'a> NemoModel<'a> {
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let nd = self.ndev.as_ref().unwrap();
         let Some(rnorm) = nd.layers[il].ffn.as_ref().and_then(|f| f.rnorm.as_ref()).map(|b| b.addr()) else { return false };
-        d.nemo_moe_chunk_experts_dev(&ups, &downs, &pairs, latent, nt, k, RELU_CLAMP, bufs[0], bufs[1], bufs[2],
+        d.nemo_moe_chunk_experts_dev(&ups, &downs, &pairs, il, latent, nt, k, RELU_CLAMP, bufs[0], bufs[1], bufs[2],
             &lat_up_m, rnorm, shared, upd_dev, cfg.eps).is_some()
     }
 
@@ -1195,7 +1346,8 @@ impl<'a> NemoModel<'a> {
             && self.cfg.head_dim <= 256 && self.cfg.idx_dim <= 256
             && self.ndev.as_ref().is_some_and(|nd| {
                 let d = lock();
-                self.layers.iter().enumerate().all(|(il, l)| match &l.mixer {
+                d.parts.first().is_some_and(|p| p.be.nemo_sparse_ok())
+                    && self.layers.iter().enumerate().all(|(il, l)| match &l.mixer {
                     Mixer::Attn { q, k, v, o, idx_k, .. } => {
                         nd.layers[il].kv.is_some()
                             && [q, k, v, o, idx_k].iter().all(|m| d.part_of(m) == Some(0) && m.gpu != Some(dev::STAGED))
@@ -2660,5 +2812,22 @@ mod tests {
         assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-6);
         assert_eq!(softplus(50.0), 50.0);
         assert!(softplus(-50.0) > 0.0);
+    }
+
+    #[test]
+    fn importable_expert_pair_checks_file_span_and_shape() {
+        use crate::quant::GgmlType::{F32, MXFP4};
+        let (us, ds) = (4 * 12, 3 * 16);
+        let up_data: Vec<u8> = vec![0; us * 2];
+        let down_data: Vec<u8> = vec![0; ds * 2];
+        let up = Mat { data: &up_data, ty: F32, rows: 8, cols: 3, cpu: true, gpu: None, scale: 1.0 };
+        let down = Mat { data: &down_data, ty: F32, rows: 6, cols: 4, cpu: true, gpu: None, scale: 1.0 };
+        assert_eq!(importable_expert_pair(&up, &down, 2, (F32, up_data.len()), (F32, down_data.len())), Some((us, ds)));
+        assert_eq!(importable_expert_pair(&up, &down, 2, (F32, up_data.len() + 4), (F32, down_data.len())), None, "file span mismatch");
+        assert_eq!(importable_expert_pair(&up, &down, 2, (F32, up_data.len()), (F32, down_data.len() - 4)), None, "file span mismatch");
+        assert_eq!(importable_expert_pair(&up, &down, 0, (F32, 0), (F32, 0)), None, "zero experts must not divide");
+        assert_eq!(importable_expert_pair(&up, &down, 2, (MXFP4, up_data.len()), (F32, down_data.len())), None, "file type mismatch");
+        let scaled = Mat { scale: 2.0, ..up };
+        assert_eq!(importable_expert_pair(&scaled, &down, 2, (F32, up_data.len()), (F32, down_data.len())), None, "non-unit scale");
     }
 }

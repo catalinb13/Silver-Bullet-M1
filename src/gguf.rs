@@ -136,7 +136,7 @@ impl Drop for PlePreload {
 /// A mapped model file. `weights::preload` counted its bytes; unmapping takes them off the count, so a file that was
 /// opened only to read its metadata, or the model before a switch, does not make the next one look too large for RAM.
 /// A mapped file; the bool says whether it counts toward the bytes `weights::fits_ram` compares with RAM.
-struct Map(Bytes, PathBuf, bool);
+struct Map(Bytes, PathBuf, bool, std::fs::File);
 
 /// A model file's bytes: the file mapped, or a copy in anonymous memory (`arena`).
 enum Bytes { File(Mmap), Anon(memmap2::MmapMut) }
@@ -464,7 +464,7 @@ impl Gguf {
         if std::env::var_os("STRATA_HUGEPAGE").is_some() {
             let _ = mmap.advise(memmap2::Advice::HugePage);
         }
-        let mut mmap = Map(Bytes::File(mmap), path.to_path_buf(), false);
+        let mut mmap = Map(Bytes::File(mmap), path.to_path_buf(), false, f.try_clone()?);
         let mut c = Cur { b: &mmap.0, p: 0 };
         if c.take(4)? != b"GGUF" { bail!("{}: not a GGUF file", path.display()); }
         let ver = c.u32()?;
@@ -551,6 +551,25 @@ impl Gguf {
         let (mmap, data_offset) = &self.files[t.file];
         let o = data_offset + t.offset as usize;
         &mmap.0[o..o + n]
+    }
+
+    /// Open file handle for the same inode as the original GGUF mapping, absolute file offset and
+    /// byte length of a tensor's raw data. Mapping from this handle avoids a path-replacement race
+    /// and lets unified-memory backends register the tensor's pages zero-copy.
+    pub fn tensor_file_span(&self, name: &str) -> anyhow::Result<(std::fs::File, u64, usize)> {
+        let t = self.tensors.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        let ty = GgmlType::from_u32(t.ty)?;
+        let cols = *t.dims.first().unwrap_or(&0);
+        let row_bytes = (cols / ty.block_elems() as u64).checked_mul(ty.block_bytes() as u64)
+            .context("tensor row size overflow")?;
+        let rows = t.dims.iter().skip(1).try_fold(1u64, |n, &d| n.checked_mul(d)).context("tensor row count overflow")?;
+        let n = usize::try_from(rows.checked_mul(row_bytes).context("tensor byte size overflow")?)
+            .context("tensor byte size overflow")?;
+        if n == 0 { bail!("tensor {name} has zero bytes"); }
+        let (m, data_offset) = &self.files[t.file];
+        if !matches!(m.0, Bytes::File(_)) { bail!("tensor {name} is not file-backed"); }
+        let off = (*data_offset as u64).checked_add(t.offset).context("tensor offset overflow")?;
+        Ok((m.3.try_clone()?, off, n))
     }
 
     /// Raw bytes for auxiliary metadata tensors whose GGML type is not in `GgmlType` (e.g. EAGLE3 `d2t` I32/I64).

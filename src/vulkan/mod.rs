@@ -490,6 +490,13 @@ struct Inner {
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
     mm: bool,
     nemo_rows: bool,
+    /// The device accepts the 512-thread optimized sparse attention workgroups (M1 Max+).
+    nemo_wg512: bool,
+    /// Shared memory required by the baseline sparse/dense attention and selection kernels.
+    nemo_attn_smem: u32,
+    /// Shared memory required by the optimized one-head and two-head sparse attention kernels.
+    nemo_attn_fast_smem: u32,
+    nemo_attend2_smem: u32,
     nemo_score_tile: bool,
     nemo_wide: bool,
     check_nemo_rows: bool,
@@ -985,13 +992,23 @@ impl Vk {
         let drm = if cfg!(target_os = "linux") && dev_props.vendor_id == 0x1002 && dev_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             drm_device(dev_props.vendor_id, dev_props.device_id, std::path::Path::new("/sys/class/drm"))
         } else { None };
+        let nemo_wg512 = limits.max_compute_work_group_invocations >= 512 && limits.max_compute_work_group_size[0] >= 512;
+        let nemo_smem = |names: &[&str]| names.iter().map(|k| spv_smem::shared_bytes(k, &[], 0).unwrap_or(u32::MAX)).max().unwrap_or(u32::MAX);
+        // The baseline sparse/dense attention kernels, the selector and the sparse-only fallbacks
+        // used by `nemo_attn_chunk_dev` gate the device attention path (`nemo_sparse_ok`).
+        let nemo_attn_smem = nemo_smem(&["nemo_attn", "nemo_attn_f16", "nemo_attn_rows", "nemo_attend",
+            "nemo_attend_f16", "nemo_attn_chunk", "nemo_attn_chunk_f16", "nemo_select"]);
+        let nemo_attn_fast_smem = nemo_smem(&["nemo_attend_fast", "nemo_attend_fast_f16"]);
+        let nemo_attend2_smem = nemo_smem(&["nemo_attend2", "nemo_attend2_f16"]);
+        // `nemo_select_wide` has its own `nemo_wide` gate below (1024-thread workgroups, subgroup 32).
+        let nemo_select_wide_smem = nemo_smem(&["nemo_select_wide"]);
         let nemo_rows = tune_flag("STRATA_VK_NEMO_ROWS", dev_props.vendor_id == 0x106b);
         let check_nemo_rows = std::env::var("STRATA_VK_NEMO_ROWS").as_deref() == Ok("check");
         let nemo_wide = tune_flag("STRATA_VK_NEMO_WIDE", dev_props.vendor_id == 0x106b)
             && !wave64 && limits.max_compute_work_group_invocations >= 1024
-            && limits.max_compute_work_group_size[0] >= 1024 && smem_limit >= 16648;
+            && limits.max_compute_work_group_size[0] >= 1024 && smem_limit >= nemo_select_wide_smem;
         let nemo_score_tile = tune_flag("STRATA_VK_NEMO_SCORE_TILE", dev_props.vendor_id == 0x106b);
-        let inner = Inner { nemo_score_tile, nemo_wide, nemo_rows, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
+        let inner = Inner { nemo_score_tile, nemo_wide, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1145,34 +1162,38 @@ impl Inner {
         let mut mem_ok = None;
         let mut idx_ok = 0;
         for &(_, idx) in &chosen {
-            for with_flags in [true, false] {
-                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(if with_flags { vk::MemoryAllocateFlags::DEVICE_ADDRESS } else { vk::MemoryAllocateFlags::empty() });
-                let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
-                    .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
-                    .host_pointer(base as *mut std::ffi::c_void);
-                let mut ai = vk::MemoryAllocateInfo::default().allocation_size(size as u64).memory_type_index(idx);
-                ai = ai.push_next(&mut imp);
-                if with_flags { ai = ai.push_next(&mut flags); }
-                match unsafe { self.dev.allocate_memory(&ai, None) } {
-                    Ok(m) => { mem_ok = Some(m); idx_ok = idx; break; }
-                    Err(e) => last = Some(e),
-                }
+            // The imported buffer is read through buffer references, so the allocation must carry
+            // DEVICE_ADDRESS. Never retry without it: a zero/undefined device address is unsafe.
+            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+                .host_pointer(base as *mut std::ffi::c_void);
+            let mut ai = vk::MemoryAllocateInfo::default().allocation_size(size as u64).memory_type_index(idx);
+            ai = ai.push_next(&mut imp);
+            ai = ai.push_next(&mut flags);
+            match unsafe { self.dev.allocate_memory(&ai, None) } {
+                Ok(m) => { mem_ok = Some(m); idx_ok = idx; break; }
+                Err(e) => last = Some(e),
             }
-            if mem_ok.is_some() { break; }
         }
         let Some(mem) = mem_ok else {
             unsafe { self.dev.destroy_buffer(buf, None) };
             let (hs, hb, hu) = self.heap_stats();
             crate::say!("vulkan: host import of {} MiB failed: allocate_memory {:?} (base {:#x}, align {}, size {}, req {}; heap size {} MiB budget {} MiB usage {} MiB)",
-                size >> 20, last.unwrap(), base, align, size, req.size, hs >> 20, hb >> 20, hu >> 20);
+                size >> 20, last.unwrap_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY), base, align, size, req.size, hs >> 20, hb >> 20, hu >> 20);
             return Ok(None);
         };
         let _idx = idx_ok;
         if let Err(err) = unsafe { self.dev.bind_buffer_memory(buf, mem, 0) } {
-            unsafe { self.dev.free_memory(mem, None); self.dev.destroy_buffer(buf, None) };
+            unsafe { self.dev.destroy_buffer(buf, None); self.dev.free_memory(mem, None) };
             return Err(err.into());
         }
         let addr = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+        if addr == 0 {
+            unsafe { self.dev.destroy_buffer(buf, None); self.dev.free_memory(mem, None) };
+            crate::say!("vulkan: host import of {} MiB failed: zero device address", size >> 20);
+            return Ok(None);
+        }
         self.host_maps.lock().unwrap_or_else(|x| x.into_inner()).push(HostMap { base, end, addr, buf, mem });
         crate::detail!("vulkan: imported {} MiB of host memory (device address {:#x})", size >> 20, addr);
         Ok(Some(addr + (a - base) as u64))
@@ -2896,6 +2917,7 @@ impl Backend for Vk {
         };
         self.run("gemv_q", &spec, [n_rows.div_ceil(8), 1, 1], &[&w.ptr, &xq, &y, &0u64, &0u64, &ids, &(n_rows as u32), &(n_rows as u32), &0u32, &nc, &w.scale, &1.0f32])
     }
+    fn nemo_sparse_ok(&self) -> bool { self.0.nemo_wg512 && self.0.smem_limit >= self.0.nemo_attn_smem }
     fn fast_float_gemv(&self, ty: GgmlType) -> bool {
         use GgmlType::*;
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3345,6 +3367,7 @@ impl Backend for Vk {
         self.run("nemo_index_norm", &[], [nt, 1, 1], &[&x, &w, &b, &y, &(n as u32), &eps])
     }
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(self.nemo_sparse_ok(), "vulkan: Nemo sparse attention needs 512-thread workgroups and {} bytes shared memory (device shared limit {})", self.0.nemo_attn_smem, self.0.smem_limit);
         let qtiles = std::env::var("STRATA_VK_NEMO_SCORE_TILE_Q").as_deref() != Ok("0");
         let (shader, grid) = if self.0.nemo_score_tile && (q | k) & 15 == 0 {
             if qtiles { ("nemo_scores_tile_q24", [nk.div_ceil(32), nt.div_ceil(24), 1]) }
@@ -3358,13 +3381,18 @@ impl Backend for Vk {
     }
 
     fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(self.nemo_sparse_ok(), "vulkan: Nemo sparse attention needs 512-thread workgroups and {} bytes shared memory (device shared limit {})", self.0.nemo_attn_smem, self.0.smem_limit);
         // `STRATA_VK_NEMO_ATTEND_OPT=0` restores the original one-head kernel for controls.
         if std::env::var("STRATA_VK_NEMO_ATTEND_OPT").as_deref() == Ok("0") {
             return self.run("nemo_attend", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
         }
-        // Two heads per workgroup share selected IDs and K/V reads (24.5 KiB shared, 32 KiB limit).
+        // The optimized kernels need 512-thread workgroups and their shared memory; unsupported devices keep the original kernel.
+        if !self.0.nemo_wg512 || self.0.smem_limit < self.0.nemo_attn_fast_smem {
+            return self.run("nemo_attend", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
+        }
+        // Two heads per workgroup share selected IDs and K/V reads (24.5 KiB shared).
         // At small batches one head per workgroup keeps more blocks active across the cores.
-        if nh % 2 == 0 && nt >= 7 && self.0.smem_limit >= 32768 {
+        if nh % 2 == 0 && nt >= 7 && self.0.smem_limit >= self.0.nemo_attend2_smem {
             return self.run("nemo_attend2", &[], [nh / 2, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
         }
         self.run("nemo_attend_fast", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
@@ -3380,6 +3408,7 @@ impl Backend for Vk {
         self.run("nemo_kv_f16", &[], [nt, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
     }
     fn nemo_select_f16(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(self.nemo_sparse_ok(), "vulkan: Nemo sparse attention needs 512-thread workgroups and {} bytes shared memory (device shared limit {})", self.0.nemo_attn_smem, self.0.smem_limit);
         let qtiles = std::env::var("STRATA_VK_NEMO_SCORE_TILE_Q").as_deref() != Ok("0");
         let (shader, grid) = if self.0.nemo_score_tile && (q | k) & 15 == 0 {
             if qtiles { ("nemo_scores_tile_q24_f16", [nk.div_ceil(32), nt.div_ceil(24), 1]) }
@@ -3392,10 +3421,14 @@ impl Backend for Vk {
         self.run(select, &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
     }
     fn nemo_attend_f16(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(self.nemo_sparse_ok(), "vulkan: Nemo sparse attention needs 512-thread workgroups and {} bytes shared memory (device shared limit {})", self.0.nemo_attn_smem, self.0.smem_limit);
         if std::env::var("STRATA_VK_NEMO_ATTEND_OPT").as_deref() == Ok("0") {
             return self.run("nemo_attend_f16", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
         }
-        if nh % 2 == 0 && nt >= 7 && self.0.smem_limit >= 32768 {
+        if !self.0.nemo_wg512 || self.0.smem_limit < self.0.nemo_attn_fast_smem {
+            return self.run("nemo_attend_f16", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
+        }
+        if nh % 2 == 0 && nt >= 7 && self.0.smem_limit >= self.0.nemo_attend2_smem {
             return self.run("nemo_attend2_f16", &[], [nh / 2, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
         }
         self.run("nemo_attend_fast_f16", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
@@ -3405,12 +3438,14 @@ impl Backend for Vk {
         self.run("nemo_attn_f16", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
     }
     fn nemo_attn_chunk_f16(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(self.nemo_sparse_ok(), "vulkan: Nemo attention needs 512-thread workgroups and {} bytes shared memory (device shared limit {})", self.0.nemo_attn_smem, self.0.smem_limit);
         anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk_f16: {} keys of {hd} are over the kernel's limits", p0 + nt);
         let gx = if nh == 16 && hd == 256 && ((q | kc | vc | o) & 15) == 0 { 1 } else { nh };
         self.run("nemo_attn_chunk_f16", &[], [gx, nt, 1], &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale])
     }
 
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(self.nemo_sparse_ok(), "vulkan: Nemo attention needs 512-thread workgroups and {} bytes shared memory (device shared limit {})", self.0.nemo_attn_smem, self.0.smem_limit);
         anyhow::ensure!(p0 + nt <= 2048 && hd <= 256, "nemo_attn_chunk: {} keys of {hd} are over the kernel's limits", p0 + nt);
         let gx = if nh == 16 && hd == 256 && ((q | kc | vc | o) & 15) == 0 { 1 } else { nh };
         // The prefill tile shares K/V across heads, but leaves only two groups

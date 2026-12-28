@@ -321,6 +321,27 @@ mod tests {
         assert_eq!(shared_bytes("gemmi_s_16", &[0, 10, 84, 0, 0], 0).unwrap(), 20992);
     }
 
+    /// NemoChonk sparse/dense attention kernels and the shared-memory gates built from them.
+    #[test]
+    fn nemo_attention_shared_memory_sizes() {
+        // Includes common.glsl's shared `block_sum_s[32]`: the one-head baseline and dense chunk
+        // kernels need 16640 bytes; the two-head kernel adds another 8192-byte score array (24832).
+        assert_eq!(shared_bytes("nemo_attend", &[], 0).unwrap(), 16640);
+        assert_eq!(shared_bytes("nemo_attend_f16", &[], 0).unwrap(), 16640);
+        assert_eq!(shared_bytes("nemo_attend_fast", &[], 0).unwrap(), 16640);
+        assert_eq!(shared_bytes("nemo_attend_fast_f16", &[], 0).unwrap(), 16640);
+        assert_eq!(shared_bytes("nemo_attend2", &[], 0).unwrap(), 24832);
+        assert_eq!(shared_bytes("nemo_attend2_f16", &[], 0).unwrap(), 24832);
+        assert_eq!(shared_bytes("nemo_attn_chunk", &[], 0).unwrap(), 16640);
+        assert_eq!(shared_bytes("nemo_attn_chunk_f16", &[], 0).unwrap(), 16640);
+        // Non-sparse attention fallbacks used by the device attention path.
+        assert_eq!(shared_bytes("nemo_attn", &[], 0).unwrap(), 8448);
+        assert_eq!(shared_bytes("nemo_attn_f16", &[], 0).unwrap(), 8448);
+        assert_eq!(shared_bytes("nemo_attn_rows", &[], 0).unwrap(), 512);
+        assert_eq!(shared_bytes("nemo_select", &[], 0).unwrap(), 2056);
+        assert_eq!(shared_bytes("nemo_select_wide", &[], 0).unwrap(), 16648);
+    }
+
     #[test]
     fn shared_memory_refusal_names_the_kernel_spec_and_both_sizes() {
         let e = check_shared_memory("gemmi_dp", &[0, 10, 84, 0, 0], 0, 0, 40960).unwrap_err().to_string();
