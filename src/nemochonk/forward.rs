@@ -466,7 +466,7 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
     let mut last_available = start_snap.available;
     let mut last_swap = start_snap.swap_in_pages.zip(start_snap.swap_out_pages);
     let mut stopped: Option<String> = None;
-    if let Err(e) = super::memory::admit(Some(&start_snap), last_swap, &policy, 0, reserve, 0) {
+    if let Err(e) = super::memory::admit(Some(&start_snap), None, &policy, 0, reserve, 0) {
         crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, MemAvailable {} MiB)", reserve >> 20, start_snap.available >> 20);
         return;
     }
@@ -510,11 +510,13 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
         // Re-read live memory/pressure/swap state before each layer. `used` is counted as pinned
         // because pinned page-cache pages may still be reported reclaimable in MemAvailable.
         let pre = crate::memory::linux_memory_pressure();
-        if let Some(s) = &pre { last_available = s.available; last_swap = s.swap_in_pages.zip(s.swap_out_pages); }
+        // Compare this snapshot's swap counters against the previous baseline, then advance the
+        // baseline; updating `last_swap` first would make every per-layer churn delta zero.
         if let Err(e) = super::memory::admit(pre.as_ref(), last_swap, &policy, used, reserve, layer_mapped) {
             stopped = Some(format!("before layer {il}: {e}"));
             break;
         }
+        if let Some(s) = &pre { last_available = s.available; last_swap = s.swap_in_pages.zip(s.swap_out_pages); }
         if let (Some((up_map, up_at)), Some((down_map, down_at))) = (
             private_tensor_map(&up_span.0, up_span.1, up_len, align),
             private_tensor_map(&down_span.0, down_span.1, down_len, align)) {

@@ -132,8 +132,8 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     let state_len = h.saturating_mul(dv).saturating_mul(dk);
     let rec = rec_layers(cfg);
     let conv_w = cfg.d_conv.saturating_mul(ch);
-    let work_len = cfg.n_embd.saturating_add(2 * ch).saturating_add(h).saturating_add(r * h)
-        .saturating_add(2 * h * dv).saturating_add(cfg.n_embd);
+    let work_len = cfg.n_embd.saturating_add(2usize.saturating_mul(ch)).saturating_add(h).saturating_add(r.saturating_mul(h))
+        .saturating_add(2usize.saturating_mul(h).saturating_mul(dv)).saturating_add(cfg.n_embd);
     // Host `rec` plus device `NemoGdp` buffers for every recurrent layer.
     let per_rec_host = (cfg.d_conv.saturating_sub(1).saturating_mul(ch).saturating_add(state_len)).saturating_mul(4);
     let per_rec_dev = conv_w.saturating_add(h.saturating_mul(dk)).saturating_add(h).saturating_add(h.saturating_mul(dv))
@@ -148,17 +148,24 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     } else { 0 };
 
     let chunk = opts.chunk.max(1);
-    let gdn_words = 2usize.saturating_mul(ch).saturating_add(h).saturating_add(r * h).saturating_add(2 * h * dv);
-    let attn_words = 2 * cfg.n_head * cfg.head_dim + 2 * cfg.head_dim + cfg.idx_dim + cfg.n_embd + 512 + 4;
+    let gdn_words = 2usize.saturating_mul(ch).saturating_add(h).saturating_add(r.saturating_mul(h))
+        .saturating_add(2usize.saturating_mul(h).saturating_mul(dv));
+    let attn_words = 2usize.saturating_mul(cfg.n_head).saturating_mul(cfg.head_dim)
+        .saturating_add(2usize.saturating_mul(cfg.head_dim)).saturating_add(cfg.idx_dim).saturating_add(cfg.n_embd)
+        .saturating_add(512).saturating_add(4);
     // Shared-expert/routed width (`n_ff_exp`) is multiplied by `n_used` in MoE stage-1 scratch;
     // dense FFN width (`n_ff`) only contributes its own single activation block. Do not use one
     // max width for both: the target dense layers are 12288 wide while routed experts are 4096.
     let routed_ff = cfg.n_ff_exp.iter().copied().max().unwrap_or(0);
     let dense_ff = cfg.n_ff.iter().copied().max().unwrap_or(0);
     let k = cfg.n_used;
-    let sched_words_per_tok = (1 + 1 / 2 + 1 / 3) * 8 * k + 16;
+    // The scheduler allocates `24 + (np + np/2 + np/3) * 8` words with `np = nt * k`; per token
+    // that is at most `8 * (k + k/2 + k/3) < 16 * k`, and `24` is charged per token so the total
+    // remains an upper bound for every `nt >= 1`. `inv_words` is `np` normally and at most `np + 3`
+    // with the optional expert alignment padding, covered by the extra 3 beyond the three `np` slots.
+    let sched_words_per_tok = k.saturating_mul(16).saturating_add(24);
     let moe_words = cfg.n_expert.saturating_add(cfg.latent).saturating_add(routed_ff).saturating_add(cfg.n_embd)
-        .saturating_add(3 * k).saturating_add(cfg.latent).saturating_add(k.saturating_mul(routed_ff))
+        .saturating_add(k.saturating_mul(3).saturating_add(3)).saturating_add(cfg.latent).saturating_add(k.saturating_mul(routed_ff))
         .saturating_add(k.saturating_mul(cfg.latent)).saturating_add(sched_words_per_tok);
     let scratch_words = gdn_words.max(attn_words).max(moe_words).max(dense_ff);
     let prefill_scratch = 4usize.saturating_mul(chunk).saturating_mul(scratch_words);
@@ -369,8 +376,9 @@ pub fn runtime_admission_ok(policy: &PressurePolicy, pinned_mapped: usize, reser
     #[cfg(target_os = "linux")]
     {
         let snap = crate::memory::linux_memory_pressure();
-        let prev = snap.as_ref().and_then(|s| s.swap_in_pages.zip(s.swap_out_pages));
-        admit(snap.as_ref(), prev, policy, pinned_mapped, reserve, need)
+        // Only the current snapshot is available here, so swap churn has no previous baseline;
+        // `None` skips the delta check while `admit` still requires swap telemetry to be present.
+        admit(snap.as_ref(), None, policy, pinned_mapped, reserve, need)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -498,6 +506,28 @@ mod tests {
         s.swap_total = 0;
         s.swap_free = 0;
         assert_eq!(admit(Some(&s), None, &policy, 0, GIB, 0), Ok(()));
+    }
+
+    #[test]
+    fn swap_churn_is_checked_between_older_and_current_snapshots() {
+        let policy = PressurePolicy::default();
+        let reserve = GIB;
+        let first = sample(64 * 1024);
+        let baseline = first.swap_in_pages.zip(first.swap_out_pages);
+        assert_eq!(admit(Some(&first), None, &policy, 0, reserve, 0), Ok(()));
+
+        // A later snapshot churned by more than the threshold: comparing against the older
+        // baseline fails, while comparing the snapshot against itself (the old no-op) would pass.
+        let bump = (32 * MIB / 4096) as u64 + 1;
+        let mut swapped_in = sample(64 * 1024);
+        swapped_in.swap_in_pages = Some(100 + bump);
+        assert!(matches!(admit(Some(&swapped_in), baseline, &policy, 0, reserve, 0), Err(AdmissionFailure::SwapChurn(_))));
+        let self_baseline = swapped_in.swap_in_pages.zip(swapped_in.swap_out_pages);
+        assert_eq!(admit(Some(&swapped_in), self_baseline, &policy, 0, reserve, 0), Ok(()));
+
+        let mut swapped_out = sample(64 * 1024);
+        swapped_out.swap_out_pages = Some(100 + bump);
+        assert!(matches!(admit(Some(&swapped_out), baseline, &policy, 0, reserve, 0), Err(AdmissionFailure::SwapChurn(_))));
     }
 
     #[test]
