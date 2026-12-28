@@ -1,7 +1,9 @@
 //! Vulkan backend on a dynamically loaded libvulkan (`ash`). Every buffer has its own allocation and a device
 //! address, so `Buf` addresses are real pointers that kernels take as push constants. Ops are recorded into an open
-//! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
-//! barrier, which also orders it before the work of later submissions.
+//! command buffer, which a host copy or `sync` submits and waits for. Outside batches every dispatch ends with a
+//! compute barrier, every transfer ends with a full compute+transfer barrier, and transfers open with a full barrier
+//! so a copy or fill cannot read or overwrite memory a prior dispatch touched. `STRATA_VK_FORCE_SYNC` (validation
+//! only) flushes after every dispatch and transfer, bypassing batches, graphs and beside/copy overlap.
 
 use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X, SOA_W, TILES1, TILES2, TILES4, TILES8, TILES16, TILES32, TILES64};
 use crate::quant::GgmlType;
@@ -581,14 +583,19 @@ struct State {
     graphs: HashMap<u64, vk::CommandBuffer>,
     /// The graph being recorded; ops go there instead of `cur`.
     rec: Option<vk::CommandBuffer>,
-    /// Inside `batch`: dispatches get no barrier after them (except quant_xq, read by the GEMV after it). quant_xq
-    /// output has one scratch buffer, so at most one GEMV in a batch may quantize its own input.
+    /// Inside `batch`: dispatches get no barrier after them, except quant_xq and f32_to_f16, which are read by the
+    /// GEMV after them and are therefore bracketed by barriers; callers use `order_dispatch` between other dependent
+    /// dispatches. quant_xq output has one scratch buffer, so at most one GEMV in a batch may quantize its own input.
     batch: bool,
     /// Last activation packed into the single f16 GEMVN scratch in this batch.
     /// Batch inputs are immutable until the closing barrier.
     packed_x: Option<(u64, usize, usize, usize)>,
-    /// True when a transfer op ran since the last full barrier (otherwise compute-only barriers suffice).
+    /// True when a transfer op ran since the last full barrier (otherwise compute-only barriers suffice). Cleared at
+    /// the closing full barrier of a batch.
     dirty_xfer: bool,
+    /// `STRATA_VK_FORCE_SYNC`: validation-only mode that waits after every dispatch and transfer. Batches, graphs
+    /// and beside/copy-beside overlapped queues are bypassed rather than flushed mid-recording.
+    force_sync: bool,
     /// Inside `beside` (with a transfer queue): staged copies go to `tcur` on the transfer queue, after the compute
     /// submit `bwait` (the work before `beside`).
     beside: bool,
@@ -970,7 +977,7 @@ impl Vk {
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
-        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, packed_x: None, dirty_xfer: true, beside: false, tpool, tcur: None,
+        let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, packed_x: None, dirty_xfer: true, force_sync: std::env::var_os("STRATA_VK_FORCE_SYNC").is_some(), beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
             stage_prof: crate::backend::profile_stages(),
@@ -1646,6 +1653,8 @@ impl Vk {
         unsafe {
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, p);
             d.cmd_push_constants(cb, self.0.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            // quant_xq and f32_to_f16 read a prior dispatch's output and feed the dispatch after them: bracket them
+            // with a barrier on both sides even inside a batch. Other dependent pairs use order_dispatch.
             if st.batch && (name == "quant_xq" || name == "f32_to_f16") {
                 if st.dirty_xfer { self.0.barrier(cb, false); st.dirty_xfer = false; } else { self.0.barrier_compute(cb); }
             }
@@ -1683,6 +1692,7 @@ impl Vk {
             // The dispatch size (workgroups of 256 invocations at most) shows how much of the GPU a call can fill.
             let label = format!("{label} g{}", groups[0] * groups[1] * groups[2]);
             unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
+        if st.force_sync { self.0.flush(&mut st)?; }
         Ok(())
     }
 
@@ -1710,6 +1720,7 @@ impl Vk {
         if !st.stage_prof && st.rec.is_none() { if let Some((qp, names, _)) = &mut st.prof { if names.len() < 32767 {
             let label = format!("{name} indirect");
             unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
+        if st.force_sync { self.0.flush(&mut st)?; }
         Ok(())
     }
 
@@ -1730,6 +1741,7 @@ impl Vk {
             let cb = self.0.open_cb(&mut st)?;
             fill_zero(&self.0.dev, cb, buf, 0, buffer_size(bytes));
             self.0.barrier(cb, false);
+            if st.force_sync { self.0.flush(&mut st)?; }
         }
         drop(st);
         Ok((Buf::new(addr, bytes, owner), ptr))
@@ -2391,6 +2403,7 @@ impl Backend for Vk {
                 self.0.barrier(cb, false);
                 unsafe { self.0.dev.cmd_update_buffer(cb, b, o, src) };
                 self.0.barrier(cb, false);
+                if st.force_sync { self.0.flush(&mut st)?; }
                 return Ok(());
             }
         }
@@ -2431,10 +2444,14 @@ impl Backend for Vk {
             unsafe { self.0.dev.cmd_copy_buffer(cb, st.staging.0, b, &[r]) };
             // Inside `batch` the copy may overlap the dispatches after it; the batch ends with a barrier.
             if !st.batch { self.0.barrier(cb, false); st.dirty_xfer = false; } else { st.dirty_xfer = true; }
-            st.staged = (at + c.len()).next_multiple_of(256);
-            st.cstaged = true;
-            st.copied = (st.ops, st.copied.1 + c.len());
-            if st.copied.1 >= SUBMIT_BYTES { self.0.submit(&mut st, None, false)?; }
+            if st.force_sync {
+                self.0.flush(&mut st)?;
+            } else {
+                st.staged = (at + c.len()).next_multiple_of(256);
+                st.cstaged = true;
+                st.copied = (st.ops, st.copied.1 + c.len());
+                if st.copied.1 >= SUBMIT_BYTES { self.0.submit(&mut st, None, false)?; }
+            }
         }
         Ok(())
     }
@@ -2470,6 +2487,7 @@ impl Backend for Vk {
         self.0.barrier(cb, false);
         unsafe { self.0.dev.cmd_copy_buffer(cb, s, d, &[vk::BufferCopy::default().src_offset(so).dst_offset(d_o).size(bytes as u64)]) };
         if !st.batch { self.0.barrier(cb, false); st.dirty_xfer = false; } else { st.dirty_xfer = true; }
+        if st.force_sync { self.0.flush(&mut st)?; }
         Ok(())
     }
 
@@ -2489,6 +2507,7 @@ impl Backend for Vk {
                 self.0.barrier(cb, false);
                 fill_zero(&self.0.dev, cb, b, o, (len - tail) as u64);
                 self.0.barrier(cb, false);
+                if st.force_sync { self.0.flush(&mut st)?; }
             }
         }
         if tail > 0 { self.htod(&[0u8; 3][..tail], dst, len - tail)?; }
@@ -2549,8 +2568,11 @@ impl Backend for Vk {
 
     fn batch_overlaps(&self) -> bool { true }
 
-    /// A reusable command buffer per key, submitted without waiting. `STRATA_NO_GRAPH` runs `f` every time instead.
+    /// Queue the ops of `f` without barriers between dispatches, then close with a full compute+transfer barrier so
+    /// later ops see all their results. Transfers still carry their own ordering barriers inside the batch.
+    /// `STRATA_VK_FORCE_SYNC` runs `f` without a batch so every op waits on its own.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if { let st = self.0.st(); st.force_sync } { return f(); }
         self.0.st().batch = true;
         let r = f();
         let mut st = self.0.st();
@@ -2558,8 +2580,11 @@ impl Backend for Vk {
         st.packed_x = None;
         let cb = self.0.cb(&mut st)?;
         self.0.barrier(cb, false);
+        st.dirty_xfer = false; // the closing full barrier orders transfers too
         r
     }
+    /// Order the dispatches queued so far in a batch before those after it. Outside a batch consecutive ops are
+    /// already ordered, so this is a no-op there.
     fn order_dispatch(&self) -> anyhow::Result<()> {
         let mut st = self.0.st();
         if !st.batch { return Ok(()); }
@@ -2575,6 +2600,7 @@ impl Backend for Vk {
 
     fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if self.0.tq.is_none() { return f(); }
+        if { let st = self.0.st(); st.force_sync } { return f(); }
         let prev = {
             let mut st = self.0.st();
             ensure!(st.rec.is_none() && !st.batch, "beside inside a graph or batch");
@@ -2627,6 +2653,7 @@ impl Backend for Vk {
     fn copy_beside_overlaps(&self) -> bool { self.0.tq.is_some() && std::env::var_os("STRATA_VK_NO_COPY_BESIDE").is_none() }
     fn copy_beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if !self.copy_beside_overlaps() { return f(); }
+        if { let st = self.0.st(); st.force_sync } { return f(); }
         let (prev, prev_tval) = {
             let mut st = self.0.st();
             ensure!(st.rec.is_none() && !st.batch, "copy_beside inside a graph or batch");
@@ -2651,6 +2678,7 @@ impl Backend for Vk {
     }
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         if !self.copy_beside_overlaps() { return f(); }
+        if { let st = self.0.st(); st.force_sync } { return f(); }
         let (prev, prev_tval) = {
             let mut st = self.0.st();
             ensure!(st.rec.is_none() && !st.batch, "copy_independent inside a graph or batch");
@@ -2684,7 +2712,7 @@ impl Backend for Vk {
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut st = self.0.st();
         if let Some(&g) = st.graphs.get(&key) { return self.0.enqueue_cb(&mut st, Some(g)); }
-        if std::env::var_os("STRATA_NO_GRAPH").is_some() { drop(st); return f(); }
+        if st.force_sync || std::env::var_os("STRATA_NO_GRAPH").is_some() { drop(st); return f(); }
         let c = unsafe { self.0.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(st.gpool)
             .command_buffer_count(1)) }?[0];
         unsafe { self.0.dev.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default()
@@ -4705,76 +4733,243 @@ fn memset_orders_after_compute_write() {
     }
 }
 
-/// The sparse attention path (`nemo_kv_batch_f16` -> `nemo_select_f16` -> `nemo_attend_f16`) on fixed
-/// inputs must give bit-identical `ids` and outputs across repeated asynchronous dispatches, for both
-/// the small verify batch (`nemo_attend_fast_f16`) and a full prefill chunk (`nemo_attend2_f16`).
+/// Dependent compute dispatches inside one batch must be separated by `order_dispatch`; without it
+/// they may overlap on a driver that does not serialize a batch. A repeated in-place `x += 1` chain is
+/// deterministic and equals the round count only when every increment observes the previous one.
+#[test]
+fn batch_order_dispatch_orders_dependent_compute() {
+    let Ok(gpu) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &gpu as &dyn Backend;
+    let n = 1 << 20;
+    let rounds = 8u32;
+    let x = b.zeros::<f32>(n).unwrap();
+    let y = b.alloc(4 * n).unwrap();
+    b.put(&vec![1.0f32; n], &y, 0).unwrap();
+    b.sync().unwrap();
+    b.batch(&mut || {
+        for r in 1..=rounds {
+            b.add(x.addr(), y.addr(), n)?;
+            if r < rounds { b.order_dispatch()?; }
+        }
+        Ok(())
+    }).unwrap();
+    let got = b.get::<f32>(&x, 0, n).unwrap();
+    if let Some((idx, &v)) = got.iter().enumerate().find(|(_, &v)| v != rounds as f32) {
+        let bad = got.iter().filter(|&&v| v != rounds as f32).count();
+        panic!(
+            "in-batch dependent adds: {bad} of {n} values differ from {rounds}; first bad index {idx} value {v} (missing order_dispatch or barrier)"
+        );
+    }
+}
+
+/// The sparse attention path (`nemo_kv_batch_f16` -> `nemo_select_f16` -> `nemo_attend_f16`): each
+/// iteration perturbs the projector inputs, KV suffix, queries and index queries, interleaves compute
+/// writes with `dtod`/`memset`/large `htod` transfers (exercising the transfer pre-barriers), and
+/// compares the unsynchronized asynchronous result against a separately fully-synced reference on fresh
+/// buffers. Covers the small verify batch (`nt=2`, `nemo_attend_fast_f16`) and a full prefill chunk
+/// (`nt=512`, `nemo_attend2_f16` when supported, else its fallback). Skips without Vulkan.
 #[test]
 fn nemo_sparse_attention_dispatch_is_deterministic() {
     let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
     let b = &vk as &dyn Backend;
     if !b.nemo_sparse_ok() || !b.nemo_f16_kv() { eprintln!("SKIP: sparse attention needs 512-thread groups and f16 KV"); return; }
-    let (nh, hd, id, ih) = (16usize, 256usize, 128usize, 4usize);
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut rnd = || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((seed >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 0.5
-    };
-    let mut run_case = |nt: usize, p0: usize, iters: usize| {
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        fn signed(&mut self) -> f32 {
+            (self.next() as f32 / u32::MAX as f32 - 0.5) * 0.5
+        }
+        fn positive(&mut self) -> f32 {
+            0.5 + self.next() as f32 / u32::MAX as f32
+        }
+        fn signed_biased(&mut self) -> f32 {
+            (self.next() as f32 / u32::MAX as f32 - 0.5) * 0.8
+        }
+    }
+
+    fn run_case(b: &dyn Backend, nt: usize, p0: usize, iters: usize, seed: u64) {
+        let (nh, hd, id, ih) = (16usize, 256usize, 128usize, 4usize);
         let rows = p0 + nt;
-        let q = b.alloc(4 * nt * nh * hd).unwrap();
-        let out = b.zeros::<f32>(nt * nh * hd).unwrap();
-        let qidx = b.alloc(4 * nt * ih * id).unwrap();
-        let w = b.alloc(4 * nt * ih).unwrap();
-        let kc = b.alloc(2 * rows * hd).unwrap();
-        let vc = b.alloc(2 * rows * hd).unwrap();
-        let ic = b.alloc(2 * rows * id).unwrap();
-        let scores = b.alloc(4 * nt * (p0 + nt)).unwrap();
-        let ids = b.zeros::<u32>(nt * 2048).unwrap();
-        let (kin, vin, ikin) = (b.alloc(4 * nt * hd).unwrap(), b.alloc(4 * nt * hd).unwrap(), b.alloc(4 * nt * id).unwrap());
-        let (nw, nb) = (b.alloc(4 * id).unwrap(), b.alloc(4 * id).unwrap());
-        let cache_bits = |n: usize, rnd: &mut dyn FnMut() -> f32| -> Vec<u16> { (0..n).map(|_| half::f16::from_f32(rnd()).to_bits()).collect() };
-        let kc_init = cache_bits(rows * hd, &mut rnd);
-        let vc_init = cache_bits(rows * hd, &mut rnd);
-        let ic_init = cache_bits(rows * id, &mut rnd);
-        b.put(&kc_init, &kc, 0).unwrap();
-        b.put(&vc_init, &vc, 0).unwrap();
-        b.put(&ic_init, &ic, 0).unwrap();
-        let qv: Vec<f32> = (0..nt * nh * hd).map(|_| rnd()).collect();
-        let qiv: Vec<f32> = (0..nt * ih * id).map(|_| rnd()).collect();
-        let wv: Vec<f32> = (0..nt * ih).map(|_| rnd()).collect();
-        let kv: Vec<f32> = (0..nt * hd).map(|_| rnd()).collect();
-        let vv: Vec<f32> = (0..nt * hd).map(|_| rnd()).collect();
-        let ikv: Vec<f32> = (0..nt * id).map(|_| rnd()).collect();
+        let q_len = nt * nh * hd;
+        let qidx_len = nt * ih * id;
+        let kin_len = nt * hd;
+        let vin_len = nt * hd;
+        let ikin_len = nt * id;
+        let w_len = nt * ih;
+        let probe_len = 1024usize;
+        let qbytes = 4 * q_len;
+        // Small nt=2 inputs would take the inline host-copy path. Pad them past 64 KiB so each upload
+        // exercises the staged large-htod path while the kernels read only the valid prefix.
+        let pad_bytes = |bytes: usize| bytes.max(128 * 1024);
+        let qidx_bytes = pad_bytes(4 * qidx_len);
+        let kin_bytes = pad_bytes(4 * kin_len);
+        let vin_bytes = pad_bytes(4 * vin_len);
+        let ikin_bytes = pad_bytes(4 * ikin_len);
+        let qidx_pad = qidx_bytes / 4;
+        let kin_pad = kin_bytes / 4;
+        let vin_pad = vin_bytes / 4;
+        let ikin_pad = ikin_bytes / 4;
+
+        let mut rng = Rng(seed);
+        let cache_bits = |n: usize, rng: &mut Rng| -> Vec<u16> {
+            (0..n).map(|_| half::f16::from_f32(rng.signed()).to_bits()).collect()
+        };
+        let kc_init = cache_bits(rows * hd, &mut rng);
+        let vc_init = cache_bits(rows * hd, &mut rng);
+        let ic_init = cache_bits(rows * id, &mut rng);
         let nwv: Vec<f32> = (0..id).map(|i| 1.0 + 0.01 * i as f32).collect();
         let nbv: Vec<f32> = (0..id).map(|i| -0.005 * i as f32).collect();
-        b.put(&qv, &q, 0).unwrap();
-        b.put(&qiv, &qidx, 0).unwrap();
-        b.put(&wv, &w, 0).unwrap();
-        b.put(&kv, &kin, 0).unwrap();
-        b.put(&vv, &vin, 0).unwrap();
-        b.put(&ikv, &ikin, 0).unwrap();
-        b.put(&nwv, &nw, 0).unwrap();
-        b.put(&nbv, &nb, 0).unwrap();
+
+        // Asynchronous-path buffers, persistent across iterations so a stale read sees the prior iteration.
+        let a_kc = b.alloc(2 * rows * hd).unwrap();
+        let a_vc = b.alloc(2 * rows * hd).unwrap();
+        let a_ic = b.alloc(2 * rows * id).unwrap();
+        let a_q = b.zeros::<f32>(q_len).unwrap();
+        let a_q_copy = b.zeros::<f32>(q_len).unwrap();
+        let a_q_delta = b.alloc(4 * q_len).unwrap();
+        let a_qidx = b.zeros::<u8>(qidx_bytes).unwrap();
+        let a_qidx_delta = b.alloc(4 * qidx_len).unwrap();
+        let a_w = b.alloc(4 * w_len).unwrap();
+        let a_kin = b.zeros::<u8>(kin_bytes).unwrap();
+        let a_kin_delta = b.alloc(4 * kin_len).unwrap();
+        let a_vin = b.zeros::<u8>(vin_bytes).unwrap();
+        let a_ikin = b.zeros::<u8>(ikin_bytes).unwrap();
+        let a_nw = b.alloc(4 * id).unwrap();
+        let a_nb = b.alloc(4 * id).unwrap();
+        let a_out = b.zeros::<f32>(q_len).unwrap();
+        let a_scores = b.alloc(4 * nt * rows).unwrap();
+        let a_ids = b.zeros::<u32>(nt * 2048).unwrap();
+        let a_probe = b.zeros::<f32>(probe_len).unwrap();
+        let a_ones = b.alloc(4 * q_len.max(probe_len)).unwrap();
+        b.put(&vec![1.0f32; q_len.max(probe_len)], &a_ones, 0).unwrap();
+
+        // Separate fully-synced reference buffers (fresh each iteration via put + sync).
+        let r_kc = b.alloc(2 * rows * hd).unwrap();
+        let r_vc = b.alloc(2 * rows * hd).unwrap();
+        let r_ic = b.alloc(2 * rows * id).unwrap();
+        let r_q = b.alloc(4 * q_len).unwrap();
+        let r_qidx = b.alloc(qidx_bytes).unwrap();
+        let r_w = b.alloc(4 * w_len).unwrap();
+        let r_kin = b.alloc(kin_bytes).unwrap();
+        let r_vin = b.alloc(vin_bytes).unwrap();
+        let r_ikin = b.alloc(ikin_bytes).unwrap();
+        let r_nw = b.alloc(4 * id).unwrap();
+        let r_nb = b.alloc(4 * id).unwrap();
+        let r_out = b.zeros::<f32>(q_len).unwrap();
+        let r_scores = b.alloc(4 * nt * rows).unwrap();
+        let r_ids = b.zeros::<u32>(nt * 2048).unwrap();
+
+        b.put(&kc_init, &a_kc, 0).unwrap();
+        b.put(&vc_init, &a_vc, 0).unwrap();
+        b.put(&ic_init, &a_ic, 0).unwrap();
+        b.put(&kc_init, &r_kc, 0).unwrap();
+        b.put(&vc_init, &r_vc, 0).unwrap();
+        b.put(&ic_init, &r_ic, 0).unwrap();
+        b.put(&nwv, &a_nw, 0).unwrap();
+        b.put(&nbv, &a_nb, 0).unwrap();
+        b.put(&nwv, &r_nw, 0).unwrap();
+        b.put(&nbv, &r_nb, 0).unwrap();
+        let kin_delta: Vec<f32> = (0..kin_len).map(|_| rng.signed()).collect();
+        let qidx_delta: Vec<f32> = (0..qidx_len).map(|_| rng.signed()).collect();
+        b.put(&kin_delta, &a_kin_delta, 0).unwrap();
+        b.put(&qidx_delta, &a_qidx_delta, 0).unwrap();
         b.sync().unwrap();
+
         let select_scale = 1.0 / 512f32.sqrt();
         let attend_scale = 1.0 / 16.0;
-        let mut first: Option<(Vec<u32>, Vec<u32>)> = None;
+        let eps = 1e-5f32;
+        let a_out_buf = Buf::new(a_out.addr(), 4 * q_len, ());
+        let a_probe_buf = Buf::new(a_probe.addr(), 4 * probe_len, ());
+
+        let mut q_expected = vec![0.0f32; q_len];
+        let mut prev_ref_ids: Option<Vec<u32>> = None;
+        let mut prev_ref_out: Option<Vec<u32>> = None;
         for it in 0..iters {
-            b.nemo_kv_batch_f16(kin.addr(), vin.addr(), ikin.addr(), nw.addr(), nb.addr(), kc.addr(), vc.addr(), ic.addr(), p0, nt, hd, id, 1e-5).unwrap();
-            b.nemo_select_f16(qidx.addr(), w.addr(), ic.addr(), scores.addr(), ids.addr(), nt, p0 + nt, select_scale).unwrap();
-            b.nemo_attend_f16(q.addr(), kc.addr(), vc.addr(), ids.addr(), out.addr(), p0, nt, nh, attend_scale).unwrap();
-            let got_ids: Vec<u32> = b.get::<u32>(&ids, 0, nt * 2048).unwrap();
-            let got_out: Vec<u32> = b.get::<f32>(&out, 0, nt * nh * hd).unwrap().into_iter().map(f32::to_bits).collect();
-            assert!(got_out.iter().all(|&v| f32::from_bits(v).is_finite()), "nt {nt} iter {it}: nonfinite attention output");
-            match &first {
-                Some((fid, fout)) => {
-                    assert_eq!(got_ids, *fid, "nt {nt} iter {it}: selected ids differ from first dispatch");
-                    assert_eq!(got_out, *fout, "nt {nt} iter {it}: attention output differs from first dispatch");
-                }
-                None => first = Some((got_ids, got_out)),
+            // Perturb every input: new query delta, index queries, weights and KV suffix rows.
+            let q_delta: Vec<f32> = (0..q_len).map(|_| rng.signed()).collect();
+            for (q, &d) in q_expected.iter_mut().zip(&q_delta) { *q += d; }
+            let mut qidx_host: Vec<f32> = (0..qidx_pad).map(|_| rng.signed()).collect();
+            for v in &mut qidx_host[..qidx_len] { *v = rng.signed_biased(); } // fresh values, still finite
+            let mut kin_host: Vec<f32> = (0..kin_pad).map(|_| rng.signed()).collect();
+            for v in &mut kin_host[..kin_len] { *v = rng.signed_biased(); }
+            let mut vin_host: Vec<f32> = (0..vin_pad).map(|_| rng.signed()).collect();
+            for v in &mut vin_host[..vin_len] { *v = rng.signed_biased(); }
+            let mut ikin_host: Vec<f32> = (0..ikin_pad).map(|_| rng.signed()).collect();
+            for v in &mut ikin_host[..ikin_len] { *v = rng.signed_biased(); }
+            let w_host: Vec<f32> = (0..w_len).map(|_| rng.positive()).collect();
+
+            // Fully-synced reference on fresh uploads.
+            b.put(&q_expected, &r_q, 0).unwrap();
+            b.put(&qidx_host, &r_qidx, 0).unwrap();
+            b.put(&w_host, &r_w, 0).unwrap();
+            b.put(&kin_host, &r_kin, 0).unwrap();
+            b.put(&vin_host, &r_vin, 0).unwrap();
+            b.put(&ikin_host, &r_ikin, 0).unwrap();
+            b.sync().unwrap();
+            b.nemo_kv_batch_f16(r_kin.addr(), r_vin.addr(), r_ikin.addr(), r_nw.addr(), r_nb.addr(),
+                r_kc.addr(), r_vc.addr(), r_ic.addr(), p0, nt, hd, id, eps).unwrap();
+            b.sync().unwrap();
+            b.nemo_select_f16(r_qidx.addr(), r_w.addr(), r_ic.addr(), r_scores.addr(), r_ids.addr(),
+                nt, p0 + nt, select_scale).unwrap();
+            b.sync().unwrap();
+            b.nemo_attend_f16(r_q.addr(), r_kc.addr(), r_vc.addr(), r_ids.addr(), r_out.addr(),
+                p0, nt, nh, attend_scale).unwrap();
+            b.sync().unwrap();
+            let ref_ids: Vec<u32> = b.get::<u32>(&r_ids, 0, nt * 2048).unwrap();
+            let ref_out: Vec<u32> = b.get::<f32>(&r_out, 0, q_len).unwrap().into_iter().map(f32::to_bits).collect();
+            assert!(ref_out.iter().all(|&v| f32::from_bits(v).is_finite()), "nt {nt} it {it}: nonfinite reference output");
+            for t in 0..nt {
+                let n = p0 + t + 1;
+                let expect = n.min(2048);
+                let row = &ref_ids[t * 2048..(t + 1) * 2048];
+                assert!(
+                    row[..expect].windows(2).all(|w| w[0] < w[1]) && row[expect - 1] < n as u32,
+                    "nt {nt} it {it}: reference ids row {t} not {expect} strictly ascending positions below {n}"
+                );
             }
+            if let (Some(pi), Some(po)) = (&prev_ref_ids, &prev_ref_out) {
+                assert_ne!(&ref_ids, pi, "nt {nt} it {it}: perturbed inputs left selected ids unchanged");
+                assert_ne!(&ref_out, po, "nt {nt} it {it}: perturbed inputs left attention output unchanged");
+            }
+            prev_ref_ids = Some(ref_ids.clone());
+            prev_ref_out = Some(ref_out.clone());
+
+            // Asynchronous chain: no sync between compute and transfers. Each transfer overwrites or
+            // copies memory a preceding dispatch wrote, and the attention path reads the transferred data.
+            b.put(&q_delta, &a_q_delta, 0).unwrap();
+            b.add(a_q.addr(), a_q_delta.addr(), q_len).unwrap();
+            b.dtod(&a_q, 0, &a_q_copy, 0, qbytes).unwrap();
+            b.add(a_qidx.addr(), a_qidx_delta.addr(), qidx_len).unwrap();
+            b.put(&qidx_host, &a_qidx, 0).unwrap();
+            b.add(a_kin.addr(), a_kin_delta.addr(), kin_len).unwrap();
+            b.put(&kin_host, &a_kin, 0).unwrap();
+            b.put(&vin_host, &a_vin, 0).unwrap();
+            b.put(&ikin_host, &a_ikin, 0).unwrap();
+            b.put(&w_host, &a_w, 0).unwrap();
+            b.nemo_kv_batch_f16(a_kin.addr(), a_vin.addr(), a_ikin.addr(), a_nw.addr(), a_nb.addr(),
+                a_kc.addr(), a_vc.addr(), a_ic.addr(), p0, nt, hd, id, eps).unwrap();
+            b.add(a_out.addr(), a_ones.addr(), q_len).unwrap();
+            b.memset(&a_out_buf).unwrap();
+            b.nemo_select_f16(a_qidx.addr(), a_w.addr(), a_ic.addr(), a_scores.addr(), a_ids.addr(),
+                nt, p0 + nt, select_scale).unwrap();
+            b.nemo_attend_f16(a_q_copy.addr(), a_kc.addr(), a_vc.addr(), a_ids.addr(), a_out.addr(),
+                p0, nt, nh, attend_scale).unwrap();
+            b.add(a_probe.addr(), a_ones.addr(), probe_len).unwrap();
+            b.memset(&a_probe_buf).unwrap();
+
+            let got_ids: Vec<u32> = b.get::<u32>(&a_ids, 0, nt * 2048).unwrap();
+            let got_out: Vec<u32> = b.get::<f32>(&a_out, 0, q_len).unwrap().into_iter().map(f32::to_bits).collect();
+            let probe: Vec<f32> = b.get::<f32>(&a_probe, 0, probe_len).unwrap();
+            assert!(probe.iter().all(|&v| v == 0.0), "nt {nt} it {it}: memset did not end after its preceding compute write: first {}", probe[0]);
+            assert_eq!(got_ids, ref_ids, "nt {nt} it {it}: async selected ids differ from fully-synced reference");
+            assert_eq!(got_out, ref_out, "nt {nt} it {it}: async attention output differs from fully-synced reference");
         }
-    };
-    run_case(2, 3072, 8);
-    run_case(512, 2560, 4);
+    }
+
+    run_case(b, 2, 3072, 8, 0x9e37_79b9_7f4a_7c15);
+    run_case(b, 512, 2560, 4, 0x243f_6a88_85a3_08d3);
 }
