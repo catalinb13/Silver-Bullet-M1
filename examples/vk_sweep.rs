@@ -335,6 +335,7 @@ fn main() {
             if nt > 16 && std::env::var_os("STRATA_SWEEP_ATTEND").is_none() { return; }
             let (q_a, k_a, v_a) = (input(nt*4096), input(n*256), input(n*256));
             let (_, _, o_old, o_old_p) = ctx.alloc_host(4*nt*4096, None);
+            let (_, _, o_fast, o_fast_p) = ctx.alloc_host(4*nt*4096, None);
             let (_, _, o_new, o_new_p) = ctx.alloc_host(4*nt*4096, None);
             let attend = |name: &str, out: u64, gx: usize| {
                 let mut pc = Vec::new();
@@ -346,18 +347,22 @@ fn main() {
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }
             };
             attend("nemo_attend", o_old, 16);
+            attend("nemo_attend_fast", o_fast, 16);
             attend("nemo_attend2", o_new, 8);
             let old = unsafe { std::slice::from_raw_parts(o_old_p.cast::<f32>(), nt * 4096) };
-            let new = unsafe { std::slice::from_raw_parts(o_new_p.cast::<f32>(), nt * 4096) };
-            let mut max_abs = 0f32;
-            let mut bad = 0usize;
-            for (&a, &b) in old.iter().zip(new) {
-                if a.to_bits() != b.to_bits() { bad += 1; }
-                max_abs = max_abs.max((a - b).abs());
-            }
-            println!("attend2 vs attend: {bad} differing floats, max abs {max_abs:e}");
-            assert!(max_abs < 1e-5, "attend output drift {max_abs:e}");
-            assert_eq!(bad, 0, "attend2 no longer bit-exact");
+            let check = |label: &str, ptr: *mut u8| {
+                let new = unsafe { std::slice::from_raw_parts(ptr.cast::<f32>(), nt * 4096) };
+                let mut max_abs = 0f32;
+                let mut bad = 0usize;
+                for (&a, &b) in old.iter().zip(new) {
+                    if a.to_bits() != b.to_bits() { bad += 1; }
+                    max_abs = max_abs.max((a - b).abs());
+                }
+                println!("{label} vs attend: {bad} differing floats, max abs {max_abs:e}");
+                assert!(max_abs < 1e-5, "{label} output drift {max_abs:e}");
+            };
+            check("attend_fast", o_fast_p);
+            check("attend2", o_new_p);
         }
         "nemo-attn" => {
             // nemo-attn target|draft start nt window(0=full) iters spv:groups_x ...

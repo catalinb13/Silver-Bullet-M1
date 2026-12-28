@@ -307,6 +307,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_select_wide", include_bytes!("spv/nemo_select_wide.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
+    ("nemo_attend_fast", include_bytes!("spv/nemo_attend_fast.spv")),
     ("nemo_attend2", include_bytes!("spv/nemo_attend2.spv")),
     ("nemo_attn_rows", include_bytes!("spv/nemo_attn_rows.spv")),
     ("dflash_attn_rows", include_bytes!("spv/dflash_attn_rows.spv")),
@@ -3345,12 +3346,16 @@ impl Backend for Vk {
     }
 
     fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
-        // Two heads share selected IDs and K/V reads (24.3 KiB shared, fits the 32 KiB limit).
-        // At nt <= 4 the halved grid (nh/2 * nt) underfills the cores; keep one head per group there.
-        if nh % 2 == 0 && nt >= 8 && self.0.smem_limit >= 32768 && std::env::var("STRATA_VK_NEMO_ATTEND2").as_deref() != Ok("0") {
+        // `STRATA_VK_NEMO_ATTEND_OPT=0` restores the original one-head kernel for controls.
+        if std::env::var("STRATA_VK_NEMO_ATTEND_OPT").as_deref() == Ok("0") {
+            return self.run("nemo_attend", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
+        }
+        // Two heads per workgroup share selected IDs and K/V reads (24.5 KiB shared, 32 KiB limit).
+        // At small batches one head per workgroup keeps more blocks active across the cores.
+        if nh % 2 == 0 && nt >= 7 && self.0.smem_limit >= 32768 {
             return self.run("nemo_attend2", &[], [nh / 2, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
         }
-        self.run("nemo_attend", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
+        self.run("nemo_attend_fast", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale])
     }
 
     fn nemo_attn_chunk(&self, q: u64, kc: u64, vc: u64, o: u64, p0: usize, nt: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {

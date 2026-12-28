@@ -1,0 +1,112 @@
+#version 460
+#define LX 512u
+#pragma use_vulkan_memory_model
+layout(local_size_x = 512) in;
+#include "common.glsl"
+// Fast single-head sparse attention: Q is hoisted into 8 registers per lane, two
+// keys are scored together, and the value loop is unrolled by 16 with one
+// sequential accumulator per head (same accumulation order as nemo_attend).
+// 512 threads = 16 warps per workgroup; shared memory is 16.5 KiB.
+layout(push_constant) uniform P { F32 q; F32 kc; F32 vc; U32 ids; F32 o; uint p0; uint nh; float scale; } p;
+shared uint sel[2048];
+shared float sc[2048];
+shared float red[32];
+float block_max(float v) {
+    for (uint o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o));
+    barrier();
+    if (LANE == 0) red[WARP] = v;
+    barrier();
+    float m = -3.0e38;
+    for (uint i = 0; i < NWARPS; i++) m = max(m, red[i]);
+    return m;
+}
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, hd = 256, n = min(2048u, p.p0 + t + 1);
+    uint qa = (t * p.nh + h) * hd, tid = gl_LocalInvocationID.x;
+    uint lane = LANE, warp = WARP, nw = NWARPS;
+    for (uint j = tid; j < n; j += LX) sel[j] = p.ids.v[t*2048+j];
+    barrier();
+    // Scores: a warp takes every nw-th key, its lanes the head's elements.
+    float q0 = p.q.v[qa + lane + 0u];
+    float q1 = p.q.v[qa + lane + 32u];
+    float q2 = p.q.v[qa + lane + 64u];
+    float q3 = p.q.v[qa + lane + 96u];
+    float q4 = p.q.v[qa + lane + 128u];
+    float q5 = p.q.v[qa + lane + 160u];
+    float q6 = p.q.v[qa + lane + 192u];
+    float q7 = p.q.v[qa + lane + 224u];
+    uint j = warp;
+    for (; j + nw < n; j += 2u * nw) {
+        float s0 = 0.0, s1 = 0.0;
+        uint b0 = sel[j] * hd + lane, b1 = sel[j + nw] * hd + lane;
+        float k00 = p.kc.v[b0 + 0u], k10 = p.kc.v[b1 + 0u];
+        float k01 = p.kc.v[b0 + 32u], k11 = p.kc.v[b1 + 32u];
+        float k02 = p.kc.v[b0 + 64u], k12 = p.kc.v[b1 + 64u];
+        float k03 = p.kc.v[b0 + 96u], k13 = p.kc.v[b1 + 96u];
+        float k04 = p.kc.v[b0 + 128u], k14 = p.kc.v[b1 + 128u];
+        float k05 = p.kc.v[b0 + 160u], k15 = p.kc.v[b1 + 160u];
+        float k06 = p.kc.v[b0 + 192u], k16 = p.kc.v[b1 + 192u];
+        float k07 = p.kc.v[b0 + 224u], k17 = p.kc.v[b1 + 224u];
+        s0 += q0 * k00; s1 += q0 * k10;
+        s0 += q1 * k01; s1 += q1 * k11;
+        s0 += q2 * k02; s1 += q2 * k12;
+        s0 += q3 * k03; s1 += q3 * k13;
+        s0 += q4 * k04; s1 += q4 * k14;
+        s0 += q5 * k05; s1 += q5 * k15;
+        s0 += q6 * k06; s1 += q6 * k16;
+        s0 += q7 * k07; s1 += q7 * k17;
+        s0 = warp_sum(s0); s1 = warp_sum(s1);
+        if (lane == 0) { sc[j] = s0 * p.scale; sc[j + nw] = s1 * p.scale; }
+    }
+    if (j < n) {
+        float s = 0.0;
+        uint b = sel[j] * hd + lane;
+        s += q0 * p.kc.v[b + 0u];
+        s += q1 * p.kc.v[b + 32u];
+        s += q2 * p.kc.v[b + 64u];
+        s += q3 * p.kc.v[b + 96u];
+        s += q4 * p.kc.v[b + 128u];
+        s += q5 * p.kc.v[b + 160u];
+        s += q6 * p.kc.v[b + 192u];
+        s += q7 * p.kc.v[b + 224u];
+        s = warp_sum(s);
+        if (lane == 0) sc[j] = s * p.scale;
+    }
+    barrier();
+    float m = -3.0e38;
+    for (uint j = tid; j < n; j += LX) m = max(m, sc[j]);
+    m = block_max(m);
+    float z = 0.0;
+    for (uint j = tid; j < n; j += LX) { float e = expf_(sc[j] - m); sc[j] = e; z += e; }
+    z = block_sum(z);
+    barrier();
+    for (uint j = tid; j < n; j += LX) sc[j] = fdiv(sc[j], z);
+    barrier();
+    for (uint d = tid; d < hd; d += LX) {
+        float acc = 0.0;
+        uint j = 0;
+        for (; j + 15 < n; j += 16) {
+            uint s0=sel[j+0]; uint s1=sel[j+1]; uint s2=sel[j+2]; uint s3=sel[j+3]; uint s4=sel[j+4]; uint s5=sel[j+5]; uint s6=sel[j+6]; uint s7=sel[j+7]; uint s8=sel[j+8]; uint s9=sel[j+9]; uint s10=sel[j+10]; uint s11=sel[j+11]; uint s12=sel[j+12]; uint s13=sel[j+13]; uint s14=sel[j+14]; uint s15=sel[j+15];
+            float v0=p.vc.v[s0*hd+d]; float v1=p.vc.v[s1*hd+d]; float v2=p.vc.v[s2*hd+d]; float v3=p.vc.v[s3*hd+d]; float v4=p.vc.v[s4*hd+d]; float v5=p.vc.v[s5*hd+d]; float v6=p.vc.v[s6*hd+d]; float v7=p.vc.v[s7*hd+d]; float v8=p.vc.v[s8*hd+d]; float v9=p.vc.v[s9*hd+d]; float v10=p.vc.v[s10*hd+d]; float v11=p.vc.v[s11*hd+d]; float v12=p.vc.v[s12*hd+d]; float v13=p.vc.v[s13*hd+d]; float v14=p.vc.v[s14*hd+d]; float v15=p.vc.v[s15*hd+d];
+            float w0=sc[j+0]; float w1=sc[j+1]; float w2=sc[j+2]; float w3=sc[j+3]; float w4=sc[j+4]; float w5=sc[j+5]; float w6=sc[j+6]; float w7=sc[j+7]; float w8=sc[j+8]; float w9=sc[j+9]; float w10=sc[j+10]; float w11=sc[j+11]; float w12=sc[j+12]; float w13=sc[j+13]; float w14=sc[j+14]; float w15=sc[j+15];
+            acc += w0 * v0;
+            acc += w1 * v1;
+            acc += w2 * v2;
+            acc += w3 * v3;
+            acc += w4 * v4;
+            acc += w5 * v5;
+            acc += w6 * v6;
+            acc += w7 * v7;
+            acc += w8 * v8;
+            acc += w9 * v9;
+            acc += w10 * v10;
+            acc += w11 * v11;
+            acc += w12 * v12;
+            acc += w13 * v13;
+            acc += w14 * v14;
+            acc += w15 * v15;
+        }
+        for (; j < n; j++) acc += sc[j] * p.vc.v[sel[j] * hd + d];
+        p.o.v[qa + d] = acc;
+    }
+}
