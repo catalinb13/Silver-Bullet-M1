@@ -1412,6 +1412,11 @@ impl<'a> NemoModel<'a> {
             && std::env::var_os("STRATA_NEMO_VERIFY_REPLAY").is_none()
             && !dev::route_diag_enabled();
         let graph_ready = graph_env_ok && lock().reserve_nemo_scratch(1 << 20).is_some();
+        if snap.is_some() {
+            crate::detail!("nemochonk verify: nt={nt} direct_moe={} group_verify={} graph_env_ok={} graph_ready={} f16_kv={}",
+                u8::from(direct_moe), u8::from(std::env::var_os("STRATA_NEMO_GROUP_VERIFY").is_some()),
+                u8::from(graph_env_ok), u8::from(graph_ready), u8::from(f16_kv));
+        }
         let mut prefetched = false;
         for il in 0..cfg.n_layer {
             // Host expert fallback reads activations. Such a layer cannot be

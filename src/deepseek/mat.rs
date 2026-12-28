@@ -3273,6 +3273,7 @@ pub(crate) mod dev {
             let total_cells: usize = host_stage.as_ref().map_or(0, |h| h.slots.iter().map(|s| s.cap / HOST_CELL).sum());
             let cache_mode = host_mode && nt <= 4 && batches.len() == 1 && cells_ok && staged_count <= total_cells && total_cells > 0
                 && std::env::var("STRATA_NEMO_STAGE_CACHE").as_deref() != Ok("0");
+            crate::detail!("nemochonk stage2: nt={nt} host={} cache={} staged={staged_count}", u8::from(host_mode), u8::from(cache_mode));
             if cache_mode && host_stage.as_ref().is_some_and(|h| h.cache.is_none()) {
                 let st = host_stage.as_mut().unwrap();
                 let waiter = st.waiter.clone();
@@ -3608,8 +3609,8 @@ pub(crate) mod dev {
                 } else { false };
                 if !conv_done && !fused {
                     // The conv step and the rollback snapshots all only read `qkv` and the pre-step conv state (the conv state
-                    // update runs after them), so they share one batch instead of three barriers. The scan pair stays out of
-                    // batches: its norm reads the scan's output.
+                    // update runs after them), so they share one batch; each dtod snapshot copy still opens with its own
+                    // full pre-copy barrier. The scan pair stays out of batches: its norm reads the scan's output.
                     p.be.batch(&mut || {
                         p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r))?;
                         if let Some((prev_conv, snap_qkv, _)) = snap {
