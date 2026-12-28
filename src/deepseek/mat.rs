@@ -37,10 +37,21 @@ pub(crate) mod dev {
         cap: usize,
         signal: Option<crate::backend::HostSignal>,
     }
+    /// One fixed 2 MiB cell in a host staging buffer. NemoChonk routed matrices are <= 1.7 MiB.
+    const HOST_CELL: usize = 2 << 20;
+    #[derive(Clone, Copy, Default)]
+    struct HostCell { key: usize, len: usize, stamp: u64 }
+    struct HostCache {
+        cells: [Vec<HostCell>; 2],
+        map: std::collections::HashMap<usize, (usize, usize)>,
+        stamp: u64,
+    }
     pub(crate) struct HostStage {
         slots: [HostSlot; 2],
         waiter: crate::backend::SignalWaiter,
         next: usize,
+        cache: Option<HostCache>,
+        pending: Option<crate::backend::HostSignal>,
     }
     pub(crate) struct Part {
         // Logical slot in Dev::parts. May differ from the physical --device index.
@@ -2885,7 +2896,7 @@ pub(crate) mod dev {
                 .and_then(|t| p.ts.get((t & ((1 << SHIFT) - 1)) as usize))
                 .is_some_and(|gt| gt.soa);
             let staged = |m: &Mat| m.gpu == Some(STAGED);
-            let bucket_of = |ty: GgmlType, len: usize, is_down: bool, soa: bool| if adaptive {
+            let bucket_of = |ty: GgmlType, len: usize, soa: bool| if adaptive {
                 if len == 1 && (ty == GgmlType::MXFP4 || matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS)) { 0 }
                 else if len == 2 && (ty == GgmlType::MXFP4 || matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS)) { 1 }
                 else if len <= 4 && (matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) || (ty == GgmlType::MXFP4 && soa)) { 2 }
@@ -2966,7 +2977,7 @@ pub(crate) mod dev {
                         Some(HostSlot { buf, ptr: ptr as usize, cap: slot_cap, signal: None })
                     };
                     if let (Some(a), Some(b)) = (mk(), mk()) {
-                        *host_stage = Some(HostStage { slots: [a, b], waiter, next: 0 });
+                        *host_stage = Some(HostStage { slots: [a, b], waiter, next: 0, cache: None, pending: None });
                     } else {
                         *host_stage = None;
                         host_mode = false;
@@ -2974,16 +2985,123 @@ pub(crate) mod dev {
                 }
             }
             if !host_mode && dev_slots.len() < max_batch { *dev_slots = p.be.alloc(max_batch.next_multiple_of(256)).ok()?; }
+            // Short verification batches reuse expert matrices across consecutive tokens (one
+            // token is shared between adjacent verify pairs). Fixed 2 MiB cells in both host
+            // staging slots act as an LRU cache; misses still fill in parallel.
+            let (mut staged_count, mut cells_ok) = (0usize, true);
+            for i in 0..n {
+                for m in [&ups[i], &downs[i]] {
+                    if staged(m) { staged_count += 1; if m.data.len() > HOST_CELL { cells_ok = false; } }
+                }
+            }
+            let total_cells: usize = host_stage.as_ref().map_or(0, |h| h.slots.iter().map(|s| s.cap / HOST_CELL).sum());
+            let cache_mode = host_mode && nt <= 4 && batches.len() == 1 && cells_ok && staged_count <= total_cells && total_cells > 0
+                && std::env::var("STRATA_NEMO_STAGE_CACHE").as_deref() != Ok("0");
+            if cache_mode && host_stage.as_ref().is_some_and(|h| h.cache.is_none()) {
+                let st = host_stage.as_mut().unwrap();
+                let waiter = st.waiter.clone();
+                for s in st.slots.iter_mut() {
+                    if let Some(sig) = s.signal.take() { waiter(sig).ok()?; }
+                }
+                if let Some(sig) = st.pending.take() { waiter(sig).ok()?; }
+                let cells = [vec![HostCell::default(); st.slots[0].cap / HOST_CELL],
+                             vec![HostCell::default(); st.slots[1].cap / HOST_CELL]];
+                st.cache = Some(HostCache { cells, map: std::collections::HashMap::new(), stamp: 0 });
+            } else if !cache_mode && let Some(st) = host_stage.as_mut() {
+                if st.cache.is_some() {
+                    let waiter = st.waiter.clone();
+                    for s in st.slots.iter_mut() {
+                        if let Some(sig) = s.signal.take() { waiter(sig).ok()?; }
+                    }
+                    if let Some(sig) = st.pending.take() { waiter(sig).ok()?; }
+                    st.cache = None;
+                }
+            }
             let mut groups: Vec<Vec<u64>> = vec![Vec::new(); 2 * 2 * 7];
             let prof = std::env::var_os("STRATA_NEMO_STAGE_PROF").is_some();
             let (t_start, mut t_upload, mut t_up, mut t_dn, mut t_sync) = (std::time::Instant::now(), 0u128, 0u128, 0u128, 0u128);
             let (mut staged_mats, mut staged_bytes) = (0usize, 0usize);
+            let (mut cache_hits, mut cache_misses) = (0usize, 0usize);
             for (bi, &(s, e)) in batches.iter().enumerate() {
                 // Upload this batch's missing matrices into the reusable buffer (host-mapped double buffer when enabled).
                 let tu = std::time::Instant::now();
                 let mut host_slot = None;
                 let mut tile_dev = p.y.addr();
-                if host_mode {
+                if cache_mode {
+                    let st = host_stage.as_mut().unwrap();
+                    let cache = st.cache.as_mut().unwrap();
+                    cache.stamp += 1;
+                    let cur = cache.stamp;
+                    let mut misses: Vec<(usize, &[u8])> = Vec::new(); // (destination cell index encoded, src)
+                    // Mark all hits first so they cannot become eviction victims this call.
+                    let mut staged_list: Vec<(usize, usize, &Mat)> = Vec::new();
+                    for i in s..e {
+                        for (side, m) in [(0usize, &ups[i]), (1usize, &downs[i])] {
+                            if !staged(m) { continue; }
+                            staged_mats += 1; staged_bytes += m.data.len();
+                            staged_list.push((side, i, m));
+                        }
+                    }
+                    let mut miss_idx: Vec<usize> = Vec::new();
+                    for (idx, &(side, i, m)) in staged_list.iter().enumerate() {
+                        let key = m.data.as_ptr() as usize;
+                        if let Some(&(si, ci)) = cache.map.get(&key) {
+                            let cell = &mut cache.cells[si][ci];
+                            if cell.key == key && cell.len == m.data.len() {
+                                cell.stamp = cur;
+                                let ptr = st.slots[si].buf.addr() + (ci * HOST_CELL) as u64;
+                                if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
+                                cache_hits += 1;
+                                continue;
+                            }
+                        }
+                        miss_idx.push(idx);
+                    }
+                    // Evict the coldest cells if no free cell remains, then wait for prior GPU reads.
+                    let mut evict_wait = false;
+                    for &idx in &miss_idx {
+                        let (side, i, m) = staged_list[idx];
+                        let key = m.data.as_ptr() as usize;
+                        let len = m.data.len();
+                        let mut slot0_free = cache.cells[0].iter().position(|c| c.key == 0);
+                        if slot0_free.is_none() { slot0_free = cache.cells[1].iter().position(|c| c.key == 0).map(|p| p + cache.cells[0].len()); }
+                        let loc = if let Some(flat) = slot0_free {
+                            if flat < cache.cells[0].len() { (0, flat) } else { (1, flat - cache.cells[0].len()) }
+                        } else {
+                            let mut best: Option<(usize, usize, u64)> = None;
+                            for si in 0..2 {
+                                for (ci, c) in cache.cells[si].iter().enumerate() {
+                                    if c.stamp >= cur { continue; }
+                                    if best.is_none_or(|(_, _, s)| c.stamp < s) { best = Some((si, ci, c.stamp)); }
+                                }
+                            }
+                            let (si, ci) = match best { Some((a, b, _)) => (a, b), None => return None };
+                            let old = cache.cells[si][ci].key;
+                            if old != 0 { cache.map.remove(&old); }
+                            evict_wait = true;
+                            (si, ci)
+                        };
+                        let cell = &mut cache.cells[loc.0][loc.1];
+                        *cell = HostCell { key, len, stamp: cur };
+                        cache.map.insert(key, loc);
+                        let ptr = st.slots[loc.0].buf.addr() + (loc.1 * HOST_CELL) as u64;
+                        if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
+                        misses.push((loc.0 * 4096 + loc.1, m.data));
+                        cache_misses += 1;
+                    }
+                    if evict_wait {
+                        if let Some(sig) = st.pending.take() { (st.waiter)(sig).ok()?; }
+                    }
+                    let bases = st.slots.iter().map(|s| s.ptr).collect::<Vec<_>>();
+                    misses.par_iter().for_each(|(cell, src)| unsafe {
+                        let si = cell / 4096;
+                        let ci = cell % 4096;
+                        let base = bases[si] + ci * HOST_CELL;
+                        std::ptr::copy_nonoverlapping(src.as_ptr(), base as *mut u8, src.len())
+                    });
+                    host_slot = None;
+                    tile_dev = p.y.addr();
+                } else if host_mode {
                     let st = host_stage.as_mut().unwrap();
                     let idx = st.next;
                     st.next = (idx + 1) % 2;
@@ -3027,7 +3145,7 @@ pub(crate) mod dev {
                     for side in 0..2 {
                         let m = if side == 0 { &ups[i] } else { &downs[i] };
                         let soa = mat_soa(m);
-                        let b = bucket_of(m.ty, ps.len(), side == 1, soa);
+                        let b = bucket_of(m.ty, ps.len(), soa);
                         let bm = bms[b];
                         let ptr = if side == 0 { up_ptr[i] } else { dn_ptr[i] };
                         if ptr == 0 { return None; }
@@ -3051,7 +3169,10 @@ pub(crate) mod dev {
                     }
                 }
                 if tiles.len() > tile_words / 2 { return None; }
-                let tile_addr = if let Some(idx) = host_slot {
+                let tile_addr = if cache_mode {
+                    if !tiles.is_empty() { p.be.htod(bytes_of(&tiles), &p.y, 0).ok()?; }
+                    p.y.addr()
+                } else if let Some(idx) = host_slot {
                     let slot = &host_stage.as_ref().unwrap().slots[idx];
                     let tbytes = tiles.len() * 8;
                     if max_batch + tbytes > slot.cap { return None; }
@@ -3090,7 +3211,14 @@ pub(crate) mod dev {
                     Ok(())
                 }).ok()?;
                 t_dn += td.elapsed().as_nanos();
-                if let Some(idx) = host_slot {
+                if cache_mode {
+                    let st = host_stage.as_mut().unwrap();
+                    if let Some(sig) = p.be.kick_signal().ok().flatten() {
+                        st.pending = Some(sig);
+                    } else {
+                        p.be.sync().ok()?;
+                    }
+                } else if let Some(idx) = host_slot {
                     let st = host_stage.as_mut().unwrap();
                     if let Some(sig) = p.be.kick_signal().ok().flatten() {
                         st.slots[idx].signal = Some(sig);
@@ -3111,8 +3239,9 @@ pub(crate) mod dev {
             p.be.add(out, shared, nt * lat_up.rows).ok()?;
             drop(owned);
             if prof {
-                eprintln!("STAGE_PROF nt={nt} experts={n} staged_mats={staged_mats} staged_MiB={:.1} batches={} upload={:.2} up={:.2} down={:.2} sync={:.2} finish={:.2} total={:.2} ms",
-                    staged_bytes as f64 / 1048576.0, batches.len(), t_upload as f64 / 1e6, t_up as f64 / 1e6, t_dn as f64 / 1e6, t_sync as f64 / 1e6,
+                eprintln!("STAGE_PROF nt={nt} experts={n} staged_mats={staged_mats} staged_MiB={:.1} batches={} cache={} hits={} misses={} upload={:.2} up={:.2} down={:.2} sync={:.2} finish={:.2} total={:.2} ms",
+                    staged_bytes as f64 / 1048576.0, batches.len(), if cache_mode { 1 } else { 0 }, cache_hits, cache_misses,
+                    t_upload as f64 / 1e6, t_up as f64 / 1e6, t_dn as f64 / 1e6, t_sync as f64 / 1e6,
                     t_fin.elapsed().as_nanos() as f64 / 1e6, t_start.elapsed().as_nanos() as f64 / 1e6);
             }
             Some(())
