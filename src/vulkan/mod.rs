@@ -303,6 +303,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
     ("nemo_scores_tile", include_bytes!("spv/nemo_scores_tile.spv")),
+    ("nemo_scores_tile_q24", include_bytes!("spv/nemo_scores_tile_q24.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
     ("nemo_select_wide", include_bytes!("spv/nemo_select_wide.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
@@ -3335,8 +3336,10 @@ impl Backend for Vk {
         self.run("nemo_index_norm", &[], [nt, 1, 1], &[&x, &w, &b, &y, &(n as u32), &eps])
     }
     fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        let qtiles = std::env::var("STRATA_VK_NEMO_SCORE_TILE_Q").as_deref() != Ok("0");
         let (shader, grid) = if self.0.nemo_score_tile && (q | k) & 15 == 0 {
-            ("nemo_scores_tile", [nk.div_ceil(32), nt.div_ceil(4), 1])
+            if qtiles { ("nemo_scores_tile_q24", [nk.div_ceil(32), nt.div_ceil(24), 1]) }
+            else { ("nemo_scores_tile", [nk.div_ceil(32), nt.div_ceil(4), 1]) }
         } else {
             ("nemo_scores", [nk.div_ceil(8), nt, 1])
         };

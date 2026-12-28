@@ -1,0 +1,41 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 128) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { V4 q; F32 w; V4 k; U32 scores; uint nt; uint nk; float scale; } p;
+void main() {
+    // Four lanes per key. Reuse 128 coordinates across four queries and all heads.
+    uint j = gl_WorkGroupID.x * 32 + WARP * 8 + LANE / 4;
+    uint lane = LANE & 3;
+    // Keep tail lanes participating in shuffles without reading past the cache.
+    uint ki = min(j, p.nk - 1) * 32 + lane;
+    vec4 keys[8];
+    [[unroll]] for (uint i = 0; i < 8; i++) keys[i] = p.k.v[ki + i*4];
+    // 24 queries per workgroup reuse each loaded key tile without the
+    // 4-query loop unroll (which spilled registers and slowed at large nt).
+    for (uint r = 0; r < 24; r++) {
+        uint t = gl_WorkGroupID.y * 24 + r;
+        if (t >= p.nt) break;
+        float sum = 0.0;
+        [[unroll]] for (uint h = 0; h < 4; h++) {
+            precise vec4 acc[2];
+            [[unroll]] for (uint b = 0; b < 2; b++) {
+                acc[b] = vec4(0);
+                uint q = (t*4+h)*32 + lane + 4*b;
+                [[unroll]] for (uint i = 0; i < 4; i++)
+                    acc[b] = fma(p.q.v[q + 8*i], keys[b + 2*i], acc[b]);
+            }
+            // Preserve warp_sum's XOR 16,8,4,2,1 order across registers and lanes.
+            precise vec4 s = acc[0] + acc[1];
+            s += subgroupShuffleXor(s, 2);
+            s += subgroupShuffleXor(s, 1);
+            precise vec2 pair = s.xy + s.zw;
+            precise float dotp = pair.x + pair.y;
+            sum += max(0.0, dotp) * p.w.v[t*4+h] * p.scale;
+        }
+        uint u = floatBitsToUint(sum);
+        if (lane == 0 && j <= p.nk - p.nt + t)
+            p.scores.v[t*p.nk+j] = u ^ (u >> 31 != 0 ? 0xffffffffu : 0x80000000u);
+    }
+}
