@@ -45,6 +45,10 @@ pub const DEFAULT_CHUNK: usize = 1024;
 pub const RECOVERY_HEADROOM: usize = 256 * MIB;
 /// Default bounded wait for preload admission to recover from a transient pressure sample.
 pub const PRELOAD_RETRY_MS: u64 = 100;
+/// Dense/plain weight upload is required to open the model (there is no staging fallback), and
+/// unified GPU BO allocation can transiently raise PSI above the optional-preload threshold while
+/// MemAvailable is still plentiful. Wait for the PSI average to decay before failing the load.
+pub const DENSE_RETRY_MS: u64 = 20_000;
 /// Poll interval used by bounded admission recovery waits.
 pub const RECOVERY_POLL_MS: u64 = 25;
 /// Per-transfer staging allowance for a device upload (Vulkan staging ring is 64 MiB).
@@ -868,7 +872,7 @@ impl AdmissionTracker {
 }
 
 /// Bounded retry for a transient admission refusal: at most `max_wait / interval` attempts (and
-/// no more than 64), sleeping `interval` only between attempts. Never sleeps after the last
+/// no more than 4096), sleeping `interval` only between attempts. Never sleeps after the last
 /// attempt, so a persistent refusal reaches the caller's staging/fallback path promptly.
 pub fn retry_bounded<T>(
     mut attempt: impl FnMut() -> Result<T, AdmissionFailure>,
@@ -877,7 +881,9 @@ pub fn retry_bounded<T>(
     mut sleep: impl FnMut(Duration),
 ) -> Result<T, AdmissionFailure> {
     let interval_ms = interval.as_millis().max(1);
-    let max_attempts = if max_wait.is_zero() { 1 } else { ((max_wait.as_millis() / interval_ms).max(1)).min(64) as u32 };
+    // Honor the caller's max_wait at the requested polling interval (bounded by 4096 polls so
+    // even a 25 ms interval over a long dense-weight wait stays finite).
+    let max_attempts = if max_wait.is_zero() { 1 } else { ((max_wait.as_millis() / interval_ms).max(1)).min(4096) as u32 };
     let deadline = Instant::now() + max_wait;
     let mut last = None;
     for i in 0..max_attempts {
@@ -1001,9 +1007,18 @@ impl PreloadGate {
         Self { tracker: AdmissionTracker::new(policy), reserve, pinned, retry_wait, stopped: None, pace_max: Duration::ZERO }
     }
 
+    /// Optional-preload retry wait (bounded) from the environment.
+    pub fn env_retry_wait() -> Duration {
+        Duration::from_millis(std::env::var("STRATA_NEMO_PRELOAD_RETRY_MS").ok()
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(PRELOAD_RETRY_MS).min(2_000))
+    }
+    /// Dense/plain model-load retry wait from the environment.
+    pub fn dense_retry_wait() -> Duration {
+        Duration::from_millis(std::env::var("STRATA_NEMO_DENSE_RETRY_MS").ok()
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(DENSE_RETRY_MS).min(60_000))
+    }
     pub fn from_env(reserve: usize, pinned: usize) -> Self {
-        let retry_ms = std::env::var("STRATA_NEMO_PRELOAD_RETRY_MS").ok()
-            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(PRELOAD_RETRY_MS).min(2_000);
+        let retry_ms = Self::env_retry_wait().as_millis() as u64;
         // Opt-in only: a 500 ms default measured worse on the full model (slow PSI-average decay
         // caused long waits without lowering peak PSI); keep pacing disabled unless requested.
         let pace_ms = std::env::var("STRATA_NEMO_PACE_MS").ok()
@@ -1014,6 +1029,7 @@ impl PreloadGate {
     }
 
     pub fn set_pace_max(&mut self, pace_max: Duration) { self.pace_max = pace_max; }
+    pub fn set_retry_wait(&mut self, retry_wait: Duration) { self.retry_wait = retry_wait; }
 
     pub fn reserve(&self) -> usize { self.reserve }
     pub fn pinned(&self) -> usize { self.pinned }
@@ -1022,6 +1038,25 @@ impl PreloadGate {
     pub fn seed_swap_baseline(&mut self, baseline: Option<(u64, u64)>) { self.tracker.seed_swap_baseline(baseline); }
     pub fn tracker(&self) -> &AdmissionTracker { &self.tracker }
     pub fn stopped(&self) -> Option<&AdmissionFailure> { self.stopped.as_ref() }
+
+    /// Admit mandatory (dense/plain) weights: same live pressure/headroom/swap checks, but a
+    /// transient refusal is re-evaluated under the normal policy rather than the stricter
+    /// post-refusal hysteresis, because ambient desktop PSI can sit between the hysteresis and
+    /// normal thresholds for a long time. Swap churn still compares against the last accepted
+    /// baseline, so a truly busy swap device keeps failing closed.
+    pub fn check_mandatory(&mut self, need: usize, pending: usize) -> Result<(), AdmissionFailure> {
+        if let Some(e) = &self.stopped { return Err(e.clone()); }
+        let tracker = &mut self.tracker;
+        let (pinned, reserve, retry_wait) = (self.pinned, self.reserve, self.retry_wait);
+        let result = retry_bounded(
+            || { tracker.clear_recovery(); tracker.check(pinned, pending, reserve, need).map(|_| ()) },
+            retry_wait,
+            Duration::from_millis(RECOVERY_POLL_MS),
+            std::thread::sleep,
+        );
+        if let Err(e) = &result { self.stopped = Some(e.clone()); }
+        result
+    }
 
     /// Admit `need` new bytes with `pending` already allocated/in flight. `Ok(())` on
     /// admission; an exhausted refusal latches `stopped` and returns `Err`.

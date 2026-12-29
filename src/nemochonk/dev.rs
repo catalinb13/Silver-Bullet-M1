@@ -189,6 +189,24 @@ impl NemoDev {
         Some(())
     }
 
+    /// Sparse attention layer `il` at position `pos` (past the dense window), queued with the
+    /// same stream-read/write fusion as `mix_attn`. Uses the device sparse indexer caches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_attn_sparse(&self, d: &Dev, il: usize, ms: [&Mat; 5], index: (&Mat, &Mat), norm_eps: f32,
+                           dims: AttnDims, pos: usize, eps: f32, f16_kv: bool, pre_read: bool, defer_write: bool) -> Option<()> {
+        let [q, k, v, o, idx_k] = ms;
+        let (idx_q, idx_w) = index;
+        let kv = self.layers[il].kv.as_ref()?;
+        let sparse_work = self.sparse_work.as_ref()?;
+        let AttnDims { nh, hd, id, .. } = dims;
+        self.mixer_io(d, il, eps, pre_read, defer_write, &|| {
+            d.nemo_attn_chunk_dev([q, k, v, o, idx_k],
+                Some((idx_q, idx_w, Self::a(&kv.qw), Self::a(&kv.qb), Self::a(sparse_work))),
+                Self::a(&kv.nw), Self::a(&kv.nb), Self::a(&kv.kc), Self::a(&kv.vc), Self::a(&kv.ic),
+                Self::a(&self.cur), Self::a(&self.upd), pos, 1, nh, hd, id, norm_eps, f16_kv)
+        })
+    }
+
     /// Queue the post-mixer block input read for layer `il` and return the device addresses of the router input
     /// (`fin[n..2n]`, queued by `route_read` before the mixer) and the block input (`fin[0..n]`), plus the routed
     /// norm weights. Used by the fused device FFN path: no host readback here.
