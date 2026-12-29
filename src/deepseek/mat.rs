@@ -394,7 +394,7 @@ pub(crate) mod dev {
         gdn: std::collections::HashMap<usize, Buf>,
         /// Use counts of expert matrices that missed, keyed like `ex` and halved with the slots' counts (see `admit`).
         seen: std::collections::HashMap<usize, f32>,
-        /// Entries that are views of slots someone else owns (`pin`): never evicted or released here.
+        /// Views owned by external slots or a bulk expert tensor. Never evict or refill them.
         pinned: std::collections::HashSet<usize>,
     }
     static DEV: LazyLock<Mutex<Dev>> = LazyLock::new(Default::default);
@@ -1045,6 +1045,37 @@ pub(crate) mod dev {
     }
 
     #[test]
+    fn nemo_bulk_preload_cannot_be_replaced_by_hot_misses() {
+        let up_data = vec![0u8; 96];
+        let dn_data = vec![0u8; 96];
+        let up = Mat { data: &up_data, ty: GgmlType::F32, rows: 8, cols: 3, cpu: true, gpu: None, scale: 1.0 };
+        let down = Mat { data: &dn_data, ty: GgmlType::F32, rows: 6, cols: 4, cpu: true, gpu: None, scale: 1.0 };
+        let empty = || Buf::new(0, 0, ());
+        let events = std::sync::Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let e = events.clone();
+        let mut d = Dev::default();
+        d.parts.push(Part {
+            index: 0, be: crate::expert_cache::tests::copy_stub(move |src, dst| { e.lock().unwrap().push((src.len(), dst as usize)); Ok(()) }),
+            ts: vec![], x: empty(), y: empty(), stage: empty(), bytes: 0, budget: 1 << 20, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
+        });
+        assert_eq!(d.preload_experts(&up, &down, 2), 2);
+        let writes = events.lock().unwrap().len();
+        // Simulate frequent misses after the preload entries have aged past
+        // the 96-lookup victim exclusion window.
+        d.now += 128;
+        let new_up = [1u8; 48];
+        let new_down = [2u8; 48];
+        let candidates = [[(&new_up[..], up.ty, 4, 3, 1.), (&new_down[..], down.ty, 3, 4, 1.)]];
+        for _ in 0..5 {
+            assert_eq!(d.admit(&candidates), None);
+        }
+        assert_eq!(events.lock().unwrap().len(), writes);
+        assert!(d.ex.contains_key(&(up.data.as_ptr() as usize)));
+        assert!(d.ex.contains_key(&(down.data.as_ptr() as usize)));
+    }
+
+    #[test]
     fn guarded_preload_does_not_recharge_layer_bytes_already_reflected_in_available() {
         let up_data = vec![0u8; 96];
         let dn_data = vec![0u8; 96];
@@ -1264,22 +1295,17 @@ pub(crate) mod dev {
         assert_eq!(unified_budget_cap(60 << 30, 1, None), 1);
     }
     /// A non-unified (discrete) part uses the same `capped_budget`; restoring the host K/V cap at
-    /// 262,144 rows keeps the omitted-`--ctx` reserve near 14 GiB so an explicit 6 GiB budget on a
+    /// 262,144 rows keeps the omitted-`--ctx` reserve small enough that a 6 GiB budget on a
     /// 20 GiB-free card is preserved, instead of being zeroed by 16 GiB of unused trained-context KV.
     #[test]
     fn non_unified_budget_is_not_zeroed_by_unused_trained_context_host_kv() {
-        let mib = 1usize << 20;
         let cfg = crate::nemochonk::memory::target_config(1_048_576);
-        let reserve = crate::nemochonk::memory::reserve_breakdown(&cfg, &crate::nemochonk::memory::ReserveOptions::default()).total;
-        assert!(reserve >= 13 * (1 << 30) && reserve <= 15 * (1 << 30), "reserve {} MiB", reserve / mib);
-        assert_eq!(capped_budget(6 << 30, 20 << 30, 0, reserve), 6 << 30);
-        // Old 1,048,576-row host accounting: host_kv 20 GiB + growth 1 GiB in place of the 5 GiB + 256 MiB cap.
-        let width = (2 * 256 + 128) * 4 * 8;
-        let old_host_kv = 1_048_576 * width;
-        let new_host_kv = crate::nemochonk::memory::DEVICE_SPARSE_MAX_CTX * width;
-        let old_reserve = reserve - new_host_kv - crate::nemochonk::memory::DEVICE_SPARSE_MAX_CTX * 256 * 4
-            + old_host_kv + 1_048_576 * 256 * 4;
-        assert!(old_reserve > 28 * (1 << 30), "old 1M accounting reserve {} MiB", old_reserve / mib);
+        let b = crate::nemochonk::memory::reserve_breakdown(&cfg, &crate::nemochonk::memory::ReserveOptions::default());
+        // Check the capped terms directly, independently of draft and scratch allowances.
+        assert_eq!(b.host_kv, 5 << 30);
+        assert_eq!(b.host_kv_growth, 256 << 20);
+        assert_eq!(capped_budget(6 << 30, 20 << 30, 0, b.total), 6 << 30);
+        let old_reserve = b.total - b.host_kv - b.host_kv_growth + (20 << 30) + (1 << 30);
         assert_eq!(capped_budget(6 << 30, 20 << 30, 0, old_reserve), 0, "old accounting zeroed the discrete budget");
     }
     /// Gemma 4, Kolibri and Raon have a measured reserve that grows with `--ctx` and the chunk; the architectures
@@ -1756,6 +1782,20 @@ pub(crate) mod dev {
         };
         // 1. relu2_chunk nt=1 (moe_gemv_unique_soa with SOA_W=1)
         let x1 = rf(&mut seed, nl, 0.5);
+        // The trace path uses generic rows_many rather than the routed kernel.
+        // Confirm that both single and multiple rows respect the repacked layout.
+        for n in [1, 3, 5] {
+            let input = x1.repeat(n);
+            let got = d.rows_many(&[(up_e[2], n)], &input).unwrap();
+            let mut row = vec![0f32; nl];
+            let mut want = Vec::new();
+            for block in up_e[2].data.chunks_exact(us / nf) {
+                dequant_row(GgmlType::MXFP4, block, &mut row);
+                want.push(row.iter().zip(&x1).map(|(a, b)| a * b).sum::<f32>());
+            }
+            assert_eq!(got.len(), n * nf);
+            assert!(rel(&got, &want.repeat(n)) < 2e-3, "MXFP4 SoA generic rows n={n} rel={}", rel(&got, &want.repeat(n)));
+        }
         let sel1 = [2usize, 0];
         let pairs1 = vec![vec![(0usize, 0usize, 0.6f32)], vec![(0, 1, 0.4)]];
         let got1 = d.relu2_chunk(&[up_e[2], up_e[0]], &[dn_e[2], dn_e[0]], &pairs1, &x1, k, lim).expect("relu2_chunk nt=1 SoA");
@@ -2461,11 +2501,14 @@ pub(crate) mod dev {
             for (up_id, down_id, e) in ids {
                 self.now += 1;
                 let now = self.now;
-                for (id, key, slice) in [
-                    (up_id, up.data[e * us..(e + 1) * us].as_ptr() as usize, us),
-                    (down_id, down.data[e * ds..(e + 1) * ds].as_ptr() as usize, ds),
+                for (id, key) in [
+                    (up_id, up.data[e * us..(e + 1) * us].as_ptr() as usize),
+                    (down_id, down.data[e * ds..(e + 1) * ds].as_ptr() as usize),
                 ] {
-                    let _ = slice;
+                    // Bulk kernels index the original buffer by expert ID without
+                    // consulting ex. Replacing a slice would silently change that
+                    // expert and could write raw AoS weights into a SoA tensor.
+                    self.pinned.insert(key);
                     self.ex.insert(key, self.exs.len());
                     self.exs.push((id, key, now, 1.0));
                 }
@@ -2612,6 +2655,7 @@ pub(crate) mod dev {
         /// The victim's slots were not touched in the last 96 lookups and the caller has synchronised the queue, so no
         /// kernel still reads them. Returns the index of the candidate that now is resident.
         pub fn admit(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]]) -> Option<usize> {
+            if self.deny_expert_fill { return None; }
             self.reclaim();
             let mut best: Option<(usize, f32)> = None;
             for (i, c) in cands.iter().enumerate() {

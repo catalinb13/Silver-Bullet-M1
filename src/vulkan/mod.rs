@@ -1038,7 +1038,9 @@ impl Vk {
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
-        let t = iq_tables().0;
+        // Shared, immutable zero expert IDs for dense views of repacked experts.
+        let mut t = iq_tables().0;
+        t.resize(t.len().next_multiple_of(16) + 4 * crate::cpu_worker::TMAX, 0);
         v.2 = v.alloc(t.len())?;
         v.htod(&t, &v.2, 0)?;
         if v.0.cr.is_some() && !v.cond_test()? {
@@ -2798,6 +2800,15 @@ impl Backend for Vk {
     }
     fn small_tile_bm(&self, nt: usize) -> Option<usize> { self.0.coop8.then(|| if nt <= 160 { 8 } else { 32 }) }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
+        if w.soa && w.ty == GgmlType::MXFP4 && act == 0 {
+            let x_stride = if x_stride == 0 { w.cols } else { x_stride };
+            let y_stride = if y_stride == 0 { w.rows } else { y_stride };
+            for i in (0..n).step_by(crate::cpu_worker::TMAX) {
+                self.gemvn(w, x + (4 * i * x_stride) as u64, x_stride,
+                    y + (4 * i * y_stride) as u64, y_stride, (n - i).min(crate::cpu_worker::TMAX))?;
+            }
+            return Ok(());
+        }
         let act = if w.soa { act | SOA_W } else { act };
         self.gemm_raw(w.ty, w.rows, w.cols, 0, n.div_ceil(128), w.ptr, n, x, x_stride, n, 0, y, y_stride, act, w.scale)
     }
@@ -2925,6 +2936,15 @@ impl Backend for Vk {
     }
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
+        // A sliced expert already points at the selected matrix. Ordinary
+        // MXFP4 GEMV reads AoS, so select expert zero in the routed SoA kernel.
+        if w.soa && w.ty == GgmlType::MXFP4 {
+            ensure!(w.scale == 1.0 && (x_stride == 0 || x_stride == w.cols)
+                && (y_stride == 0 || y_stride == w.rows), "unsupported MXFP4 SoA strides or scale");
+            let ids = self.2.addr() + (self.2.len() - 4 * crate::cpu_worker::TMAX) as u64;
+            return self.moe_gemv_unique_soa(w.ty, w.rows, w.cols, w.ptr, 0, ids, nt,
+                x, w.cols, 1, y, None, 0, true);
+        }
         let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         if w.ty.float_x() {
             if nt == 1 && (y_stride == 0 || y_stride == w.rows) && (x & 15) == 0 && fast_gemv_aligned(w.ty, w.ptr) && w.cols % 128 == 0 && self.fast_float_gemv(w.ty) {
