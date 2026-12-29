@@ -186,14 +186,11 @@ pub struct NemoModel<'a> {
     admission: std::cell::RefCell<memory::AdmissionTracker>,
     /// Bytes pinned/imported into the device address space by `STRATA_MAP_EXPERTS=1` at load.
     pinned_host_bytes: usize,
-    /// Whether the reserve charged the host GPU sparse (`nemo_sparse`) allowance for this
-    /// model's chunk/backend; the host attention GPU sparse branch requires it so an uncharged
+    /// Backend for which the reserve charged the host GPU sparse (`nemo_sparse`) allowance
+    /// (`HostSparseBackend::None` when unreachable/unreserved). The host attention GPU sparse
+    /// branch requires the matching runtime backend and admitted device path so an uncharged
     /// allowance can never be allocated unaccounted.
-    host_sparse_reserved: bool,
-    /// Whether the reserve's host-sparse allowance used the CUDA formula (32,768-key cap)
-    /// instead of the Vulkan formula (262,144-key cap). The gate only allows the matching
-    /// runtime backend so a backend/env mismatch falls back to CPU rather than under-reserving.
-    reserve_cuda_hint: bool,
+    host_sparse_backend: memory::HostSparseBackend,
     /// Page ranges imported by `STRATA_MAP_EXPERTS=1`: (start, len), unpinned/unregistered on drop.
     imported_host_ranges: Vec<(usize, usize)>,
     /// The K/V and indexer caches are current on the device (rows `0..dev_rows`) instead of in `kv`.
@@ -236,14 +233,16 @@ fn fp8_repack_eligible(name: &str, m: &Mat) -> bool {
         && crate::deepseek::mat::dev_info().is_none_or(|(be, ..)| GgmlType::MXFP8.gpu(be))
 }
 
-/// Worst-case new bytes for one dense/plain upload: an F16 matrix is converted to an owned F32
-/// on upload (`2x` its mapped bytes), while an eligible BF16 matrix retains its MXFP8 repack
-/// heap (`33/64` of the source bytes) plus the matching device copy. The larger of the two
-/// paths is returned so admission happens before `repack_fp8` allocates its retained box.
+/// Worst-case new bytes for one dense/plain upload: an F16 matrix is converted to F32 on upload
+/// (`Backend::upload` builds a host `Vec<f32>` of `2x` its mapped bytes and then allocates a
+/// device copy of another `2x` while the temp Vec is live, so the peak is `4x` source bytes).
+/// An eligible BF16 matrix retains its MXFP8 repack heap (`33/64` of the source bytes) plus the
+/// matching device copy. The larger of the two paths is returned so admission happens before
+/// `Backend::upload`/`repack_fp8` allocate.
 fn dense_upload_need(ty: crate::quant::GgmlType, data_len: usize, repack_eligible: bool) -> usize {
     use crate::quant::GgmlType;
     let original = if ty == GgmlType::F16 && crate::backend::upload_type(ty) == GgmlType::F32 {
-        data_len.saturating_mul(2)
+        data_len.saturating_mul(4)
     } else {
         data_len
     };
@@ -757,16 +756,17 @@ impl Drop for NemoModel<'_> {
 
 /// Decision gate for the host `attention()` GPU sparse branch: it may allocate a device
 /// `NemoSparse` cache per layer, so it is allowed only when:
-/// - the reserve charged the host sparse allowance (`host_sparse_reserved`), and
+/// - the reserve charged the matching host sparse allowance (`host_sparse_allowance`: Vulkan
+///   formula with an `ndev`, or CUDA formula without `ndev`), and
 /// - either `build_ndev` admitted the long sparse device path (`ndev_present` and
 ///   `device_sparse_admitted`, i.e. `ndev.sparse_work` exists) or there is no `ndev` and the
 ///   runtime backend is CUDA (`cuda_backend`; CUDA never builds `ndev` and preserves its host
 ///   `nemo_sparse` path up to 32,768 keys).
-/// Dense-fallback and `None` Vulkan/HIP plans run attention on the CPU with no unaccounted GPU
-/// allocations. `sel_on`, `fast`, `!force_host` (reference host comparison), `!dumping`, exact
-/// shape and `STRATA_NEMO_NOGPUATT` remain required.
+/// Dense-fallback, HIP/unknown and unreserved `None` Vulkan/HIP plans run attention on the CPU
+/// with no unaccounted GPU allocations. `sel_on`, `fast`, `!force_host` (reference host
+/// comparison), `!dumping`, exact shape and `STRATA_NEMO_NOGPUATT` remain required.
 fn host_attention_gpu_sparse_ready(
-    host_sparse_reserved: bool,
+    host_sparse_allowance: bool,
     ndev_present: bool,
     device_sparse_admitted: bool,
     cuda_backend: bool,
@@ -777,7 +777,7 @@ fn host_attention_gpu_sparse_ready(
     shape_ok: bool,
     disabled: bool,
 ) -> bool {
-    let allowance = host_sparse_reserved && if ndev_present { device_sparse_admitted } else { cuda_backend };
+    let allowance = host_sparse_allowance && if ndev_present { device_sparse_admitted } else { cuda_backend };
     allowance && sel_on && fast && !force_host && !dumping && shape_ok && !disabled
 }
 
@@ -801,7 +801,6 @@ impl<'a> NemoModel<'a> {
         let reserve_opts = memory::ReserveOptions::from_env(chunk);
         let breakdown = memory::reserve_breakdown(&cfg, &reserve_opts);
         let reserve = breakdown.total;
-        let host_sparse_reserved = breakdown.host_sparse > 0;
         // Non-unified (discrete) budgets leave only the device-side reserve free; unified budgets
         // still deduct the full host+device reserve.
         crate::deepseek::mat::dev_set_reserve_split(reserve, breakdown.device_only);
@@ -923,8 +922,7 @@ impl<'a> NemoModel<'a> {
             reserved_left: reserve,
             admission: std::cell::RefCell::new(memory::AdmissionTracker::from_env()),
             pinned_host_bytes,
-            host_sparse_reserved,
-            reserve_cuda_hint: reserve_opts.cuda_backend,
+            host_sparse_backend: reserve_opts.host_sparse_backend,
             imported_host_ranges: import_guard.disarm(),
             kv_dev: false,
             dev_rows: 0,
@@ -1102,8 +1100,15 @@ impl<'a> NemoModel<'a> {
                 Mixer::Attn { idx_q, idx_w, .. } => [idx_q, idx_w].iter().all(|m| ok(m) && d.part_of(m) == Some(0)),
                 _ => true,
             });
+        let mut path_checks = 0usize;
         let plan = match memory::plan_device_path(cfg, &breakdown, long_requested, |reserve| {
-            self.admission.borrow_mut().check(pinned, 0, reserve, 0).map(|_| ())
+            path_checks += 1;
+            let mut tracker = self.admission.borrow_mut();
+            // The dense fallback is an independent decision from the refused long path: clear
+            // inherited hysteresis/+256 MiB recovery state while retaining the accepted swap
+            // baseline so the fresh dense check still observes churn since the last accepted sample.
+            if path_checks == 2 { tracker.clear_recovery(); }
+            tracker.check(pinned, 0, reserve, 0).map(|_| ())
         }) {
             Ok(plan) => plan,
             Err(e) => {
@@ -2629,11 +2634,14 @@ impl<'a> NemoModel<'a> {
         let gpu_attn_disabled = std::env::var_os("STRATA_NEMO_NOGPUATT").is_some();
         let shape_ok = (ih, id, cfg.idx_top_k, nh, hd) == (4, 128, 2048, 16, 256);
         let cuda_backend = !ndev_present && open_cuda_backend();
-        // The reserve must match the runtime backend's host-sparse formula: Vulkan/HIP long
-        // device paths use the 262,144-row allowance (charged for chunks > 1024); CUDA uses the
-        // 32,768-row allowance when opts.cuda_backend was set.
-        let host_sparse_allowance = self.host_sparse_reserved
-            && if ndev_present { !self.reserve_cuda_hint } else { self.reserve_cuda_hint };
+        // The reserve must match the runtime backend and path: Vulkan's defensive allowance
+        // (262,144-row cap) needs an `ndev` whose admitted `sparse_work` the gate checks below;
+        // CUDA's 32,768-row allowance is used without `ndev` (CUDA never builds one).
+        let host_sparse_allowance = match self.host_sparse_backend {
+            memory::HostSparseBackend::Vulkan => ndev_present,
+            memory::HostSparseBackend::Cuda => !ndev_present,
+            memory::HostSparseBackend::None => false,
+        };
         if host_attention_gpu_sparse_ready(host_sparse_allowance, ndev_present, device_sparse_admitted, cuda_backend,
                 sel_on, fast(), self.force_host, self.dumping(), shape_ok, gpu_attn_disabled)
             && let Some(d) = crate::deepseek::mat::dev::get()
@@ -3219,7 +3227,8 @@ mod tests {
     #[test]
     fn dense_upload_need_accounts_for_f16_and_retained_fp8_repack() {
         use crate::quant::GgmlType::{BF16, F16, MXFP4};
-        assert_eq!(dense_upload_need(F16, 1000, false), 2000, "F16 is converted to owned F32 on upload");
+        assert_eq!(dense_upload_need(F16, 1000, false), 4000,
+            "F16 conversion peaks at 2x host temp Vec plus 2x device copy = 4x source bytes");
         assert_eq!(dense_upload_need(BF16, 10_000, false), 10_000, "BF16 without repack uploads as-is");
         assert_eq!(dense_upload_need(MXFP4, 10_000, false), 10_000);
         // Eligible BF16: retained repack heap (33/64 of source) plus the same bytes on device.

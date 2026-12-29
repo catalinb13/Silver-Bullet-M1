@@ -33,10 +33,6 @@ const HOST_SPARSE_FLOATS_PER_ROW: usize = 640;
 pub const DEVICE_SPARSE_MAX_CTX: usize = 262_144;
 /// CUDA host `nemo_sparse` key limit (`Dev::nemo_sparse` caps CUDA at 32,768 rows; Vulkan 262,144).
 pub const CUDA_HOST_SPARSE_MAX_CTX: usize = 32_768;
-/// Default chunk above which host attention can be reached with a chunk small enough for the
-/// host GPU sparse path (`nemo_sparse` rejects `nt > 1024`; chunks > 1024 still produce shorter
-/// tail chunks, so the host sparse allowance is kept for them on Vulkan).
-const HOST_SPARSE_CHUNK_MAX: usize = 1024;
 /// Dense device K/V row count when `build_ndev` does not take the long-context sparse path.
 pub const DENSE_KV_ROWS: usize = 2048;
 /// Default `STRATA_NEMO_STAGE_MB` host staging slot size (two slots are reserved).
@@ -78,16 +74,28 @@ pub struct ReserveBreakdown {
     pub safety_headroom: usize,
     pub total: usize,
     /// Device (VRAM) portion of `total`: the terms that end up allocated on the GPU and must be
-    /// left free in a non-unified discrete budget. Host-only terms (`host_kv`, `host_kv_growth`,
-    /// host GDN state, `host_sparse`, copy-on-write/page-table headroom, mapping padding and the
-    /// desktop safety headroom) are excluded; `draft`, `staging` and `prefill_buffers` are kept
-    /// conservatively because their device-side allocations are also sized from those terms.
+    /// left free in a non-unified discrete budget. `host_sparse` is a device allocation (the
+    /// per-layer `NemoSparse` caches use `be.alloc(4*capacity*640)`) used by host-attention
+    /// orchestration rather than host RAM, so it is included here. Host-only terms (`host_kv`,
+    /// `host_kv_growth`, host GDN state, copy-on-write/page-table headroom, mapping padding and
+    /// the desktop safety headroom) are excluded; `draft`, `staging` and `prefill_buffers` are
+    /// kept conservatively because their device-side allocations are also sized from those terms.
     pub device_only: usize,
 }
 
 impl ReserveBreakdown {
     pub fn total(&self) -> usize { self.total }
     pub fn device_total(&self) -> usize { self.device_only }
+}
+
+/// Backend whose host-attention GPU sparse (`nemo_sparse`) branch can actually allocate: only
+/// Vulkan and CUDA implement it (HIP/unknown backends return `None` from `Dev::nemo_sparse`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostSparseBackend {
+    #[default]
+    None,
+    Vulkan,
+    Cuda,
 }
 
 /// Tunables that are explicit checks rather than model shape.
@@ -100,11 +108,13 @@ pub struct ReserveOptions {
     pub safety_headroom: usize,
     pub cow_page_headroom: usize,
     pub mapping_padding: usize,
-    /// Reserve the host GPU sparse (`nemo_sparse`) caches for a CUDA backend (ndev is never
-    /// built on CUDA, so host attention has no device-sparse workspace gate; CUDA's cache is
-    /// capped at `CUDA_HOST_SPARSE_MAX_CTX`). Unset/Vulkan/HIP backends only charge it for
-    /// chunks above `HOST_SPARSE_CHUNK_MAX`.
-    pub cuda_backend: bool,
+    /// Backend whose host GPU sparse branch is reachable under the current environment. Only
+    /// Vulkan and CUDA can allocate (`nemo_sparse` returns `None` for HIP/unknown backends), the
+    /// GPU path must be enabled (`STRATA_DS_GPU != "0"`), and the host sparse gate requires
+    /// `STRATA_NEMO_FAST=1` (`fast()`). Vulkan's long-device-path allocation is defensively
+    /// charged for every chunk in the long sparse window because device attention can be
+    /// disabled or bypassed; CUDA charges its 32,768-row cap (`CUDA_HOST_SPARSE_MAX_CTX`).
+    pub host_sparse_backend: HostSparseBackend,
 }
 
 impl Default for ReserveOptions {
@@ -117,23 +127,40 @@ impl Default for ReserveOptions {
             safety_headroom: SAFETY_HEADROOM,
             cow_page_headroom: COW_PAGE_HEADROOM,
             mapping_padding: MAPPING_PADDING,
-            cuda_backend: false,
+            host_sparse_backend: HostSparseBackend::None,
         }
     }
 }
 
 impl ReserveOptions {
     pub fn from_env(chunk: usize) -> Self {
-        let stage_mb = std::env::var("STRATA_NEMO_STAGE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_STAGE_MB);
-        // `STRATA_DS_BACKEND=cuda` opts into the CUDA host GPU sparse allowance; any other
-        // explicit backend is Vulkan/HIP. Unset matches `backend::open(None)` (CUDA if the
-        // driver/device is available, else Vulkan), so a default CUDA run still reserves its
-        // capped 640 MiB host-sparse allowance while a Vulkan default charges 0 at chunk <= 1024.
-        let cuda_backend = match std::env::var("STRATA_DS_BACKEND").ok().as_deref() {
-            Some(b) => b == "cuda",
-            None => !crate::cuda::device_uuids().is_empty(),
-        };
-        Self { chunk: chunk.max(1), stage_mb, cuda_backend, ..Self::default() }
+        let cuda_present = !crate::cuda::device_uuids().is_empty();
+        Self::from_env_with(chunk, |k| std::env::var(k).ok(), cuda_present)
+    }
+
+    /// Environment-driven options with an injectable variable source and CUDA-availability probe,
+    /// so reachability cases (`STRATA_DS_BACKEND`, `STRATA_DS_GPU`, `STRATA_NEMO_FAST`) are unit
+    /// testable without mutating process-global environment state.
+    pub fn from_env_with(chunk: usize, var: impl Fn(&str) -> Option<String>, cuda_present: bool) -> Self {
+        let stage_mb = var("STRATA_NEMO_STAGE_MB").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_STAGE_MB);
+        let host_sparse_backend = host_sparse_backend_with(&var, cuda_present);
+        Self { chunk: chunk.max(1), stage_mb, host_sparse_backend, ..Self::default() }
+    }
+}
+
+/// Reachability preconditions matching `Dev::nemo_sparse` and the host-attention GPU sparse gate:
+/// GPU path enabled (`STRATA_DS_GPU != "0"`), fast host sparse gate (`STRATA_NEMO_FAST=1`), and a
+/// Vulkan/CUDA backend (explicit `STRATA_DS_BACKEND`, or CUDA probe when unset as
+/// `backend::open(None)` tries CUDA first). HIP/unknown explicit backends return `None` because
+/// `nemo_sparse` has no HIP path.
+fn host_sparse_backend_with(var: &impl Fn(&str) -> Option<String>, cuda_present: bool) -> HostSparseBackend {
+    if var("STRATA_DS_GPU").as_deref() == Some("0") { return HostSparseBackend::None; }
+    if var("STRATA_NEMO_FAST").as_deref() != Some("1") { return HostSparseBackend::None; }
+    match var("STRATA_DS_BACKEND").as_deref() {
+        Some("cuda") => HostSparseBackend::Cuda,
+        Some("vulkan") => HostSparseBackend::Vulkan,
+        Some(_) => HostSparseBackend::None,
+        None => if cuda_present { HostSparseBackend::Cuda } else { HostSparseBackend::Vulkan },
     }
 }
 
@@ -198,29 +225,35 @@ fn host_kv_growth_bytes(cfg: &NemoConfig, host_rows: usize) -> usize {
 }
 
 /// Worst-case host sparse (`Dev::nemo_sparse`) caches across every attention layer for a
-/// long-context configuration inside the supported sparse window. Each cache is allocated at
-/// `(n + 128)` rounded up to a 2048/16384-row capacity and capped at the backend limit
-/// (`DEVICE_SPARSE_MAX_CTX` 262,144 for Vulkan, `CUDA_HOST_SPARSE_MAX_CTX` 32,768 for CUDA).
+/// long-context configuration inside the supported sparse window. Each cache is allocated on
+/// the device at `4*capacity*640` bytes (per attention layer) at `(n + 128)` rounded up to a
+/// 2048/16384-row capacity and capped at the backend limit (`DEVICE_SPARSE_MAX_CTX` 262,144 for
+/// Vulkan, `CUDA_HOST_SPARSE_MAX_CTX` 32,768 for CUDA).
 ///
-/// Reachability condition (kept aligned with `host_attention_gpu_sparse_ready`):
+/// Reachability conditions (aligned with `Dev::nemo_sparse` and `host_attention_gpu_sparse_ready`):
 /// - short contexts (`n_ctx <= DENSE_KV_ROWS=2048`) or contexts past the sparse window
 ///   (`n_ctx > 262,144`) never charge host sparse (the former never selects keys, the latter
 ///   runs dense device attention or CPU fallback);
-/// - CUDA (`opts.cuda_backend`) charges the capped CUDA allowance (no `ndev` is built, so host
-///   attention can run CUDA `nemo_sparse` up to 32,768 keys);
-/// - Vulkan/HIP only charges it when `opts.chunk > 1024`: chunks up to 1024 run the device
-///   attention path (long sparse path when admitted), and the host sparse gate requires an
-///   admitted device sparse workspace; without that workspace attention runs on the CPU.
+/// - only backends for which `opts.host_sparse_backend` says the branch is reachable charge it:
+///   `nemo_sparse` returns `None` for HIP/unknown backends, and the gate requires GPU path
+///   enabled (`STRATA_DS_GPU != "0"`) and `STRATA_NEMO_FAST=1` (see `ReserveOptions`);
+/// - CUDA (`HostSparseBackend::Cuda`) charges its capped 32,768-row allowance (no `ndev` is
+///   built, so host attention can run CUDA `nemo_sparse` up to 32,768 keys);
+/// - Vulkan (`HostSparseBackend::Vulkan`) charges the worst-case 262,144-row allowance for every
+///   chunk in the long window as a defensive reserve. `nemo_sparse` rejects `nt > 1024` before
+///   allocating, so full prompt chunks > 1024 do not allocate; tail chunks <= 1024 normally run
+///   device attention, but host `attention()` can still reach its GPU sparse branch when device
+///   attention is disabled (`STRATA_NEMO_NO_DEV_ATTN`) or bypassed, and requiring an admitted
+///   `ndev.sparse_work` at runtime does not allow shrinking the pre-allocation reserve by chunk.
 fn host_sparse_bytes(cfg: &NemoConfig, opts: &ReserveOptions) -> usize {
     let rows = host_kv_rows(cfg);
     if cfg.n_ctx <= DENSE_KV_ROWS || cfg.n_ctx > DEVICE_SPARSE_MAX_CTX || rows <= cfg.idx_top_k {
         return 0;
     }
-    let limit = if opts.cuda_backend {
-        CUDA_HOST_SPARSE_MAX_CTX
-    } else {
-        if opts.chunk <= HOST_SPARSE_CHUNK_MAX { return 0; }
-        DEVICE_SPARSE_MAX_CTX
+    let limit = match opts.host_sparse_backend {
+        HostSparseBackend::None => return 0,
+        HostSparseBackend::Vulkan => DEVICE_SPARSE_MAX_CTX,
+        HostSparseBackend::Cuda => CUDA_HOST_SPARSE_MAX_CTX,
     };
     let n = rows.saturating_add(128);
     let cap = if n > 32_768 { n.next_multiple_of(16_384) } else { n.next_multiple_of(2_048) }.min(limit);
@@ -304,11 +337,12 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     let total = terms.into_iter().fold(0usize, usize::saturating_add);
     // Discrete VRAM budget split: only terms allocated on the GPU count against free VRAM.
     // `prefill_buffers` and `staging` are included conservatively (they mix device and host
-    // staging); host K/V/growth, host GDN state, host sparse caches, page-table/copy-on-write
-    // and desktop safety headroom are host RAM only, and `mapping_padding` describes host
-    // page mappings rather than a VRAM allocation.
+    // staging); `host_sparse` is a device allocation (`NemoSparse` caches are `be.alloc`ed)
+    // used by host-attention orchestration, not host RAM, so it is included too. Host K/V/growth,
+    // host GDN state, page-table/copy-on-write and desktop safety headroom are host RAM only,
+    // and `mapping_padding` describes host page mappings rather than a VRAM allocation.
     let device_terms = [
-        device_kv, gdn_device, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
+        device_kv, gdn_device, verify_snap, sparse_work, host_sparse, prefill_scratch, prefill_buffers,
         device_scratch, logits_head, staging, opts.draft_bytes,
     ];
     let device_only = device_terms.into_iter().fold(0usize, usize::saturating_add);
@@ -408,9 +442,10 @@ pub fn reserve_bytes(cfg: &NemoConfig, chunk: usize) -> usize {
 }
 
 /// Device-only (VRAM) portion of the reserve for the configured model and chunk, used as the
-/// non-unified `capped_budget` reserve so host-only K/V, sparse caches and desktop headroom do
+/// non-unified `capped_budget` reserve so host-only K/V, host GDN state and desktop headroom do
 /// not zero or shrink a discrete card's weight budget. Unified budgets still deduct the full
-/// reserve (`reserve_bytes`). Approximations: `prefill_buffers`, `staging` and the 2 GiB draft
+/// reserve (`reserve_bytes`). `host_sparse` is included because the per-layer `NemoSparse` caches
+/// are device allocations. Approximations: `prefill_buffers`, `staging` and the 2 GiB draft
 /// allowance are counted on the device side; host GDN state, mapping padding, copy-on-write and
 /// safety headroom are excluded.
 pub fn device_reserve_bytes(cfg: &NemoConfig, chunk: usize) -> usize {
@@ -601,7 +636,10 @@ pub fn admit(
 /// compared against the accepted `last_swap` baseline so it cannot forgive earlier churn.
 /// `refused_at`/`refused_swap` are recorded only on the first refusal of an episode or when the
 /// refused swap counters change, so frequent sub-window polling with unchanged counters still
-/// reaches the quiet window instead of resetting the clock on every refusal.
+/// reaches the quiet window instead of resetting the clock on every refusal. When an episode
+/// starts with a non-churn refusal (pressure/headroom) and later refuses the same counters for
+/// `SwapChurn`, `refused_at` is refreshed to the first churn refusal so the quiet window starts
+/// there instead of allowing recovery just after the earlier non-churn refusal.
 pub struct AdmissionTracker {
     policy: PressurePolicy,
     /// Last accepted swap counter baseline used to measure new churn.
@@ -637,6 +675,17 @@ impl AdmissionTracker {
     /// this tracker already accepted).
     pub fn seed_swap_baseline(&mut self, baseline: Option<(u64, u64)>) {
         if self.last_swap.is_none() { self.last_swap = baseline; }
+    }
+
+    /// Clear refusal/hysteresis recovery state (`refusals`, `refused_*`) while retaining the
+    /// accepted `last_swap` baseline. Used when an independent alternative decision (dense
+    /// fallback after a long sparse-path refusal) starts fresh with normal thresholds/headroom
+    /// but must still observe swap churn since the last accepted sample.
+    pub fn clear_recovery(&mut self) {
+        self.refusals = 0;
+        self.refused_swap = None;
+        self.refused_at = None;
+        self.refused_churn = false;
     }
 
     /// Evaluate one telemetry snapshot against the retained swap baseline at the current time.
@@ -694,10 +743,12 @@ impl AdmissionTracker {
                 let churn = matches!(e, AdmissionFailure::SwapChurn(_));
                 let first = self.refusals == 0;
                 self.refusals = self.refusals.saturating_add(1);
-                // Record the refused baseline/time on the first refusal of the episode or when
-                // the refused counters change; repeated sub-window polls with unchanged counters
-                // must not keep resetting the quiet-window clock.
-                if first || current_swap != self.refused_swap {
+                // Record the refused baseline/time on the first refusal of the episode, when the
+                // refused counters change, or when a non-churn episode first becomes a churn
+                // refusal (even with unchanged counters, the quiet window must start at the first
+                // churn refusal). Repeated sub-window polls with unchanged counters must not keep
+                // resetting the clock.
+                if first || current_swap != self.refused_swap || (!self.refused_churn && churn) {
                     self.refused_swap = current_swap;
                     self.refused_at = Some(now);
                 }
@@ -863,9 +914,11 @@ mod tests {
         assert_eq!(a.total, a.device_kv + a.host_kv + a.host_kv_growth + a.gdn_state + a.verify_snap + a.sparse_work + a.host_sparse + a.prefill_scratch
             + a.prefill_buffers + a.device_scratch + a.logits_head + a.staging + a.draft + a.mapping_padding + a.cow_pages + a.safety_headroom);
         assert!(a.device_only > 0 && a.device_only < a.total, "device split excludes host-only terms");
-        // Host-only terms are excluded from the device split: host K/V + growth + host sparse +
-        // mapping padding + copy-on-write + safety headroom + the host GDN state portion.
-        let host_terms_at_least = a.host_kv + a.host_kv_growth + a.host_sparse + a.mapping_padding + a.cow_pages + a.safety_headroom;
+        // Host-only terms are excluded from the device split: host K/V + growth + mapping padding
+        // + copy-on-write + safety headroom + the host GDN state portion. `host_sparse` is a
+        // device allocation and is included in `device_only` when charged (see the reachability
+        // and split tests below).
+        let host_terms_at_least = a.host_kv + a.host_kv_growth + a.mapping_padding + a.cow_pages + a.safety_headroom;
         assert!(a.total - a.device_only >= host_terms_at_least, "device split must exclude all host-only terms");
         assert!(a.total - a.device_only > host_terms_at_least, "gdn host portion is also excluded from device_only");
 
@@ -876,8 +929,8 @@ mod tests {
         let width = (2 * 256 + 128) * 4 * 8; // one f32 copy across eight attention layers
         assert_eq!(full.device_kv, 180_000 * width);
         assert_eq!(full.host_kv, 180_000 * width);
-        // Host sparse caches are charged only when host GPU sparse can run: Vulkan chunks >1024
-        // (default chunk 1024 runs the device attention path); n_ctx 1M is outside the window.
+        // Host sparse caches are charged only when host GPU sparse can run: default options have
+        // no reachable host-sparse backend; n_ctx 1M is outside the window.
         assert_eq!(full.host_sparse, 0);
         assert_eq!(half.host_sparse, 0);
         assert_eq!(reserve_breakdown(&target_config(2048), &ReserveOptions::default()).host_sparse, 0);
@@ -1088,38 +1141,74 @@ mod tests {
     #[test]
     fn host_sparse_and_sparse_work_reserves_match_reachability() {
         let cfg = target_config(180_000);
-        // Vulkan/HIP chunks 512 and 1024 run device attention (long sparse path when admitted),
-        // so no ~3.44 GiB host sparse cache reserve is charged; the 72 MiB device sparse
-        // workspace is charged in the long sparse window.
-        for chunk in [512, 1024] {
-            let b = breakdown_chunk(&cfg, chunk, false);
-            assert_eq!(b.host_sparse, 0, "chunk {chunk} must not charge host sparse");
-            assert_eq!(b.sparse_work, SPARSE_WORK, "chunk {chunk} reserves the device sparse workspace");
-        }
-        // Chunks > 1024 can reach host attention with a chunk <= 1024 (tail chunks) and keep the
-        // Vulkan host sparse allowance: ~3.44 GiB at 180k.
-        let big = breakdown_chunk(&cfg, 2048, false);
         let cap = (180_000 + 128usize).next_multiple_of(16_384);
-        assert_eq!(big.host_sparse, 8 * cap * 640 * 4);
-        assert!(big.host_sparse > 3 * GIB && big.host_sparse < 4 * GIB);
-        assert_eq!(big.sparse_work, SPARSE_WORK);
+        let vulkan_allowance = 8 * cap * 640 * 4;
+        assert!(vulkan_allowance > 3 * GIB && vulkan_allowance < 4 * GIB);
+        // Vulkan charges a defensive worst-case host sparse allowance for every chunk in the long
+        // sparse window: full chunks > 1024 exceed nemo_sparse's nt limit and do not allocate, but
+        // <= 1024 tail/decode chunks can reach host attention when device attention is disabled or
+        // bypassed, and the reserve is decided before that runtime path exists.
+        for chunk in [512, 1024, 2048] {
+            let b = breakdown_backend(&cfg, chunk, HostSparseBackend::Vulkan);
+            assert_eq!(b.host_sparse, vulkan_allowance, "chunk {chunk} Vulkan defensive host sparse allowance");
+            assert_eq!(b.sparse_work, SPARSE_WORK, "chunk {chunk} reserves the device sparse workspace");
+            // The host sparse cache is a device allocation and is included in device_only.
+            let no_sparse = breakdown_backend(&cfg, chunk, HostSparseBackend::None);
+            assert_eq!(b.device_only, no_sparse.device_only + b.host_sparse,
+                "device_only must include host_sparse at chunk {chunk}");
+            assert_eq!(b.total, no_sparse.total + b.host_sparse);
+        }
         // CUDA never builds ndev and keeps its host nemo_sparse path (32,768-key cap) at any chunk.
-        let cuda = breakdown_chunk(&cfg, 1024, true);
-        assert_eq!(cuda.host_sparse, 8 * CUDA_HOST_SPARSE_MAX_CTX * 640 * 4);
-        assert!(cuda.host_sparse < big.host_sparse);
-        assert!(breakdown_chunk(&cfg, 2048, true).host_sparse == cuda.host_sparse, "CUDA allowance is capped at 32,768 rows");
+        let cuda_sparse = 8 * CUDA_HOST_SPARSE_MAX_CTX * 640 * 4;
+        assert_eq!(cuda_sparse, 640 * MIB);
+        for chunk in [512, 1024, 2048] {
+            let cuda = breakdown_backend(&cfg, chunk, HostSparseBackend::Cuda);
+            assert_eq!(cuda.host_sparse, cuda_sparse, "CUDA allowance is capped at 32,768 rows");
+            let no_sparse = breakdown_backend(&cfg, chunk, HostSparseBackend::None);
+            assert_eq!(cuda.device_only, no_sparse.device_only + cuda.host_sparse, "device_only includes CUDA host_sparse");
+        }
+        assert!(breakdown_backend(&cfg, 2048, HostSparseBackend::Cuda).host_sparse < vulkan_allowance);
+        // HIP/unknown/unreachable backends charge 0 (nemo_sparse returns None on HIP and the gate
+        // requires GPU+fast).
+        assert_eq!(breakdown_backend(&cfg, 2048, HostSparseBackend::None).host_sparse, 0);
         // n_ctx past the sparse window: neither device sparse workspace nor host sparse is admitted.
         for chunk in [512, 1024, 2048] {
-            for cuda_backend in [false, true] {
-                let b = breakdown_chunk(&target_config(1_048_576), chunk, cuda_backend);
-                assert_eq!(b.sparse_work, 0, "n_ctx 1M/chunk {chunk}/cuda {cuda_backend} sparse_work must be 0");
-                assert_eq!(b.host_sparse, 0, "n_ctx 1M/chunk {chunk}/cuda {cuda_backend} host_sparse must be 0");
+            for backend in [HostSparseBackend::None, HostSparseBackend::Vulkan, HostSparseBackend::Cuda] {
+                let b = breakdown_backend(&target_config(1_048_576), chunk, backend);
+                assert_eq!(b.sparse_work, 0, "n_ctx 1M/chunk {chunk}/backend {backend:?} sparse_work must be 0");
+                assert_eq!(b.host_sparse, 0, "n_ctx 1M/chunk {chunk}/backend {backend:?} host_sparse must be 0");
             }
         }
     }
 
-    fn breakdown_chunk(cfg: &NemoConfig, chunk: usize, cuda_backend: bool) -> ReserveBreakdown {
-        reserve_breakdown(cfg, &ReserveOptions { chunk, cuda_backend, ..ReserveOptions::default() })
+    #[test]
+    fn host_sparse_backend_gates_env_preconditions_and_hip() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
+            pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_string())
+        };
+        let backend = |pairs: &'static [(&'static str, &'static str)], cuda: bool| {
+            ReserveOptions::from_env_with(1024, env(pairs), cuda).host_sparse_backend
+        };
+        let fast_gpu = &[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1")][..];
+        // Explicit backend cases.
+        assert_eq!(backend(&[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan")], false), HostSparseBackend::Vulkan);
+        assert_eq!(backend(&[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "cuda")], false), HostSparseBackend::Cuda);
+        assert_eq!(backend(&[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "hip")], false), HostSparseBackend::None);
+        assert_eq!(backend(&[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "unknown")], false), HostSparseBackend::None);
+        // Unset backend matches backend::open(None): CUDA if the probe finds devices, else Vulkan.
+        assert_eq!(backend(&[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1")], true), HostSparseBackend::Cuda);
+        assert_eq!(backend(&[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1")], false), HostSparseBackend::Vulkan);
+        // Reachability preconditions: GPU disabled or fast host sparse gate unset charge 0.
+        assert_eq!(backend(&[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "0")], true), HostSparseBackend::None);
+        assert_eq!(backend(&[("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "cuda")], true), HostSparseBackend::None);
+        assert_eq!(backend(&[("STRATA_NEMO_FAST", "0"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan")], false), HostSparseBackend::None);
+        // GPU unset is treated as not explicitly disabled (gpu_defaults may set it before opening).
+        assert_eq!(backend(&[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_BACKEND", "vulkan")], false), HostSparseBackend::Vulkan);
+        assert_eq!(backend(fast_gpu, false), HostSparseBackend::Vulkan);
+    }
+
+    fn breakdown_backend(cfg: &NemoConfig, chunk: usize, host_sparse_backend: HostSparseBackend) -> ReserveBreakdown {
+        reserve_breakdown(cfg, &ReserveOptions { chunk, host_sparse_backend, ..ReserveOptions::default() })
     }
 
     #[test]
@@ -1127,7 +1216,7 @@ mod tests {
         let cfg = target_config(180_000);
         // chunk 2048 keeps both the device sparse workspace and the Vulkan host sparse allowance
         // in the breakdown, so the dense-fallback path reserve can be checked for both removals.
-        let breakdown = breakdown_chunk(&cfg, 2048, false);
+        let breakdown = breakdown_backend(&cfg, 2048, HostSparseBackend::Vulkan);
         assert!(breakdown.sparse_work > 0 && breakdown.host_sparse > 0);
         let width_bytes = (2 * 256 + 128) * 4 * 8; // f32 rows across attention layers
         let long_kv = 180_000 * width_bytes;
@@ -1373,6 +1462,112 @@ mod tests {
             "non-churn refusal followed by quiet counters must still compare against last_swap");
         assert_eq!(tracker.last_swap, Some((100, 100)));
         assert_eq!(tracker.recoveries(), 0);
+    }
+
+    #[test]
+    fn admission_tracker_non_churn_to_churn_transition_restarts_quiet_window() {
+        let policy = PressurePolicy::default();
+        let reserve = GIB;
+        let mut tracker = AdmissionTracker::new(policy);
+        let t0 = Instant::now();
+        let first = sample(64 * 1024);
+        assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
+        let bump = (32 * MIB / 4096) as u64 + 1;
+        // t1: pressure refusal (non-churn) while swap counters already advanced.
+        let mut pressure = sample(64 * 1024);
+        pressure.psi_some_avg10 = Some(5.5);
+        pressure.swap_in_pages = Some(100 + bump);
+        let t1 = t0 + Duration::from_millis(1);
+        assert!(matches!(tracker.observe_sample_at(Some(&pressure), 0, 0, reserve, 0, t1), Err(AdmissionFailure::PressureSome(_))));
+        assert!(!tracker.refused_churn);
+        // t2: pressure clears; the same swap counters are refused for SwapChurn. The quiet
+        // window must start at this first churn refusal, not at t1.
+        let mut quiet_counters = sample(64 * 1024);
+        quiet_counters.swap_in_pages = Some(100 + bump);
+        let t2 = t1 + Duration::from_millis(5);
+        assert!(matches!(tracker.observe_sample_at(Some(&quiet_counters), 0, 0, reserve, 0, t2), Err(AdmissionFailure::SwapChurn(_))));
+        assert!(tracker.refused_churn);
+        assert_eq!(tracker.refused_at, Some(t2), "quiet clock must restart at first churn refusal");
+        assert_eq!(tracker.refused_swap, Some((100 + bump, 100)));
+        // t3: more than RECOVERY_POLL_MS after t1, but less than that after t2, must still fail.
+        let t3 = t1 + Duration::from_millis(RECOVERY_POLL_MS + 2);
+        assert!(t3.saturating_duration_since(t2) < Duration::from_millis(RECOVERY_POLL_MS));
+        assert!(matches!(tracker.observe_sample_at(Some(&quiet_counters), 0, 0, reserve, 0, t3), Err(AdmissionFailure::SwapChurn(_))));
+        // t4: RECOVERY_POLL_MS after t2 recovers and commits the baseline.
+        let t4 = t2 + Duration::from_millis(RECOVERY_POLL_MS);
+        assert!(tracker.observe_sample_at(Some(&quiet_counters), 0, 0, reserve, 0, t4).is_ok());
+        assert_eq!(tracker.recoveries(), 1);
+        assert_eq!(tracker.last_swap, Some((100 + bump, 100)));
+    }
+
+    #[test]
+    fn admission_tracker_clear_recovery_resets_hysteresis_and_keeps_swap_baseline() {
+        let policy = PressurePolicy::default();
+        let reserve = 8 * GIB;
+        let need = GIB;
+        let mut tracker = AdmissionTracker::new(policy);
+        let t0 = Instant::now();
+        let clean = sample(64 * 1024);
+        assert!(tracker.observe_sample_at(Some(&clean), 0, 0, reserve, need, t0).is_ok());
+        assert_eq!(tracker.last_swap, Some((100, 100)));
+        // Long-path refusal enters recovery with stricter thresholds.
+        let mut spike = sample(64 * 1024);
+        spike.psi_some_avg10 = Some(5.5);
+        let t1 = t0 + Duration::from_millis(1);
+        assert!(matches!(tracker.observe_sample_at(Some(&spike), 0, 0, reserve, need, t1), Err(AdmissionFailure::PressureSome(_))));
+        assert!(tracker.refusals() == 1);
+        // A dense sample accepted only at normal thresholds/headroom still fails before clearing
+        // recovery state: pressure 5.0 fails the 0.8x hysteresis, and available reserve+need+1MiB
+        // fails the +256 MiB recovery headroom.
+        let mut dense = sample(64 * 1024);
+        dense.psi_some_avg10 = Some(5.0);
+        dense.available = reserve + need + MIB;
+        let t2 = t1 + Duration::from_millis(1);
+        assert!(matches!(tracker.observe_sample_at(Some(&dense), 0, 0, reserve, need, t2), Err(AdmissionFailure::PressureSome(_))));
+        tracker.clear_recovery();
+        assert_eq!((tracker.refusals(), tracker.refused_churn), (0, false));
+        assert_eq!(tracker.refused_at, None);
+        assert_eq!(tracker.last_swap, Some((100, 100)), "clear_recovery keeps the accepted swap baseline");
+        // The retained baseline still detects churn in the alternative dense decision.
+        let bump = (32 * MIB / 4096) as u64 + 1;
+        let mut churned = dense;
+        churned.swap_in_pages = Some(100 + bump);
+        let t3 = t2 + Duration::from_millis(1);
+        assert!(matches!(tracker.observe_sample_at(Some(&churned), 0, 0, reserve, need, t3), Err(AdmissionFailure::SwapChurn(_))));
+        tracker.clear_recovery();
+        // With fresh recovery state the dense sample passes at normal thresholds and without the
+        // +256 MiB recovery headroom, and the accepted swap baseline advances on success.
+        assert!(tracker.observe_sample_at(Some(&dense), 0, 0, reserve, need, t3).is_ok());
+        assert_eq!(tracker.recoveries(), 0, "cleared recovery does not count as a recovery");
+    }
+
+    #[test]
+    fn dense_fallback_after_long_refusal_gets_independent_recovery_state_sharing_baseline() {
+        let cfg = target_config(180_000);
+        let breakdown = breakdown_backend(&cfg, 2048, HostSparseBackend::Vulkan);
+        let policy = PressurePolicy::default();
+        let mut tracker = AdmissionTracker::new(policy);
+        let t0 = Instant::now();
+        let first = sample(64 * 1024);
+        assert!(tracker.observe_sample_at(Some(&first), 0, 0, breakdown.total, 0, t0).is_ok());
+        assert_eq!(tracker.last_swap, Some((100, 100)));
+        let mut calls = 0usize;
+        let plan = plan_device_path(&cfg, &breakdown, true, |reserve| {
+            calls += 1;
+            if calls == 2 { tracker.clear_recovery(); }
+            // Long path sees pressure 5.5 (refused). Dense fallback sees pressure 5.0 and only
+            // 1 MiB headroom past its reserve: both would fail inherited hysteresis/+256 MiB,
+            // but pass after clear_recovery with normal thresholds and no extra recovery headroom.
+            let mut s = sample(64 * 1024);
+            s.psi_some_avg10 = Some(if calls == 1 { 5.5 } else { 5.0 });
+            if calls == 2 { s.available = reserve + MIB; }
+            let now = t0 + Duration::from_millis(calls as u64);
+            tracker.observe_sample_at(Some(&s), 0, 0, reserve, 0, now).map(|_| ())
+        }).unwrap();
+        assert_eq!(calls, 2, "long path then dense fallback");
+        assert!(plan.dense_fallback && !plan.device_sparse && plan.rows == DENSE_KV_ROWS);
+        assert_eq!(tracker.last_swap, Some((100, 100)), "dense decision shares the accepted swap baseline");
+        assert_eq!(tracker.refusals(), 0);
     }
 
     #[test]

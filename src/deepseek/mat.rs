@@ -126,15 +126,20 @@ pub(crate) mod dev {
     /// each capped upload chunk. Returning `Err` stops before that transfer and leaves the
     /// layer unregistered so it can spill/stage.
     ///
-    /// Accounting rule: the layer check requests `need_bytes = layer_bytes` (plus unreflected
+    /// Accounting rule: the layer check requests `need_bytes = layer_bytes` (plus newly allocated
     /// scratch in `transient_bytes`) before allocating the layer device buffers. After those
     /// buffers are allocated the backend is synced so they are reflected in live `MemAvailable`;
     /// each per-chunk check then requests `need_bytes = 0` (preserve the reserve only) and puts
-    /// the unreflected asynchronous htod bytes queued since the last sync in `transient_bytes`
-    /// (pending). An external drop that takes available below reserve (+ pending) still stops
-    /// and rolls back the layer, while a drop merely reflecting the already-admitted layer
-    /// allocation does not double-charge it. `max_chunk_bytes` is the effective limit and is at
-    /// least one expert stride (one expert is the atomic minimum transfer).
+    /// the in-flight asynchronous htod bytes queued since the last sync in `transient_bytes` as a
+    /// conservative in-flight guard. Those copied bytes destination-wise overlap the already
+    /// admitted/reflected layer buffers, so this can refuse near an exact reserve (for example
+    /// when available sits just above reserve + pending); it is kept deliberately because a
+    /// lazy-commit backend may not reflect the destination commit until the transfer/sync lands,
+    /// and refusing conservatively is safer than risking backend overcommit. An external drop
+    /// that takes available below reserve (+ pending) still stops and rolls back the layer, while
+    /// a drop merely reflecting the already-admitted layer allocation does not re-charge the full
+    /// layer bytes. `max_chunk_bytes` is the effective limit and is at least one expert stride
+    /// (one expert is the atomic minimum transfer).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PreloadRequest {
         pub layer_bytes: usize,
@@ -159,8 +164,10 @@ pub(crate) mod dev {
     /// Coherent accounting rule across backends: the caller allocated the layer device buffers
     /// and synced them (committed) before entering this loop, so per-chunk admission uses
     /// `need_bytes = 0` and only preserves the reserve overhead; bytes from asynchronous htod
-    /// chunks queued since the last sync are passed as pending (`transient_bytes`) until a sync
-    /// (every `inflight_max` bytes, and at layer end) makes them reflected. Because one expert
+    /// chunks queued since the last sync are passed as a conservative in-flight guard
+    /// (`transient_bytes`) until a sync (every `inflight_max` bytes, and at layer end) clears it.
+    /// This intentionally double-charges the destination buffers already admitted/reflected when
+    /// headroom is near the exact reserve, avoiding lazy-commit backend overcommit. Because one expert
     /// is the atomic minimum transfer, the effective chunk limit is `max(chunk_limit, stride)`:
     /// `max_chunk_bytes` advertises that effective limit to admission/PSI and the stored
     /// `chunk_limit` never drops below `stride`, so a stride above a caller-returned adaptive
@@ -196,7 +203,8 @@ pub(crate) mod dev {
             let cnt = left.min(by_limit).min(by_scratch);
             let bytes = cnt.saturating_mul(stride);
             // Per-chunk check: reserve preservation only (`need_bytes = 0`; layer buffers were
-            // reflected by the pre-chunk sync) plus in-flight async htod bytes as pending.
+            // reflected by the pre-chunk sync) plus a conservative in-flight guard for queued
+            // async htod bytes (may refuse near an exact reserve rather than risk overcommit).
             let req = PreloadRequest {
                 layer_bytes, need_bytes: 0, transient_bytes: *inflight, max_chunk_bytes: effective_limit,
             };
@@ -944,11 +952,12 @@ pub(crate) mod dev {
         // the staging ring are already reflected in MemAvailable, not double-counted).
         assert_eq!(requests[0].transient_bytes, 0);
         // Layer buffers were allocated and synced before the chunks: chunk checks only preserve
-        // the reserve (`need_bytes = 0`) and pass queued async htod bytes as pending until sync.
+        // the reserve (`need_bytes = 0`) and pass queued async htod bytes as a conservative
+        // in-flight guard until sync.
         let needs: Vec<_> = requests[1..].iter().map(|r| r.need_bytes).collect();
         assert_eq!(needs, vec![0, 0, 0, 0], "already-reflected layer bytes are not re-charged");
         let pending: Vec<_> = requests[1..].iter().map(|r| r.transient_bytes).collect();
-        assert_eq!(pending, vec![0, 48, 96, 144], "in-flight htod bytes are pending until sync");
+        assert_eq!(pending, vec![0, 48, 96, 144], "conservative in-flight guard until sync");
         for r in &requests[1..] {
             assert_eq!((r.layer_bytes, r.max_chunk_bytes), (192, 48));
         }
@@ -1016,7 +1025,7 @@ pub(crate) mod dev {
             Ok(48)
         });
         assert_eq!(calls, 3, "layer check, first chunk, then refusal on the second chunk");
-        assert_eq!((requests[2].need_bytes, requests[2].transient_bytes), (0, 48), "reserve check with pending in-flight bytes");
+        assert_eq!((requests[2].need_bytes, requests[2].transient_bytes), (0, 48), "reserve check with conservative in-flight guard");
         assert_eq!(outcome, PreloadOutcome { experts: 0, uploaded_bytes: 0, stopped: Some("availability dropped between chunks".into()) });
         assert_eq!(events.lock().unwrap().len(), 1, "only the first chunk was uploaded before the drop");
         assert_eq!(d.parts[0].bytes, 0, "failed layer must not consume budget");
@@ -1082,8 +1091,9 @@ pub(crate) mod dev {
             scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
         });
         // After the first chunk, available is 130: enough for reserve alone (100), but the 48-byte
-        // in-flight chunk is pending (unreflected until sync), leaving 82 < 100, so the second
-        // chunk is refused and the layer rolls back.
+        // in-flight guard is charged until sync, leaving 82 < 100, so the second chunk is refused
+        // and the layer rolls back. The guard is intentionally conservative (may refuse near an
+        // exact reserve rather than risk lazy-commit backend overcommit).
         let mut calls = 0usize;
         let mut requests = Vec::new();
         let outcome = d.preload_experts_guarded(&up, &down, 2, |req| {
@@ -1119,7 +1129,7 @@ pub(crate) mod dev {
         assert_eq!(requests.len(), 4);
         assert!(requests.iter().all(|r| r.need_bytes == 0));
         let pending: Vec<_> = requests.iter().map(|r| r.transient_bytes).collect();
-        assert_eq!(pending, vec![0, 48, 96, 0], "pending resets only when the bounded sync runs");
+        assert_eq!(pending, vec![0, 48, 96, 0], "conservative in-flight guard resets only when the bounded sync runs");
         assert_eq!(inflight, 48, "the final chunk stays pending until layer-end sync");
         assert_eq!(events.lock().unwrap().len(), 4);
     }
@@ -1284,10 +1294,40 @@ pub(crate) mod dev {
         // The formula's shape: fixed + per_chunk_token * chunk + per_ctx_token * ctx.
         assert_eq!(super::reserve_for("", 0, 0), 0);
     }
+    /// Serializes tests that mutate the process-global reserve/reserve-split statics so parallel
+    /// test threads cannot interleave; poison-safe and resets the globals before returning.
+    #[cfg(test)]
+    static RESERVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    #[cfg(test)]
+    fn reserve_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        let guard = RESERVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::dev_set_reserve(0);
+        guard
+    }
+    #[test]
+    fn upload_to_charges_actual_device_bytes_for_f16_conversion() {
+        let empty = || Buf::new(0, 0, ());
+        let mut d = Dev::default();
+        d.parts.push(Part {
+            index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
+            stage: empty(), bytes: 0, budget: 1 << 20, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
+        });
+        // 4 x 8 F16 = 32 values = 64 source bytes; Backend::upload stores them as F32 = 128 device bytes.
+        let f16 = vec![0u8; 64];
+        let id = d.upload_to(0, &f16, GgmlType::F16, 4, 8, 1.0, false).unwrap();
+        assert_eq!(d.tensor(id).ty, GgmlType::F32, "F16 is converted to F32 by upload");
+        assert_eq!(d.parts[0].bytes, 128, "device budget must charge the 2x F32 allocation, not source bytes");
+        // Plain F32 allocation is unchanged: source bytes = device bytes.
+        let f32 = vec![0u8; 128];
+        d.upload_to(0, &f32, GgmlType::F32, 4, 8, 1.0, false).unwrap();
+        assert_eq!(d.parts[0].bytes, 128 + 128);
+    }
     /// The public setter `Engine::own_reserve` calls reaches the same value `open` reads into `capped_budget`, and
     /// a run that never sets one keeps 0.
     #[test]
     fn dev_set_reserve_reaches_the_budget() {
+        let _g = reserve_test_guard();
         let mib = 1 << 20;
         assert_eq!(reserve(), 0);
         super::dev_set_reserve(768 * mib);
@@ -1298,24 +1338,49 @@ pub(crate) mod dev {
     }
     #[test]
     fn reserve_split_uses_device_only_for_discrete_and_full_for_unified_and_legacy() {
+        let _g = reserve_test_guard();
         let mib = 1usize << 20;
         let gib = 1usize << 30;
         let cfg = crate::nemochonk::memory::target_config(180_000);
-        let breakdown = crate::nemochonk::memory::reserve_breakdown(
-            &cfg, &crate::nemochonk::memory::ReserveOptions { chunk: 1024, ..crate::nemochonk::memory::ReserveOptions::default() });
-        let (full, device) = (breakdown.total, breakdown.device_only);
-        assert!(device > 0 && device < full, "device-only reserve must be a strict host-excluded subset: {device} vs {full}");
-        // A 16 GiB-free discrete card with ctx=180k keeps a positive 6 GiB explicit budget under
-        // the device-only reserve instead of being cut down by host K/V, host sparse caches, page
-        // tables and desktop headroom.
-        assert_eq!(capped_budget(6 * gib, 16 * gib, 0, device), 6 * gib,
-            "device-only reserve {} MiB must leave 6 GiB on a 16 GiB-free card", device / mib);
-        assert!(capped_budget(6 * gib, 16 * gib, 0, full) < 6 * gib,
-            "full reserve includes host RAM terms and must cap the VRAM budget more tightly");
-        // Unified budgets keep deducting the full reserve from the heap/driver/live cap.
-        assert_eq!(budget_reserve(true, full, Some(device)), full);
-        assert_eq!(budget_reserve(false, full, Some(device)), device);
+        let opts = |chunk, backend| crate::nemochonk::memory::ReserveOptions {
+            chunk, host_sparse_backend: backend, ..crate::nemochonk::memory::ReserveOptions::default()
+        };
+        use crate::nemochonk::memory::HostSparseBackend::{Cuda, None as NoSparse, Vulkan};
+        let base = crate::nemochonk::memory::reserve_breakdown(&cfg, &opts(2048, NoSparse));
+        let cap = (180_000 + 128usize).next_multiple_of(16_384);
+        let expected_vulkan_sparse = 8 * cap * 640 * 4;
+        assert!(expected_vulkan_sparse > 3 * gib && expected_vulkan_sparse < 4 * gib);
+        let expected_cuda_sparse = 8 * 32_768 * 640 * 4;
+        assert_eq!(expected_cuda_sparse, 640 * mib);
+        // Discrete Vulkan at chunk 2048 (and chunk 1024): host_sparse is a device allocation
+        // (NemoSparse be.alloc) and is included in device_only; host K/V etc. stay excluded.
+        for chunk in [1024usize, 2048] {
+            let chunk_base = crate::nemochonk::memory::reserve_breakdown(&cfg, &opts(chunk, NoSparse));
+            let breakdown = crate::nemochonk::memory::reserve_breakdown(&cfg, &opts(chunk, Vulkan));
+            assert_eq!(breakdown.host_sparse, expected_vulkan_sparse, "chunk {chunk} Vulkan host_sparse");
+            assert_eq!(breakdown.device_only, chunk_base.device_only + expected_vulkan_sparse,
+                "device_only must include the ~3.44 GiB host_sparse at chunk {chunk}");
+            assert_eq!(breakdown.total, chunk_base.total + expected_vulkan_sparse);
+            let (full, device) = (breakdown.total, breakdown.device_only);
+            assert!(device > 0 && device < full, "device-only reserve is a strict subset: {device} vs {full}");
+            // 16 GiB-free discrete card at ctx=180k: host-only K/V is excluded, but the device
+            // reserve (now including host_sparse) still leaves a positive explicit budget.
+            let capped = capped_budget(6 * gib, 16 * gib, 0, device);
+            assert_eq!(capped, (6 * gib).min((16 * gib).saturating_sub(device)));
+            assert!(capped > 0, "device-only reserve {} MiB must leave room on a 16 GiB-free card", device / mib);
+            assert!(capped_budget(6 * gib, 16 * gib, 0, full) < capped,
+                "full reserve includes host RAM terms and caps the VRAM budget more tightly");
+            // Unified budgets keep deducting the full reserve from the heap/driver/live cap.
+            assert_eq!(budget_reserve(true, full, Some(device)), full);
+            assert_eq!(budget_reserve(false, full, Some(device)), device);
+        }
+        // CUDA: capped 32,768-row cache (~640 MiB) is also included in device_only.
+        let cuda = crate::nemochonk::memory::reserve_breakdown(&cfg, &opts(2048, Cuda));
+        assert_eq!(cuda.host_sparse, expected_cuda_sparse);
+        assert_eq!(cuda.device_only, base.device_only + expected_cuda_sparse);
+        assert!(cuda.device_only > base.device_only && cuda.device_only < cuda.total);
         // Other architectures (no split set) keep the legacy single-reserve behavior.
+        let (full, device) = (base.total, base.device_only);
         assert_eq!(budget_reserve(false, full, None), full);
         assert_eq!(budget_reserve(true, full, None), full);
         // The global setter reaches the split, and `dev_set_reserve` clears it back to legacy.
@@ -1875,6 +1940,16 @@ pub(crate) mod dev {
             while self.cur + 1 < self.parts.len() && self.parts[self.cur].bytes + len > self.parts[self.cur].room { self.cur += 1; }
             self.cur
         }
+        /// Actual device allocation bytes for an upload of `data_len` mapped bytes: `Backend::upload`
+        /// converts F16 to F32, which stores `2x` the source bytes (the plain path for other types
+        /// allocates the source bytes as-is).
+        fn upload_device_bytes(ty: GgmlType, data_len: usize) -> usize {
+            if ty == GgmlType::F16 && crate::backend::upload_type(ty) == GgmlType::F32 {
+                data_len.saturating_mul(2)
+            } else {
+                data_len
+            }
+        }
         /// Uploads mapped file bytes to GPU `d`, then drops their host pages (`weights::cold`): a later read faults
         /// them back in from the file.
         pub fn upload_on(&mut self, d: usize, data: &[u8], ty: GgmlType, rows: usize, cols: usize, scale: f32) -> Option<u32> {
@@ -1911,7 +1986,7 @@ pub(crate) mod dev {
                 self.parts[d].be.upload(&Tensor { ty, cols, rows, data, scale }).ok()?
             };
             let p = &mut self.parts[d];
-            p.bytes += data.len();
+            p.bytes += Self::upload_device_bytes(ty, data.len());
             p.ts.push(t);
             if heap { crate::weights::cold_heap(data) } else { crate::weights::cold(data) }
             Some((d as u32) << SHIFT | (p.ts.len() as u32 - 1))
@@ -2016,7 +2091,7 @@ pub(crate) mod dev {
             if let Some(&id) = self.uploaded.get(&key) {
                 return Some(id);
             }
-            let d = self.pick(data.len());
+            let d = self.pick(Self::upload_device_bytes(ty, data.len()));
             let id = match self.upload_dense(d, data, ty, rows, cols, scale, heap) {
                 Some(id) => id,
                 None => self.upload_to(d, data, ty, rows, cols, scale, heap)?,
@@ -2239,7 +2314,9 @@ pub(crate) mod dev {
         /// the remaining layers to staging or zero-copy. The layer check requires the full layer
         /// bytes; after allocating and syncing the layer buffers (so they are reflected in
         /// `MemAvailable`), chunk checks use `need_bytes = 0` and pass in-flight async htod bytes
-        /// as pending (`transient_bytes`) until each sync. Returns the experts registered by this
+        /// as a conservative in-flight guard (`transient_bytes`) until each sync (conservative
+        /// refusal near an exact reserve is preferred to lazy-commit backend overcommit).
+        /// Returns the experts registered by this
         /// call and bytes uploaded; `stopped` reports why preloading stopped, if it did.
         pub fn preload_experts_guarded<F>(&mut self, up: &Mat, down: &Mat, n_expert: usize, mut admit: F) -> PreloadOutcome
         where F: FnMut(PreloadRequest) -> Result<usize, String> {
