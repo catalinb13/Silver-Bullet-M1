@@ -4,7 +4,7 @@
 # Usage: ./run-nemochonk-q3.sh bench --model "$MODEL" --gpu --backend vulkan --ctx 2048 --pp 64 --tg 16
 set -euo pipefail
 ROOT="~/Projects/rusting-strata"
-MODEL="${NEMO_MODEL:-~/Projects/nemochonk-aurora/runtime/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf}"
+MODEL="${NEMO_MODEL:-~/Projects/nemochonk-aurora/runtime-nocow/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf}"
 export STRATA_PRELOAD=0
 export STRATA_NEMO_FAST=1
 export STRATA_VK_MM=1
@@ -21,6 +21,11 @@ for arg in "$@"; do
 done
 if [[ $ctx =~ ^[1-9][0-9]*$ ]] && (( ctx <= 32768 )); then
     export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.90}"
+    # When all 28 MoE layers fit in VRAM, a one-time swap-out or PSI spike from decompressing
+    # the GGUF during preload must not abort and strand 20 layers on CPU/staging.
+    export STRATA_NEMO_SWAP_DELTA_MAX_MB="${STRATA_NEMO_SWAP_DELTA_MAX_MB:-1024}"
+    export STRATA_NEMO_PRESSURE_SOME_MAX="${STRATA_NEMO_PRESSURE_SOME_MAX:-25}"
+    export STRATA_NEMO_PRESSURE_FULL_MAX="${STRATA_NEMO_PRESSURE_FULL_MAX:-25}"
 else
     export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.78}"
 fi

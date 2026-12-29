@@ -13,12 +13,14 @@
 const uint WARPS = THREADS / 32;
 layout(local_size_x = THREADS) in;
 #include "common.glsl"
+#if !(defined(FIXED_T) && (FIXED_T == 39 || FIXED_T == 8))
 #define SHARED_TABLES
+#endif
 #include "deq.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
-const uint XM = XM_TILE, BN = 128, BK = 32, PW = 20, AP = XM_TILE / 8;
+const uint XM = XM_TILE, BN = 128, BK = 32, PW = 20, WS_R = BN + 8, AP = XM_TILE / 8;
 #ifdef F16ACC
 #define ACC coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 #else
@@ -27,7 +29,12 @@ const uint XM = XM_TILE, BN = 128, BK = 32, PW = 20, AP = XM_TILE / 8;
 #define IDX coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 #define MA  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
 #define MB  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
-shared uint xs[XM * PW], ws[BN * PW];
+shared uint xs[XM * PW];
+#ifdef B_ROW
+shared float16_t ws[BK * WS_R];
+#else
+shared uint ws[BN * PW];
+#endif
 shared float ix[128];
 uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
 // Weight K step kb (32 columns): each invocation decodes 8 values of two rows (tid/4 + 64 q); j=tid%4 picks
@@ -73,10 +80,22 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
 void stw(uint tid, uint wv[8]) {
     if (tid >= 256) return;
     uint row = tid >> 1, j = tid & 1;
+#ifdef B_ROW
+    uint k0 = j * 8u;
+    [[unroll]] for (uint e = 0; e < 4; e++) {
+        f16vec2 p0 = unpackFloat2x16(wv[e]);
+        ws[(k0 + 2u * e) * WS_R + row] = p0.x;
+        ws[(k0 + 2u * e + 1u) * WS_R + row] = p0.y;
+        f16vec2 p1 = unpackFloat2x16(wv[4 + e]);
+        ws[(16u + k0 + 2u * e) * WS_R + row] = p1.x;
+        ws[(16u + k0 + 2u * e + 1u) * WS_R + row] = p1.y;
+    }
+#else
     [[unroll]] for (uint e = 0; e < 4; e++) {
         ws[row * PW + j * 4 + e] = wv[e];
         ws[row * PW + 8 + j * 4 + e] = wv[4 + e];
     }
+#endif
 }
 #elif defined(FIXED_T) && (FIXED_T == 21 || FIXED_T == 18)
 // Fast IQ3_S (21) / IQ3_XXS (18) loader: direct unpack8 + IEEE-754 sign-bit XOR into f16vec2.
@@ -138,7 +157,16 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
 void stw(uint tid, uint wv[8]) {
     if (tid >= 256u) return;
     uint j = tid & 3u, r = tid >> 2u;
+#ifdef B_ROW
+    uint k0 = j * 8u;
+    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) {
+        f16vec2 p2 = unpackFloat2x16(wv[4 * q + e]);
+        ws[(k0 + 2u * e) * WS_R + r + 64u * q] = p2.x;
+        ws[(k0 + 2u * e + 1u) * WS_R + r + 64u * q] = p2.y;
+    }
+#else
     [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(r + 64u * q) * PW + j * 4u + e] = wv[4 * q + e];
+#endif
 }
 #elif defined(FIXED_T) && FIXED_T == 8 && defined(SOA_W)
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
@@ -165,7 +193,16 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
 void stw(uint tid, uint wv[8]) {
     if (tid >= 256u) return;
     uint j = tid & 3u, r = tid >> 2u;
+#ifdef B_ROW
+    uint k0 = j * 8u;
+    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) {
+        f16vec2 p2 = unpackFloat2x16(wv[4 * q + e]);
+        ws[(k0 + 2u * e) * WS_R + r + 64u * q] = p2.x;
+        ws[(k0 + 2u * e + 1u) * WS_R + r + 64u * q] = p2.y;
+    }
+#else
     [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(r + 64u * q) * PW + j * 4u + e] = wv[4 * q + e];
+#endif
 }
 #else
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
@@ -181,7 +218,16 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
 void stw(uint tid, uint wv[8]) {
     if (tid >= 256) return;
     uint j = tid & 3, r = tid >> 2;
+#ifdef B_ROW
+    uint k0 = j * 8u;
+    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) {
+        f16vec2 p2 = unpackFloat2x16(wv[4 * q + e]);
+        ws[(k0 + 2u * e) * WS_R + r + 64u * q] = p2.x;
+        ws[(k0 + 2u * e + 1u) * WS_R + r + 64u * q] = p2.y;
+    }
+#else
     [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(r + 64 * q) * PW + j * 4 + e] = wv[4 * q + e];
+#endif
 }
 #endif
 void main() {
@@ -195,7 +241,9 @@ void main() {
     }
     uint wm = 0, wn = w * 16;
     for (uint i = tid; i < 128; i += THREADS) ix[i] = float(i < 64 ? i / 8 : (i - 64) % 8);
+#ifdef SHARED_TABLES
     load_tables();
+#endif
     ACC acc[AP * 2];
     [[unroll]] for (uint i = 0; i < AP * 2; i++) acc[i] = ACC(0.0);
     // X: 8 invocations per position, each converts 4 floats; only the first XM*8 invocations load.
@@ -216,7 +264,11 @@ void main() {
         [[unroll]] for (uint kk = 0; kk < BK; kk += 8) {
             MB b[2];
             [[unroll]] for (uint j = 0; j < 2; j++)
+#ifdef B_ROW
+                coopMatLoad(b[j], ws, kk * WS_R + (wn + 8 * j), WS_R, gl_CooperativeMatrixLayoutRowMajor);
+#else
                 coopMatLoad(b[j], ws, (wn + 8 * j) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
             MA a[AP];
             [[unroll]] for (uint i = 0; i < AP; i++)
                 coopMatLoad(a[i], xs, (wm + 8 * i) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutRowMajor);

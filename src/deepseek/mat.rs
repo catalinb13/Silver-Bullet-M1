@@ -3592,17 +3592,23 @@ pub(crate) mod dev {
                 p.be.moe_gemv_unique_relu_soa(up.ty, upr, nl, up_base, up_stride, ids, k, latb, nl, k, upact, lim, up_soa).ok()?;
             }
             p.be.moe_gemv_unique_soa(down.ty, dnr, nf, down_base, down_stride, ids, k, upact, nf, 1, downb, None, 0, dn_soa).ok()?;
-            if nl <= 1024 && p.be.nemo_moe_combine_norm(downb, wts, rnorm, normed, nl, k, eps).is_ok() {
-                // Fused memset + combine + rms_norm succeeded.
+            let mut shd_out = shd;
+            if p.be.nemo_moe_lat_fused_m1(&ts[4], downb, wts, rnorm, shd, outb, lat_up.rows, nl, k, eps).unwrap_or(false) {
+                // Fused combine + rms_norm + latent_up Q8_0 SoA GEMV + shared add succeeded.
+                shd_out = 0;
             } else {
-                p.be.memset(&Buf::new(comb, 4 * nl, scr.clone())).ok()?;
-                p.be.moe_combine(comb, downb, wts, k, 0, 0, 0, 0, 0, 0, nl, 1).ok()?;
-                p.be.rms_norm(comb, nl, rnorm, normed, nl, nl, 1, eps).ok()?;
+                if nl <= 1024 && p.be.nemo_moe_combine_norm(downb, wts, rnorm, normed, nl, k, eps).is_ok() {
+                    // Fused memset + combine + rms_norm succeeded.
+                } else {
+                    p.be.memset(&Buf::new(comb, 4 * nl, scr.clone())).ok()?;
+                    p.be.moe_combine(comb, downb, wts, k, 0, 0, 0, 0, 0, 0, nl, 1).ok()?;
+                    p.be.rms_norm(comb, nl, rnorm, normed, nl, nl, 1, eps).ok()?;
+                }
+                p.be.gemv(&ts[4], normed, outb).ok()?;
             }
-            p.be.gemv(&ts[4], normed, outb).ok()?;
             trip();
             drop(owned);
-            Some((outb, shd))
+            Some((outb, shd_out))
         }
         /// Single-token dense FFN fully on device (`y = down(relu^2(up(x)))`), zero host readbacks.
         pub fn nemo_dense_dev(&self, up: &Mat, down: &Mat, x: u64, lim: f32) -> Option<u64> {
@@ -3880,7 +3886,9 @@ pub(crate) mod dev {
             let sched_ty = |ty: GgmlType, soa: bool| matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) || (ty == GgmlType::MXFP4 && soa);
             let want_sched = (nt == 4 && std::env::var_os("STRATA_NEMO_SCHED_VERIFY").is_some())
                 || (nt == 2 && std::env::var_os("STRATA_NEMO_SCHED2").is_some());
-            if sched != 0 && want_sched && sched_ty(up.ty, *uso) && sched_ty(down.ty, *dso)
+            let iq3_only = std::env::var_os("STRATA_NEMO_SCHED_IQ3").is_some()
+                && !matches!(down.ty, GgmlType::IQ3S | GgmlType::IQ3XXS);
+            if sched != 0 && want_sched && !iq3_only && sched_ty(up.ty, *uso) && sched_ty(down.ty, *dso)
             {
                 let ne = up.rows / nf;
                 scheduled = p.be.nemo_sched_experts(up.ty, nf, nl, *uw, *us, *uso, down.ty, nl, nf, *dw, *ds, *dso,
@@ -4027,15 +4035,13 @@ pub(crate) mod dev {
             let mut dev_slots = p.slots.lock().unwrap();
             let mut host_stage = p.host_stage.lock().unwrap();
             let slot_cap = max_batch.next_multiple_of(256) + 4 * tile_words;
-            let host_mem_ok = if cfg!(target_os = "linux") {
+            let want_host = max_batch > 0 && std::env::var("STRATA_NEMO_HOST_STAGE").as_deref() != Ok("0") && p.be.signal_waiter().is_some();
+            let host_mem_ok = want_host && if cfg!(target_os = "linux") {
                 mem_available_opt().is_some_and(|m| m >= slot_cap.saturating_mul(2).saturating_add(4usize << 30))
             } else {
                 mem_available() >= slot_cap.saturating_mul(2).saturating_add(4usize << 30)
             };
-            let mut host_mode = std::env::var("STRATA_NEMO_HOST_STAGE").as_deref() != Ok("0")
-                && max_batch > 0
-                && p.be.signal_waiter().is_some()
-                && host_mem_ok;
+            let mut host_mode = want_host && host_mem_ok;
             if host_mode {
                 let grow = host_stage.as_ref().is_none_or(|h| h.slots.iter().any(|s| s.cap < slot_cap));
                 if grow {

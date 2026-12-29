@@ -1129,6 +1129,12 @@ pub trait Backend: Send {
                           _ys: usize, _nl: usize, _k: usize, _eps: f32) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Fused nt=1 MoE combine/norm + latent_up Q8_0 + shared add; false = use the split kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_lat_fused_m1(&self, _w: &GpuTensor, _down: u64, _wts: u64, _rnorm: u64, _shared: u64, _out: u64,
+                             _ys: usize, _nl: usize, _k: usize, _eps: f32) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// `swiglu` additionally writing the f16 copy of `g`; false = f16 output unsupported.
     fn swiglu_f16(&self, g: u64, u: u64, _out16: u64, n: usize) -> anyhow::Result<bool> {
         self.swiglu(g, u, n)?;

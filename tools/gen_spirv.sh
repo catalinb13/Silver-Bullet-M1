@@ -36,6 +36,8 @@ done
 # XM=128, BN=64 dense cooperative GEMMs (halves Q6_K/Q8_0 dequant ALU per FLOP).
 "$glslc" --target-env=vulkan1.3 -O -DF16ACC=1 -DFIXED_T=14 -DFIXED_SBB=210 -o "$out/gemm_f_a8_xm128_q6k.spv" gemm_f_a8_xm128.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16ACC=1 -DFIXED_T=8 -DFIXED_SBB=272 -o "$out/gemm_f_a8_xm128_q8.spv" gemm_f_a8_xm128.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16ACC=1 -DF16X=1 -DFIXED_T=14 -DFIXED_SBB=210 -o "$out/gemm_f_a8_xm128_q6k_f16x.spv" gemm_f_a8_xm128.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16ACC=1 -DF16X=1 -DFIXED_T=8 -DFIXED_SBB=272 -o "$out/gemm_f_a8_xm128_q8_f16x.spv" gemm_f_a8_xm128.comp
 "$glslc" --target-env=vulkan1.3 -O -DXM_TILE=8 -DFIXED_T=0 -DFIXED_SBB=1024 -o "$out/gemm_f_a8s8_f32.spv" gemm_f_a8s.comp
 # Narrow expert cooperative GEMM (XM_TILE=32) and its 8/16-position variants, f32 accumulators.
 for spec in "mxfp4 39 136" "iq3s 21 110" "iq3xxs 18 98" "q6k 14 210" "q8 8 272"; do
@@ -128,18 +130,31 @@ for spec in "iq3s 21 64 2" "iq3xxs 18 64 2"; do
 done
 for spec in "q6k 14 210" "q8 8 272" "mxfp4 39 136" "iq3s 21 110" "iq3xxs 18 98"; do
     set -- $spec
-    "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DF16ACC=1 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8_${1}_soa.spv" gemm_f_a8.comp
+    if [ "$1" = "mxfp4" ]; then
+        "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DB_ROW=1 -DF16ACC=1 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8_${1}_soa.spv" gemm_f_a8.comp
+    else
+        "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DF16ACC=1 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8_${1}_soa.spv" gemm_f_a8.comp
+    fi
 done
 for spec in "q6k 14 210" "q8 8 272"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DF16ACC=1 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8_bn64_${1}_soa.spv" gemm_f_a8_bn64.comp
     "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DF16ACC=1 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8_xm128_${1}_soa.spv" gemm_f_a8_xm128.comp
+    "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DF16ACC=1 -DF16X=1 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8_xm128_${1}_soa_f16x.spv" gemm_f_a8_xm128.comp
 done
 for spec in "mxfp4 39 136" "iq3s 21 110" "iq3xxs 18 98" "q8 8 272"; do
     set -- $spec
-    "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8s_${1}_soa.spv" gemm_f_a8s.comp
+    if [ "$1" = "mxfp4" ] || [ "$1" = "iq3xxs" ]; then
+        "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DB_ROW=1 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8s_${1}_soa.spv" gemm_f_a8s.comp
+    else
+        "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8s_${1}_soa.spv" gemm_f_a8s.comp
+    fi
     "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DXM_TILE=8 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8s8_${1}_soa.spv" gemm_f_a8s.comp
-    "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DXM_TILE=16 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8s16_${1}_soa.spv" gemm_f_a8s.comp
+    if [ "$1" = "mxfp4" ]; then
+        "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DB_ROW=1 -DXM_TILE=16 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8s16_${1}_soa.spv" gemm_f_a8s.comp
+    else
+        "$glslc" --target-env=vulkan1.3 -O -DSOA_W=1 -DXM_TILE=16 -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_a8s16_${1}_soa.spv" gemm_f_a8s.comp
+    fi
 done
 # Multi-row zero-barrier uvec4 SoA GEMVs for small-batch verify (pp 2..16) and DFlash2 drafting.
 for m in 2 4; do
@@ -151,6 +166,7 @@ done
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q8_m2_lim_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -DADD_EPILOGUE=1 -o "$out/gemvn_q8_m2_add_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -o "$out/gemvn_q8_pair_m2_soa.spv" gemvn_pair_m2.comp
+"$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_moe_lat_fused_m1.spv" nemo_moe_lat_fused_m1.comp
 for m in 4 8; do
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=0 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_f32_m${m}.spv" gemvn_f_soa.comp
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_bf16_m${m}.spv" gemvn_f_soa.comp
@@ -184,6 +200,9 @@ done
 # NemoChonk GDN scan with per-token state snapshots for speculative verify rollback.
 "$glslc" --target-env=vulkan1.3 -O -DSNAP_STATE=1 -o "$out/nemo_gdp_scan_snap.spv" nemo_gdp_scan.comp
 "$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_gdp_scan_fused.spv" nemo_gdp_scan_fused.comp
+# Cooperative-matrix Chunkwise WY GatedDeltaNet (C=8, M=24, 1.8-2.1x faster for nt >= 32).
+"$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_gdn_wy_prep.spv" nemo_gdn_wy_prep.comp
+"$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_gdn_wy_scan.spv" nemo_gdn_wy_scan.comp
 "$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_minp_max.spv" nemo_minp_max.comp
 "$glslc" --target-env=vulkan1.3 -O -DFINAL=1 -o "$out/nemo_minp_max_final.spv" nemo_minp_max.comp
 "$glslc" --target-env=vulkan1.3 -O -DROWCUT=1 -o "$out/nemo_minp_filter_ptr.spv" nemo_minp_filter.comp

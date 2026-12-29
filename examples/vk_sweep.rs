@@ -951,8 +951,11 @@ fn main() {
                 let spv = it.next().unwrap();
                 let bm_n: usize = it.next().unwrap().parse().unwrap();
                 let bm_m: usize = it.next().unwrap().parse().unwrap();
-                let label = it.next().unwrap_or(spv);
-                let bk = if bm_m == 64 { 64 } else { 32 };
+                let third = it.next();
+                let (bk, label) = match third.and_then(|s| s.parse::<usize>().ok()) {
+                    Some(k) => (k, it.next().unwrap_or(spv)),
+                    None => (if bm_m >= 64 { 64 } else { 32 }, third.unwrap_or(spv)),
+                };
                 let mut pc = vec![];
                 push_u64(&mut pc, 0); push_u64(&mut pc, wa); push_u64(&mut pc, xa); push_u64(&mut pc, 0); push_u64(&mut pc, ya);
                 push_u32(&mut pc, nt as u32); push_u32(&mut pc, cols as u32); push_u32(&mut pc, rows as u32);

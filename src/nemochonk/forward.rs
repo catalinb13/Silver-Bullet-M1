@@ -714,7 +714,17 @@ fn import_spilled_experts(
     let mut layers = existing_layers;
     let mut new_layers = 0usize;
     let mut ro_layers = existing_ro;
-    for il in 0..model.layers.len() {
+    // In RO-first hybrid mode, map non-MXFP4 down layers (IQ3_S/IQ3_XXS) first: they do not use
+    // SoA repack in `nemo_bulk`, leaving the limited userptr cap and GPU preload budget for MXFP4
+    // layers which gain ~2x bandwidth from SoA repacking.
+    let mut layer_order: Vec<usize> = (0..model.layers.len()).collect();
+    if mode == ImportMode::ReadOnlyOnly {
+        layer_order.sort_by_key(|&il| match &model.layers[il].ffn {
+            Some((_, _, Ffn::Moe { down_exps, .. })) if down_exps.ty == crate::quant::GgmlType::MXFP4 => (1usize, il),
+            _ => (0usize, il),
+        });
+    }
+    for il in layer_order {
         let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &model.layers[il].ffn else { continue };
         let (up_ty, down_ty) = (up_exps.ty, down_exps.ty);
         let (up_ptr, down_ptr) = (up_exps.data.as_ptr() as usize, down_exps.data.as_ptr() as usize);
@@ -1988,10 +1998,14 @@ impl<'a> NemoModel<'a> {
             let pair_bytes = (up_exps.data.len() + down_exps.data.len()) / cfg.n_expert;
             eprintln!("nemo_routes layer={il} nt={nt} k={k} bytes={pair_bytes} ids={ids:?}");
         }
-        let sels: Vec<Vec<(usize, f32)>> = (0..nt).map(|t| (0..k).map(|j| (ids[t * k + j] as usize, wts[t * k + j])).collect()).collect();
-        let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
-        for (t, sel) in sels.iter().enumerate() {
-            for (j, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, j)); }
+        let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize, f32)>> = Default::default();
+        for t in 0..nt {
+            let base = t * k;
+            for j in 0..k {
+                let e = ids[base + j] as usize;
+                let w = wts[base + j];
+                by_e.entry(e).or_default().push((t, j, w));
+            }
         }
         if std::env::var_os("STRATA_NEMO_USES").is_some() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2006,36 +2020,44 @@ impl<'a> NemoModel<'a> {
                 eprintln!("USES il {il}: experts {} uses {} hist [<=8,<=16,<=32,>32] {:?} tiles32 {} tiles_adapt {}", by_e.len(), nt * k, hist, t32, tadapt);
             }
         }
-        // Queue readahead for every selected expert before the first upload so cold
-        // compressed-file pages of different experts are fetched concurrently.
-        if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layers[il].ffn {
-            for &e in by_e.keys() {
-                up_exps.prefetch_expert_whole(e, cfg.n_expert);
-                down_exps.prefetch_expert_whole(e, cfg.n_expert);
-            }
-        }
+        let mut d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let (ups, downs, pairs, lat_up_m) = {
             let l = &self.layers[il];
             let Some((_, _, Ffn::Moe { up_exps, down_exps, lat_up, .. })) = &l.ffn else { return false; };
             let (mut ups, mut downs, mut pairs) = (Vec::with_capacity(by_e.len()), Vec::with_capacity(by_e.len()), Vec::with_capacity(by_e.len()));
             let resident = |m: &Mat| m.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
             let stage_dev = std::env::var_os("STRATA_NEMO_NO_DEV_STAGE").is_none();
-            for (&e, uses) in &by_e {
-                let (mut up, mut dn) = (up_exps.expert_opt(e, cfg.n_expert, false), down_exps.expert_opt(e, cfg.n_expert, false));
-                if !resident(&up) || !resident(&dn) {
+            let mut misses = Vec::new();
+            let (up_bulk, dn_bulk) = (d.nemo_bulk_has(up_exps.data.as_ptr() as usize), d.nemo_bulk_has(down_exps.data.as_ptr() as usize));
+            let up_group = (up_exps.data.as_ptr() as usize, up_exps.data.len());
+            let dn_group = (down_exps.data.as_ptr() as usize, down_exps.data.len());
+            for (&e, uses) in by_e.iter_mut() {
+                let mut up = up_exps.expert_host(e, cfg.n_expert);
+                let mut dn = down_exps.expert_host(e, cfg.n_expert);
+                up.gpu = d.expert_grouped(up_group, up.data, up.ty, up.rows, up.cols, up.scale, false);
+                dn.gpu = d.expert_grouped(dn_group, dn.data, dn.ty, dn.rows, dn.cols, dn.scale, false);
+                let (up_res, dn_res) = (resident(&up), resident(&dn));
+                if !up_res || !dn_res {
                     if !stage_dev { return false; }
-                    // Keep missing matrices for the bounded device staging path instead of abandoning the GPU job.
-                    if !resident(&up) { up = up.staged(); }
-                    if !resident(&dn) { dn = dn.staged(); }
+                    if !up_res { if !up_bulk { misses.push((e, true)); } up = up.staged(); }
+                    if !dn_res { if !dn_bulk { misses.push((e, false)); } dn = dn.staged(); }
                 }
                 ups.push(up);
                 downs.push(dn);
-                pairs.push(uses.iter().map(|&(t, j)| (t, j, sels[t][j].1)).collect());
+                pairs.push(std::mem::take(uses));
+            }
+            // Queue readahead only for missing/staged experts so bulk-resident layers skip thousands of madvise syscalls.
+            if !misses.is_empty() {
+                let sz_up = up_exps.rows / cfg.n_expert * up_exps.ty.row_bytes(up_exps.cols as u64);
+                let sz_dn = down_exps.rows / cfg.n_expert * down_exps.ty.row_bytes(down_exps.cols as u64);
+                for (e, is_up) in misses {
+                    if is_up { crate::weights::will_need(up_exps.data[e * sz_up..].as_ptr() as usize, sz_up); }
+                    else { crate::weights::will_need(down_exps.data[e * sz_dn..].as_ptr() as usize, sz_dn); }
+                }
             }
             (ups, downs, pairs, *lat_up)
         };
         if ups.is_empty() { return false; }
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
         let nd = self.ndev.as_ref().unwrap();
         let Some(rnorm) = nd.layers[il].ffn.as_ref().and_then(|f| f.rnorm.as_ref()).map(|b| b.addr()) else { return false };
         d.nemo_moe_chunk_experts_dev(&ups, &downs, &pairs, il, latent, nt, k, RELU_CLAMP, bufs[0], bufs[1], bufs[2],

@@ -1,0 +1,156 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+// Fast coopMatMulAdd Chunkwise WY scan across chunks cid=0..nchunks-1.
+// C = 8, M = 24, DK = 128, DV = 64. Grid: [h, 4, 1] -> 96 WGs x 256 threads (8 warps).
+// ROWS_WG = 16 -> 96 WGs fill ALL 32 M1 Max cores at 3 WGs/core in 1 wave!
+// State S[16][128] lives in f16/f32 registers: 2 row groups x 4 col groups = 8 warps, 4 tiles/warp!
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16 { float16_t v[]; };
+layout(push_constant) uniform P {
+    F32 gt; F32 state; F32 o;
+    F16 tw; F16 tu; F16 kg; F16 qg; F16 tq; F32 gend;
+    uint h; uint dv; uint nt; uint nchunks; float scale;
+} p;
+
+const uint C = 8u, M = 24u, DK = 128u, ROWS_WG = 16u;
+#define ACC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define ACCH coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define MA  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MB  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+
+// Total smem: ss_t(6144) + ds(1152) + ps(2048) = 9,344 B -> easily 3 WGs/core (96 WGs concurrent!)
+shared float16_t ss_t[DK * 24u];     // 6,144 B  (S^T[k][r] in f16, padded +8 -> 24)
+shared float16_t ds[M * 24u];        // 1,152 B  (delta[m][r] in f16, padded +8 -> 24)
+// Using ps[3 * 32 * 16] in f16 = 3,072 B. TOTAL = 6144 + 1152 + 3072 = 10,368 B <= 10,922 B -> 3 WGs/core (ONE WAVE)!
+shared float16_t ps[3u * 32u * 16u]; // 3,072 B (partial TW@S^T & QG@S^T for c_g = 1,2,3!)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint w = tid >> 5u;
+    uint hd = gl_WorkGroupID.x;
+    uint j0 = gl_WorkGroupID.y * ROWS_WG;
+    uint h = p.h, dv = p.dv;
+
+    // 8 warps = 2 row-groups (r_g = 0..1 -> 8 rows each) x 4 col-groups (c_g = 0..3 -> 32 cols each).
+    uint r_g = w >> 2u;  // 0..1
+    uint c_g = w & 3u;   // 0..3
+    uint r0 = r_g * 8u;
+    uint c0 = c_g * 32u;
+
+    // Keep state S in f32 accumulators (ONLY 4 tiles per warp = 8 floats/thread!)
+    ACC S[4];
+    uint sbase = (hd * dv + j0 + r0) * DK + c0;
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        coopMatLoad(S[c], p.state.v, sbase + c * 8u, DK, gl_CooperativeMatrixLayoutRowMajor);
+    }
+
+    for (uint cid = 0u; cid < p.nchunks; cid++) {
+        uint t0 = cid * C;
+        uint tlen = min(C, p.nt - t0);
+        uint cbase = cid * h + hd;
+        float ge = p.gend.v[cbase];
+        uint twbase = cbase * M * DK;
+        uint tubase = cbase * M * dv;
+        uint kgbase = cbase * M * DK;
+        uint qgbase = cbase * C * DK;
+        uint tqbase = cbase * C * M;
+
+        // 1. Store S^T[k][r] in f16 into ss_t (stride 24)
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            ACCH sh = ACCH(S[c]);
+            coopMatStore(sh, ss_t, (c0 + c * 8u) * 24u + r0, 24u, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        barrier();
+
+        // 2. Partial [TW; QG] @ S^T for k in [c0, c0+32): each warp computes 4 row-tiles x 1 col-tile (r0)
+        ACC acc[4];
+        [[unroll]] for (uint t = 0u; t < 4u; t++) acc[t] = ACC(0.0);
+        [[dont_unroll]] for (uint kk = 0u; kk < 32u; kk += 8u) {
+            MB b;
+            coopMatLoad(b, ss_t, (c0 + kk) * 24u + r0, 24u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint t = 0u; t < 3u; t++) {
+                MA a;
+                coopMatLoad(a, p.tw.v, twbase + (t * 8u) * DK + c0 + kk, DK, gl_CooperativeMatrixLayoutRowMajor);
+                acc[t] = coopMatMulAdd(a, b, acc[t]);
+            }
+            MA aq;
+            coopMatLoad(aq, p.qg.v, qgbase + c0 + kk, DK, gl_CooperativeMatrixLayoutRowMajor);
+            acc[3] = coopMatMulAdd(aq, b, acc[3]);
+        }
+        if (c_g != 0u) {
+            uint pbase = (c_g - 1u) * 32u * 16u + r0;
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                ACCH ah = ACCH(acc[t]);
+                coopMatStore(ah, ps, pbase + (t * 8u) * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        barrier();
+
+        if (c_g == 0u) {
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                ACC sum = acc[t];
+                [[unroll]] for (uint g = 0u; g < 3u; g++) {
+                    ACCH ph;
+                    coopMatLoad(ph, ps, g * 32u * 16u + (t * 8u) * 16u + r0, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                    sum += ACC(ph);
+                }
+                if (t < 3u) {
+                    ACCH tuh;
+                    coopMatLoad(tuh, p.tu.v, tubase + (t * 8u) * dv + j0 + r0, dv, gl_CooperativeMatrixLayoutRowMajor);
+                    ACCH dh = ACCH(ACC(tuh) - sum);
+                    coopMatStore(dh, ds, (t * 8u) * 24u + r0, 24u, gl_CooperativeMatrixLayoutRowMajor);
+                } else {
+                    ACCH qgh = ACCH(sum);
+                    coopMatStore(qgh, ps, 24u * 16u + r0, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                }
+            }
+        }
+        barrier();
+
+        // 3. O = QG@S^T + TQ @ delta (warps with c_g == 0)
+        if (c_g == 0u) {
+            ACCH qgh;
+            coopMatLoad(qgh, ps, 24u * 16u + r0, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            ACC qgs = ACC(qgh);
+            [[dont_unroll]] for (uint kk = 0u; kk < M; kk += 8u) {
+                MA a; MB b;
+                coopMatLoad(a, p.tq.v, tqbase + kk, M, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, ds, kk * 24u + r0, 24u, gl_CooperativeMatrixLayoutRowMajor);
+                qgs = coopMatMulAdd(a, b, qgs);
+            }
+            ACCH oh = ACCH(qgs);
+            coopMatStore(oh, ps, r0, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        // 4. State update S = ge * S + delta^T @ KG (ALL 8 warps!)
+        [[unroll]] for (uint c = 0u; c < 4u; c++) S[c] *= ge;
+        [[dont_unroll]] for (uint kk = 0u; kk < M; kk += 8u) {
+            MA a;
+            coopMatLoad(a, ds, kk * 24u + r0, 24u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                MB b;
+                coopMatLoad(b, p.kg.v, kgbase + kk * DK + c0 + c * 8u, DK, gl_CooperativeMatrixLayoutRowMajor);
+                S[c] = coopMatMulAdd(a, b, S[c]);
+            }
+        }
+        barrier();
+        if (tid < C * ROWS_WG) {
+            uint tt = tid >> 4u, rr = tid & 15u;
+            if (tt < tlen) {
+                uint out_i = ((t0 + tt) * h + hd) * dv + j0 + rr;
+                p.o.v[out_i] = float(ps[tt * 16u + rr]) * p.scale * silu(p.gt.v[out_i]);
+            }
+        }
+    }
+
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        coopMatStore(S[c], p.state.v, sbase + c * 8u, DK, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

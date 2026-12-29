@@ -7,12 +7,14 @@
 // Doubles row-tile count vs gemm_f_a8 (BN=128) so 1.5-wave (g48) and underfilled (g<32) launches fill all 32 cores.
 layout(local_size_x = 256) in;
 #include "common.glsl"
+#if !(defined(FIXED_T) && (FIXED_T == 14 || FIXED_T == 8 || FIXED_T == 0))
 #define SHARED_TABLES
+#endif
 #include "deq.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
-const uint XM = 64, BN = 64, BK = 64, PW = (BK + 8) / 2;
+const uint XM = 64, BN = 64, BK = 64, PW = (BK + 8) / 2, WS_R = BN + 8;
 #ifdef F16ACC
 #define ACC coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 #else
@@ -21,7 +23,8 @@ const uint XM = 64, BN = 64, BK = 64, PW = (BK + 8) / 2;
 #define IDX coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 #define MA  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
 #define MB  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
-shared uint xs[XM * PW], ws[BN * PW];
+shared uint xs[XM * PW];
+shared float16_t ws[BK * WS_R];
 shared float ix[128];
 uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
@@ -113,7 +116,15 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
 #endif
 }
 void stw(uint tid, uint wv[8]) {
-    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(tid / 8 + 32 * q) * PW + (tid % 8) * 4 + e] = wv[4 * q + e];
+    uint k0 = (tid % 8u) * 8u;
+    [[unroll]] for (uint q = 0u; q < 2u; q++) {
+        uint row = tid / 8u + 32u * q;
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            f16vec2 p2 = unpackFloat2x16(wv[4u * q + e]);
+            ws[(k0 + 2u * e) * WS_R + row] = p2.x;
+            ws[(k0 + 2u * e + 1u) * WS_R + row] = p2.y;
+        }
+    }
 }
 void main() {
     uint tid = gl_LocalInvocationID.x, w = WARP, n0 = gl_WorkGroupID.x * BN;
@@ -121,7 +132,9 @@ void main() {
     uint m0 = gl_WorkGroupID.y * XM, cnt = min(XM, p.nd - m0);
     uint wm = (w & 1) * 32, wn = (w >> 1) * 16;  // 2 pos groups x 4 row groups = 8 warps
     if (tid < 64) { ix[tid] = float(tid / 8); ix[64 + tid] = float(tid % 8); }
+#ifdef SHARED_TABLES
     load_tables();
+#endif
     ACC acc[4][2];
     [[unroll]] for (uint a = 0; a < 4; a++) [[unroll]] for (uint b = 0; b < 2; b++) acc[a][b] = ACC(0.0);
     uint xc = (tid & 15) * 4, xb[4];
@@ -147,7 +160,7 @@ void main() {
             [[unroll]] for (uint i = 0; i < 4; i++)
                 coopMatLoad(a[i], xs, (wm + 8 * i) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint j = 0; j < 2; j++)
-                coopMatLoad(b[j], ws, (wn + 8 * j) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b[j], ws, kk * WS_R + (wn + 8u * j), WS_R, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint i = 0; i < 4; i++)
                 [[unroll]] for (uint j = 0; j < 2; j++) acc[i][j] = coopMatMulAdd(a[i], b[j], acc[i][j]);
         }

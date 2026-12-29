@@ -7,12 +7,14 @@
 // Halves Q6_K/Q8_0 weight dequantization ALU per FLOP vs gemm_f_a8 (XM=64, BN=128).
 layout(local_size_x = 512) in;
 #include "common.glsl"
+#if !(defined(FIXED_T) && (FIXED_T == 14 || FIXED_T == 8))
 #define SHARED_TABLES
+#endif
 #include "deq.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
-const uint XM = 128, BN = 64, BK = 64, PW = (BK + 8) / 2;
+const uint XM = 128, BN = 64, BK = 64, PW = (BK + 8) / 2, WS_R = BN + 8;
 #ifdef F16ACC
 #define ACC coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 #else
@@ -21,7 +23,10 @@ const uint XM = 128, BN = 64, BK = 64, PW = (BK + 8) / 2;
 #define IDX coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 #define MA  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
 #define MB  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
-shared uint xs[XM * PW], ws[BN * PW];
+// Store B (ws) transposed as RowMajor [k][n] with +8 padding: on Apple AGX/Borealis,
+// RowMajor coopMatLoad avoids slow strided ColumnMajor smem reads (+7..13% real Q6_K/Q8_0).
+shared uint xs[XM * PW];
+shared float16_t ws[BK * WS_R];
 shared float ix[128];
 uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
 void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[4]) {
@@ -94,7 +99,12 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[4]) {
 }
 void stw(uint tid, uint wv[4]) {
     uint row = tid / 8u, col = (tid % 8u) * 4u;
-    [[unroll]] for (uint e = 0; e < 4; e++) ws[row * PW + col + e] = wv[e];
+    uint k0 = col * 2u;
+    [[unroll]] for (uint e = 0; e < 4; e++) {
+        f16vec2 p2 = unpackFloat2x16(wv[e]);
+        ws[(k0 + 2u * e) * WS_R + row] = p2.x;
+        ws[(k0 + 2u * e + 1u) * WS_R + row] = p2.y;
+    }
 }
 void main() {
     uint tid = gl_LocalInvocationID.x, w = WARP, n0 = gl_WorkGroupID.x * BN;
@@ -102,7 +112,9 @@ void main() {
     uint m0 = gl_WorkGroupID.y * XM, cnt = min(XM, p.nd - m0);
     uint wm = (w & 3u) * 32u, wn = (w >> 2u) * 16u;  // 4 pos groups x 4 row groups = 16 warps
     for (uint i = tid; i < 64u; i += 512u) { ix[i] = float(i / 8u); ix[64u + i] = float(i % 8u); }
+#ifdef SHARED_TABLES
     load_tables();
+#endif
     ACC acc[4][2];
     [[unroll]] for (uint a = 0; a < 4; a++) [[unroll]] for (uint b = 0; b < 2; b++) acc[a][b] = ACC(0.0);
     uint xc = (tid & 15u) * 4u, xb[4];
@@ -116,9 +128,14 @@ void main() {
     for (uint kb = 0; kb < p.nk; kb++) {
         [[unroll]] for (uint q = 0; q < 4; q++) {
             uint r = (tid >> 4u) + 32u * q;
+#ifdef F16X
+            uvec2 v = xb[q] != ~0u ? U32x2(uint64_t(p.x)).v[xb[q] + kb * BK / 4u] : uvec2(0u);
+            xs[r * PW + xc / 2u] = v.x; xs[r * PW + xc / 2u + 1u] = v.y;
+#else
             vec4 v = xb[q] != ~0u ? p.x.v[xb[q] + kb * BK / 4u] : vec4(0.0);
             v = clamp(v, vec4(-65504.0), vec4(65504.0));
             xs[r * PW + xc / 2u] = h2(v.x, v.y); xs[r * PW + xc / 2u + 1u] = h2(v.z, v.w);
+#endif
         }
         barrier();
         if (kb + 1u < p.nk) ldw(wt, n0, kb + 1u, tid, wv);
@@ -128,7 +145,7 @@ void main() {
             [[unroll]] for (uint i = 0; i < 4; i++)
                 coopMatLoad(a[i], xs, (wm + 8u * i) * PW + kk / 2u, PW, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint j = 0; j < 2; j++)
-                coopMatLoad(b[j], ws, (wn + 8u * j) * PW + kk / 2u, PW, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b[j], ws, kk * WS_R + (wn + 8u * j), WS_R, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint i = 0; i < 4; i++)
                 [[unroll]] for (uint j = 0; j < 2; j++) acc[i][j] = coopMatMulAdd(a[i], b[j], acc[i][j]);
         }

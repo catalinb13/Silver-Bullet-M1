@@ -12,7 +12,7 @@ layout(local_size_x = 512) in;
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(push_constant) uniform P { U64 tiles; uint64_t wd; V4 x; I32 xrow; F32 y; uint nd; uint xs; uint ys; uint rows; uint nk; uint act; float sc; } p;
-const uint XM = 64, BN = 128, BK = 64, PW = (BK + 8) / 2;  // PW=36 words is 16-byte aligned for coopMatLoad
+const uint XM = 64, BN = 128, BK = 64, PW = (BK + 8) / 2, WS_R = BN + 8;  // PW=36 words is 16-byte aligned for coopMatLoad
 #ifdef F16ACC
 #define ACC coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 #else
@@ -21,7 +21,12 @@ const uint XM = 64, BN = 128, BK = 64, PW = (BK + 8) / 2;  // PW=36 words is 16-
 #define IDX coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 #define MA  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
 #define MB  coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
-shared uint xs[XM * PW], ws[BN * PW];
+shared uint xs[XM * PW];
+#ifdef B_ROW
+shared float16_t ws[BK * WS_R];
+#else
+shared uint ws[BN * PW];
+#endif
 shared float ix[128];
 uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
 // W step kb as halves: invocation decodes values 8 j .. 8 j + 7 of rows tid / 8 + 64 q (q < 2) into wv[4 q ..].
@@ -217,6 +222,20 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
 void stw(uint tid, uint wv[8]) {
 #if defined(FIXED_T) && FIXED_T == 39
     uint blk = (tid & 7u) >> 2u, qj = tid & 3u;
+#ifdef B_ROW
+    uint k0 = blk * 32u + qj * 4u;
+    [[unroll]] for (uint q = 0; q < 2; q++) {
+        uint row = tid / 8u + 64u * q;
+        f16vec2 p0 = unpackFloat2x16(wv[4 * q]);
+        f16vec2 p1 = unpackFloat2x16(wv[4 * q + 1u]);
+        f16vec2 p2 = unpackFloat2x16(wv[4 * q + 2u]);
+        f16vec2 p3 = unpackFloat2x16(wv[4 * q + 3u]);
+        ws[(k0 + 0u) * WS_R + row] = p0.x; ws[(k0 + 1u) * WS_R + row] = p0.y;
+        ws[(k0 + 2u) * WS_R + row] = p1.x; ws[(k0 + 3u) * WS_R + row] = p1.y;
+        ws[(k0 + 16u) * WS_R + row] = p2.x; ws[(k0 + 17u) * WS_R + row] = p2.y;
+        ws[(k0 + 18u) * WS_R + row] = p3.x; ws[(k0 + 19u) * WS_R + row] = p3.y;
+    }
+#else
     [[unroll]] for (uint q = 0; q < 2; q++) {
         uint row = tid / 8u + 64u * q;
         uint col = blk * 16u + qj * 2u;
@@ -225,8 +244,18 @@ void stw(uint tid, uint wv[8]) {
         ws[row * PW + col + 8u] = wv[4 * q + 2u];
         ws[row * PW + col + 9u] = wv[4 * q + 3u];
     }
+#endif
+#else
+#ifdef B_ROW
+    uint row0 = tid / 8u, k0 = (tid % 8u) * 8u;
+    [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) {
+        f16vec2 p2 = unpackFloat2x16(wv[4 * q + e]);
+        ws[(k0 + 2u * e) * WS_R + row0 + 64u * q] = p2.x;
+        ws[(k0 + 2u * e + 1u) * WS_R + row0 + 64u * q] = p2.y;
+    }
 #else
     [[unroll]] for (uint q = 0; q < 2; q++) [[unroll]] for (uint e = 0; e < 4; e++) ws[(tid / 8 + 64 * q) * PW + (tid % 8) * 4 + e] = wv[4 * q + e];
+#endif
 #endif
 }
 void main() {
@@ -268,7 +297,11 @@ void main() {
             [[unroll]] for (uint i = 0; i < 4; i++)
                 coopMatLoad(a[i], xs, (wm + 8 * i) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint j = 0; j < 2; j++)
+#ifdef B_ROW
+                coopMatLoad(b[j], ws, kk * WS_R + (wn + 8 * j), WS_R, gl_CooperativeMatrixLayoutRowMajor);
+#else
                 coopMatLoad(b[j], ws, (wn + 8 * j) * PW + kk / 2, PW, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
             [[unroll]] for (uint i = 0; i < 4; i++)
                 [[unroll]] for (uint j = 0; j < 2; j++) acc[i][j] = coopMatMulAdd(a[i], b[j], acc[i][j]);
         }

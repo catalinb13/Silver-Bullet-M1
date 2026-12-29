@@ -1,0 +1,67 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+#include "common.glsl"
+// NemoChonk MoE finish for single-token decode (nt=1): weighted expert down combine + RMS norm +
+// latent_up Q8_0 SoA GEMV + shared add in one dispatch (eliminates combine_norm barrier and comb/normed round-trip).
+// Uses FAST_WG=128, LPR=4 (32 rows/WG -> 96 WGs = 3 exact waves on 32 M1 Max cores for 3072x768).
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(push_constant) uniform P {
+    F32 down; F32 wts; F32 rnorm; F32 shp; F32 y;
+    uint64_t w;
+    uint rows; uint cols; uint ys; uint nl; uint k; uint nt; float eps;
+} p;
+vec4 u32_i8(uint q) { return vec4(unpack8(q ^ 0x80808080u)) - 128.0; }
+shared float sx[1024];
+shared float inv_s;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint nl = p.nl, k = p.k;
+    float ss = 0.0;
+    for (uint i = tid; i < nl; i += 128u) {
+        precise float acc = 0.0;
+        for (uint j = 0u; j < k; j++) {
+            float w = p.wts.v[j];
+            if (w != 0.0) acc = fma(w, p.down.v[j * nl + i], acc);
+        }
+        sx[i] = acc;
+        ss = fma(acc, acc, ss);
+    }
+    float total = block_sum(ss);
+    if (tid == 0u) inv_s = inversesqrt(total / float(nl) + p.eps);
+    barrier();
+    float inv = inv_s;
+    for (uint i = tid; i < nl; i += 128u) {
+        sx[i] = sx[i] * inv * p.rnorm.v[i];
+    }
+    barrier();
+    uint r_in_wg = tid >> 2u, l_in_row = tid & 3u;
+    uint row = gl_WorkGroupID.x * 32u + r_in_wg;
+    uint nb = nl >> 5u;
+    uint64_t d_base = p.w + uint64_t(p.rows) * uint64_t(nb) * 32ul;
+    float acc = 0.0;
+    if (row < p.rows) {
+        for (uint i = l_in_row; i < nb; i += 4u) {
+            uint idx = row * nb + i;
+            uvec4 q0 = U4R(p.w + uint64_t(idx) * 32ul).v[0];
+            uvec4 q1 = U4R(p.w + uint64_t(idx) * 32ul + 16ul).v[0];
+            float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            uint b = i * 32u;
+            float s = dot(vec4(sx[b + 0u],  sx[b + 1u],  sx[b + 2u],  sx[b + 3u]),  u32_i8(q0.x))
+                    + dot(vec4(sx[b + 4u],  sx[b + 5u],  sx[b + 6u],  sx[b + 7u]),  u32_i8(q0.y))
+                    + dot(vec4(sx[b + 8u],  sx[b + 9u],  sx[b + 10u], sx[b + 11u]), u32_i8(q0.z))
+                    + dot(vec4(sx[b + 12u], sx[b + 13u], sx[b + 14u], sx[b + 15u]), u32_i8(q0.w))
+                    + dot(vec4(sx[b + 16u], sx[b + 17u], sx[b + 18u], sx[b + 19u]), u32_i8(q1.x))
+                    + dot(vec4(sx[b + 20u], sx[b + 21u], sx[b + 22u], sx[b + 23u]), u32_i8(q1.y))
+                    + dot(vec4(sx[b + 24u], sx[b + 25u], sx[b + 26u], sx[b + 27u]), u32_i8(q1.z))
+                    + dot(vec4(sx[b + 28u], sx[b + 29u], sx[b + 30u], sx[b + 31u]), u32_i8(q1.w));
+            acc = fma(s, d, acc);
+        }
+    }
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+    if (l_in_row == 0u && row < p.rows) {
+        p.y.v[row] = acc + p.shp.v[row];
+    }
+}
