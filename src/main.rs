@@ -898,11 +898,17 @@ impl Engine {
             };
             let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(self.ctx);
             let ctx = rusting_strata::ctx_limit(trained);
-            let reserve = match rusting_strata::nemochonk::NemoConfig::from_gguf(g) {
-                Ok(cfg) => rusting_strata::nemochonk::memory::reserve_bytes(&cfg, chunk),
-                Err(_) => rusting_strata::deepseek::mat::reserve_for(arch, ctx, chunk),
+            let (reserve, device_reserve) = match rusting_strata::nemochonk::NemoConfig::from_gguf(g) {
+                Ok(cfg) => {
+                    let b = rusting_strata::nemochonk::memory::reserve_breakdown(&cfg, &rusting_strata::nemochonk::memory::ReserveOptions::from_env(chunk));
+                    (b.total, b.device_only)
+                }
+                Err(_) => (
+                    rusting_strata::deepseek::mat::reserve_for(arch, ctx, chunk),
+                    rusting_strata::nemochonk::memory::device_reserve_for_ctx(ctx, chunk),
+                ),
             };
-            rusting_strata::deepseek::mat::dev_set_reserve(reserve);
+            rusting_strata::deepseek::mat::dev_set_reserve_split(reserve, device_reserve);
             return;
         }
         if !self.margin_given() {
@@ -3105,7 +3111,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if arch == rusting_strata::kolibri::ARCH { score_tokenwise!(rusting_strata::kolibri::chat, rusting_strata::kolibri::forward::KolibriModel) }
             if arch == rusting_strata::gigachat4::ARCH { score_tokenwise!(rusting_strata::gigachat4::chat, rusting_strata::gigachat4::forward::GigaChat4Model) }
-            if arch == rusting_strata::nemochonk::ARCH { score_tokenwise!(rusting_strata::nemochonk::chat, rusting_strata::nemochonk::forward::NemoModel) }
+            if arch == rusting_strata::nemochonk::ARCH {
+                let cfg = rusting_strata::nemochonk::NemoConfig::from_gguf(&g)?;
+                let limit = rusting_strata::nemochonk::memory::host_kv_rows(&cfg);
+                let used = prompt.len().saturating_add(cont.len().saturating_sub(1));
+                anyhow::ensure!(used <= limit, "score input exceeds supported context ({used} > {limit} tokens)");
+                score_tokenwise!(rusting_strata::nemochonk::chat, rusting_strata::nemochonk::forward::NemoModel)
+            }
             if rusting_strata::inkling2::is_arch(arch) { score_tokenwise!(rusting_strata::inkling2::chat, rusting_strata::inkling2::forward::Inkling2Model) }
             if arch == rusting_strata::muse_glimmer::ARCH { score_tokenwise!(rusting_strata::muse_glimmer, rusting_strata::muse_glimmer::forward::MuseModel) }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
@@ -3332,7 +3344,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 engine.ds_env()?;
                 engine.own_reserve(&g);
                 let nm = rusting_strata::nemochonk::forward::NemoModel::new(&g)?;
-                anyhow::ensure!(n <= nm.cfg.n_ctx, "--ctx-len {n} is past the context of {} tokens (--ctx)", nm.cfg.n_ctx);
+                anyhow::ensure!(n <= nm.ctx_limit(), "--ctx-len {n} is past the supported context of {} tokens (--ctx)", nm.ctx_limit());
                 Some(nm)
             } else {
                 None

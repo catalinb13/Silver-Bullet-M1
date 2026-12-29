@@ -27,14 +27,16 @@ pub const COW_PAGE_HEADROOM: usize = 512 * MIB;
 pub const MAPPING_PADDING: usize = 16 * MIB;
 /// Shared 64 MiB score tile plus index selection workspace in `build_ndev`.
 pub const SPARSE_WORK: usize = 72 * MIB;
-/// Supported per-layer host sparse cache size at the 262,144-key indexer limit
-/// (`262144 * (2*head_dim + idx_dim) * 4 bytes` = 640 MiB). Used as an over-window allowance
-/// when the configured context exceeds the sparse window.
-const HOST_SPARSE_MAX: usize = 640 * MIB;
 /// Host sparse cache floats per key (`2*head_dim + idx_dim` for the target attention shape).
 const HOST_SPARSE_FLOATS_PER_ROW: usize = 640;
 /// The sparse indexer/key limit in the device path (`build_ndev`).
 pub const DEVICE_SPARSE_MAX_CTX: usize = 262_144;
+/// CUDA host `nemo_sparse` key limit (`Dev::nemo_sparse` caps CUDA at 32,768 rows; Vulkan 262,144).
+pub const CUDA_HOST_SPARSE_MAX_CTX: usize = 32_768;
+/// Default chunk above which host attention can be reached with a chunk small enough for the
+/// host GPU sparse path (`nemo_sparse` rejects `nt > 1024`; chunks > 1024 still produce shorter
+/// tail chunks, so the host sparse allowance is kept for them on Vulkan).
+const HOST_SPARSE_CHUNK_MAX: usize = 1024;
 /// Dense device K/V row count when `build_ndev` does not take the long-context sparse path.
 pub const DENSE_KV_ROWS: usize = 2048;
 /// Default `STRATA_NEMO_STAGE_MB` host staging slot size (two slots are reserved).
@@ -75,10 +77,17 @@ pub struct ReserveBreakdown {
     pub cow_pages: usize,
     pub safety_headroom: usize,
     pub total: usize,
+    /// Device (VRAM) portion of `total`: the terms that end up allocated on the GPU and must be
+    /// left free in a non-unified discrete budget. Host-only terms (`host_kv`, `host_kv_growth`,
+    /// host GDN state, `host_sparse`, copy-on-write/page-table headroom, mapping padding and the
+    /// desktop safety headroom) are excluded; `draft`, `staging` and `prefill_buffers` are kept
+    /// conservatively because their device-side allocations are also sized from those terms.
+    pub device_only: usize,
 }
 
 impl ReserveBreakdown {
     pub fn total(&self) -> usize { self.total }
+    pub fn device_total(&self) -> usize { self.device_only }
 }
 
 /// Tunables that are explicit checks rather than model shape.
@@ -91,6 +100,11 @@ pub struct ReserveOptions {
     pub safety_headroom: usize,
     pub cow_page_headroom: usize,
     pub mapping_padding: usize,
+    /// Reserve the host GPU sparse (`nemo_sparse`) caches for a CUDA backend (ndev is never
+    /// built on CUDA, so host attention has no device-sparse workspace gate; CUDA's cache is
+    /// capped at `CUDA_HOST_SPARSE_MAX_CTX`). Unset/Vulkan/HIP backends only charge it for
+    /// chunks above `HOST_SPARSE_CHUNK_MAX`.
+    pub cuda_backend: bool,
 }
 
 impl Default for ReserveOptions {
@@ -103,6 +117,7 @@ impl Default for ReserveOptions {
             safety_headroom: SAFETY_HEADROOM,
             cow_page_headroom: COW_PAGE_HEADROOM,
             mapping_padding: MAPPING_PADDING,
+            cuda_backend: false,
         }
     }
 }
@@ -110,7 +125,11 @@ impl Default for ReserveOptions {
 impl ReserveOptions {
     pub fn from_env(chunk: usize) -> Self {
         let stage_mb = std::env::var("STRATA_NEMO_STAGE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_STAGE_MB);
-        Self { chunk: chunk.max(1), stage_mb, ..Self::default() }
+        // `STRATA_DS_BACKEND=cuda` opts into the CUDA host GPU sparse allowance; unset is
+        // treated as Vulkan/non-CUDA for reserve purposes (the host GPU sparse gate also
+        // disables CUDA host sparse when the reserve did not use the CUDA allowance).
+        let cuda_backend = std::env::var("STRATA_DS_BACKEND").ok().as_deref() == Some("cuda");
+        Self { chunk: chunk.max(1), stage_mb, cuda_backend, ..Self::default() }
     }
 }
 
@@ -176,17 +195,31 @@ fn host_kv_growth_bytes(cfg: &NemoConfig, host_rows: usize) -> usize {
 
 /// Worst-case host sparse (`Dev::nemo_sparse`) caches across every attention layer for a
 /// long-context configuration inside the supported sparse window. Each cache is allocated at
-/// `(n + 128)` rounded up to a 2048/16384-row capacity and capped at 262,144 keys; outside the
-/// window no host sparse cache may be allocated (the GPU sparse branch is gated on the admitted
-/// device sparse path). Zero for short contexts where the indexer never selects keys.
-fn host_sparse_bytes(cfg: &NemoConfig) -> usize {
+/// `(n + 128)` rounded up to a 2048/16384-row capacity and capped at the backend limit
+/// (`DEVICE_SPARSE_MAX_CTX` 262,144 for Vulkan, `CUDA_HOST_SPARSE_MAX_CTX` 32,768 for CUDA).
+///
+/// Reachability condition (kept aligned with `host_attention_gpu_sparse_ready`):
+/// - short contexts (`n_ctx <= DENSE_KV_ROWS=2048`) or contexts past the sparse window
+///   (`n_ctx > 262,144`) never charge host sparse (the former never selects keys, the latter
+///   runs dense device attention or CPU fallback);
+/// - CUDA (`opts.cuda_backend`) charges the capped CUDA allowance (no `ndev` is built, so host
+///   attention can run CUDA `nemo_sparse` up to 32,768 keys);
+/// - Vulkan/HIP only charges it when `opts.chunk > 1024`: chunks up to 1024 run the device
+///   attention path (long sparse path when admitted), and the host sparse gate requires an
+///   admitted device sparse workspace; without that workspace attention runs on the CPU.
+fn host_sparse_bytes(cfg: &NemoConfig, opts: &ReserveOptions) -> usize {
     let rows = host_kv_rows(cfg);
     if cfg.n_ctx <= DENSE_KV_ROWS || cfg.n_ctx > DEVICE_SPARSE_MAX_CTX || rows <= cfg.idx_top_k {
         return 0;
     }
+    let limit = if opts.cuda_backend {
+        CUDA_HOST_SPARSE_MAX_CTX
+    } else {
+        if opts.chunk <= HOST_SPARSE_CHUNK_MAX { return 0; }
+        DEVICE_SPARSE_MAX_CTX
+    };
     let n = rows.saturating_add(128);
-    let cap = if n > 32_768 { n.next_multiple_of(16_384) } else { n.next_multiple_of(2_048) }
-        .min(DEVICE_SPARSE_MAX_CTX);
+    let cap = if n > 32_768 { n.next_multiple_of(16_384) } else { n.next_multiple_of(2_048) }.min(limit);
     attn_layers(cfg).saturating_mul(cap).saturating_mul(HOST_SPARSE_FLOATS_PER_ROW).saturating_mul(4)
 }
 
@@ -214,14 +247,17 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     let per_rec_dev = conv_w.saturating_add(h.saturating_mul(dk)).saturating_add(h).saturating_add(h.saturating_mul(dv))
         .saturating_add(cfg.d_conv.saturating_sub(1).saturating_mul(ch)).saturating_add(state_len).saturating_add(work_len)
         .saturating_mul(4);
-    let gdn_state = rec.saturating_mul(per_rec_host.saturating_add(per_rec_dev));
+    let gdn_host = rec.saturating_mul(per_rec_host);
+    let gdn_device = rec.saturating_mul(per_rec_dev);
+    let gdn_state = gdn_host.saturating_add(gdn_device);
 
     let verify_snap = reserve_verify_snap(cfg, opts.max_verify_nt, ch, state_len, rec);
 
-    let sparse_work = if cfg.n_ctx > DENSE_KV_ROWS {
-        SPARSE_WORK.saturating_add(if cfg.n_ctx > DEVICE_SPARSE_MAX_CTX { HOST_SPARSE_MAX } else { 0 })
-    } else { 0 };
-    let host_sparse = host_sparse_bytes(cfg);
+    // The device sparse workspace (~72 MiB) is allocated only by `build_ndev`'s long sparse
+    // path (`2048 < n_ctx <= 262,144`); past the sparse window the device path is dense and no
+    // device sparse workspace is admitted, so the term is zero.
+    let sparse_work = if cfg.n_ctx > DENSE_KV_ROWS && cfg.n_ctx <= DEVICE_SPARSE_MAX_CTX { SPARSE_WORK } else { 0 };
+    let host_sparse = host_sparse_bytes(cfg, opts);
 
     let chunk = opts.chunk.max(1);
     let gdn_words = 2usize.saturating_mul(ch).saturating_add(h).saturating_add(r.saturating_mul(h))
@@ -262,10 +298,20 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
         opts.cow_page_headroom, opts.safety_headroom,
     ];
     let total = terms.into_iter().fold(0usize, usize::saturating_add);
+    // Discrete VRAM budget split: only terms allocated on the GPU count against free VRAM.
+    // `prefill_buffers` and `staging` are included conservatively (they mix device and host
+    // staging); host K/V/growth, host GDN state, host sparse caches, page-table/copy-on-write
+    // and desktop safety headroom are host RAM only, and `mapping_padding` describes host
+    // page mappings rather than a VRAM allocation.
+    let device_terms = [
+        device_kv, gdn_device, verify_snap, sparse_work, prefill_scratch, prefill_buffers,
+        device_scratch, logits_head, staging, opts.draft_bytes,
+    ];
+    let device_only = device_terms.into_iter().fold(0usize, usize::saturating_add);
     ReserveBreakdown {
         device_kv, host_kv, host_kv_growth, gdn_state, verify_snap, sparse_work, host_sparse, prefill_scratch, prefill_buffers,
         device_scratch, logits_head, staging, draft: opts.draft_bytes, mapping_padding: opts.mapping_padding,
-        cow_pages: opts.cow_page_headroom, safety_headroom: opts.safety_headroom, total,
+        cow_pages: opts.cow_page_headroom, safety_headroom: opts.safety_headroom, total, device_only,
     }
 }
 
@@ -302,15 +348,22 @@ pub struct DevicePathPlan {
 
 /// Path-adjusted reserve and consumed terms for a device K/V allocation (`rows`, device sparse
 /// workspace). Starts from the configured reserve, replacing its worst-case device K/V term with
-/// this path's rows. The sparse workspace and host-sparse allowances stay reserved even when the
-/// long sparse device path is not taken (host attention may still need the allowance, and
-/// releasing it in `reserved_left` would re-permit unaccounted allocations). Only the bytes a
-/// device path actually allocates are reported as `consumed`: the K/V caches, plus the device
+/// this path's rows. The long sparse path keeps its reachable sparse allowances (device
+/// `sparse_work` plus the chunk/backend-aligned `host_sparse`); a dense-fallback or non-long path
+/// drops both `sparse_work` and `host_sparse` because the host GPU sparse gate requires the
+/// admitted device sparse workspace and dense/None plans run attention on the CPU. Only the bytes
+/// a device path actually allocates are reported as `consumed`: the K/V caches, plus the device
 /// sparse workspace for the long sparse path.
 fn planned_device_path(cfg: &NemoConfig, breakdown: &ReserveBreakdown, rows: usize, device_sparse: bool) -> (usize, usize) {
     let kv = kv_cache_bytes(cfg, rows);
-    let reserve = breakdown.total.saturating_sub(breakdown.device_kv).saturating_add(kv);
+    let mut reserve = breakdown.total.saturating_sub(breakdown.device_kv).saturating_add(kv);
     let consumed = kv.saturating_add(if device_sparse { breakdown.sparse_work } else { 0 });
+    if !device_sparse {
+        // Dense fallback (and no-long-path plans) cannot reach the host GPU sparse branch on
+        // Vulkan/HIP because it requires the admitted device sparse workspace; drop both
+        // sparse allowances from the path reserve instead of keeping dead headroom.
+        reserve = reserve.saturating_sub(breakdown.sparse_work).saturating_sub(breakdown.host_sparse);
+    }
     (reserve, consumed)
 }
 
@@ -350,6 +403,16 @@ pub fn reserve_bytes(cfg: &NemoConfig, chunk: usize) -> usize {
     reserve_breakdown(cfg, &ReserveOptions::from_env(chunk)).total
 }
 
+/// Device-only (VRAM) portion of the reserve for the configured model and chunk, used as the
+/// non-unified `capped_budget` reserve so host-only K/V, sparse caches and desktop headroom do
+/// not zero or shrink a discrete card's weight budget. Unified budgets still deduct the full
+/// reserve (`reserve_bytes`). Approximations: `prefill_buffers`, `staging` and the 2 GiB draft
+/// allowance are counted on the device side; host GDN state, mapping padding, copy-on-write and
+/// safety headroom are excluded.
+pub fn device_reserve_bytes(cfg: &NemoConfig, chunk: usize) -> usize {
+    reserve_breakdown(cfg, &ReserveOptions::from_env(chunk)).device_only
+}
+
 /// The target model's metadata shape, used by `deepseek::mat::reserve_for("nemochonk", ...)` when
 /// only `--ctx` and the chunk are available before a GGUF is parsed.
 pub fn target_config(n_ctx: usize) -> NemoConfig {
@@ -371,6 +434,12 @@ pub fn target_config(n_ctx: usize) -> NemoConfig {
 /// `deepseek::mat::reserve_for` string API before the GGUF is parsed).
 pub fn reserve_for_ctx(ctx: usize, chunk: usize) -> usize {
     reserve_breakdown(&target_config(ctx), &ReserveOptions::from_env(chunk)).total
+}
+
+/// Target-shape device-only reserve, matching `reserve_for_ctx` when only `--ctx` and the chunk
+/// are available before GGUF parsing.
+pub fn device_reserve_for_ctx(ctx: usize, chunk: usize) -> usize {
+    reserve_breakdown(&target_config(ctx), &ReserveOptions::from_env(chunk)).device_only
 }
 
 /// Byte budget for zero-copy imports: live available minus the reserve, capped by an explicit MiB
@@ -751,14 +820,21 @@ mod tests {
         assert!(b.prefill_scratch > a.prefill_scratch && b.prefill_buffers > a.prefill_buffers, "chunk terms must grow");
         for (name, term) in [
             ("device_kv", a.device_kv), ("host_kv", a.host_kv), ("host_kv_growth", a.host_kv_growth), ("gdn_state", a.gdn_state), ("verify_snap", a.verify_snap),
-            ("sparse_work", a.sparse_work), ("host_sparse", a.host_sparse), ("prefill_scratch", a.prefill_scratch), ("prefill_buffers", a.prefill_buffers),
+            ("sparse_work", a.sparse_work), ("prefill_scratch", a.prefill_scratch), ("prefill_buffers", a.prefill_buffers),
             ("device_scratch", a.device_scratch), ("logits_head", a.logits_head), ("staging", a.staging), ("draft", a.draft),
             ("mapping_padding", a.mapping_padding), ("cow_pages", a.cow_pages), ("safety_headroom", a.safety_headroom),
         ] {
             assert!(term > 0, "{name} must be a positive reserve term");
         }
+        assert_eq!(a.host_sparse, 0, "chunk <= 1024 Vulkan does not charge host sparse");
         assert_eq!(a.total, a.device_kv + a.host_kv + a.host_kv_growth + a.gdn_state + a.verify_snap + a.sparse_work + a.host_sparse + a.prefill_scratch
             + a.prefill_buffers + a.device_scratch + a.logits_head + a.staging + a.draft + a.mapping_padding + a.cow_pages + a.safety_headroom);
+        assert!(a.device_only > 0 && a.device_only < a.total, "device split excludes host-only terms");
+        // Host-only terms are excluded from the device split: host K/V + growth + host sparse +
+        // mapping padding + copy-on-write + safety headroom + the host GDN state portion.
+        let host_terms_at_least = a.host_kv + a.host_kv_growth + a.host_sparse + a.mapping_padding + a.cow_pages + a.safety_headroom;
+        assert!(a.total - a.device_only >= host_terms_at_least, "device split must exclude all host-only terms");
+        assert!(a.total - a.device_only > host_terms_at_least, "gdn host portion is also excluded from device_only");
 
         // 180k configured context: f32 device and host caches are both reserved, with GDN/verify/prefill/draft terms on top.
         let half = reserve_breakdown(&target_config(90_000), &ReserveOptions::default());
@@ -767,13 +843,10 @@ mod tests {
         let width = (2 * 256 + 128) * 4 * 8; // one f32 copy across eight attention layers
         assert_eq!(full.device_kv, 180_000 * width);
         assert_eq!(full.host_kv, 180_000 * width);
-        // Host sparse caches are charged for every attention layer in the long sparse window:
-        // capacity rounds (n + 128) up to a 16,384-row boundary at 180k, ~440 MiB/layer.
-        let cap = (180_000 + 128usize).next_multiple_of(16_384);
-        assert_eq!(full.host_sparse, 8 * cap * 640 * 4);
-        assert_eq!(half.host_sparse, 8 * (90_000 + 128usize).next_multiple_of(16_384) * 640 * 4);
-        assert!(full.host_sparse > 3 * GIB && full.host_sparse < 4 * GIB);
-        // Below the indexer top-k and beyond the supported sparse window no host sparse cache can be admitted.
+        // Host sparse caches are charged only when host GPU sparse can run: Vulkan chunks >1024
+        // (default chunk 1024 runs the device attention path); n_ctx 1M is outside the window.
+        assert_eq!(full.host_sparse, 0);
+        assert_eq!(half.host_sparse, 0);
         assert_eq!(reserve_breakdown(&target_config(2048), &ReserveOptions::default()).host_sparse, 0);
         assert_eq!(reserve_breakdown(&target_config(1_048_576), &ReserveOptions::default()).host_sparse, 0);
         assert!(full.total > full.device_kv + full.host_kv + 5 * GIB, "new terms sit on top of the old KV + 5 GiB + staging reserve");
@@ -828,11 +901,15 @@ mod tests {
         let capped = reserve_breakdown(&target_config(DEVICE_SPARSE_MAX_CTX), &ReserveOptions::default());
         assert_eq!(full.host_kv, capped.host_kv);
         assert_eq!(full.host_kv_growth, capped.host_kv_growth);
-        // Beyond the sparse window the device cache is dense, host sparse is gated off, and the
-        // over-limit sparse allowance applies; at the 262,144 boundary the long sparse window is charged.
-        assert!(capped.host_sparse > 4 * GIB && full.host_sparse == 0);
+        // Beyond the sparse window the device cache is dense, host sparse and sparse workspace are
+        // gated off; at the 262,144 boundary the long sparse window still charges the (default
+        // chunk <= 1024) device sparse workspace but not host sparse.
+        assert_eq!(capped.host_sparse, 0);
+        assert_eq!(full.host_sparse, 0);
+        assert_eq!(capped.sparse_work, SPARSE_WORK);
+        assert_eq!(full.sparse_work, 0);
         assert_eq!(full.total,
-            capped.total - capped.device_kv - capped.host_sparse + full.device_kv + HOST_SPARSE_MAX);
+            capped.total - capped.device_kv - capped.sparse_work + full.device_kv);
         // Host K/V reserve is monotonic in context up to the cap and follows the enforced row limit.
         let a = reserve_breakdown(&target_config(2048), &ReserveOptions::default());
         let b = reserve_breakdown(&target_config(180_000), &ReserveOptions::default());
@@ -976,9 +1053,49 @@ mod tests {
     }
 
     #[test]
+    fn host_sparse_and_sparse_work_reserves_match_reachability() {
+        let cfg = target_config(180_000);
+        // Vulkan/HIP chunks 512 and 1024 run device attention (long sparse path when admitted),
+        // so no ~3.44 GiB host sparse cache reserve is charged; the 72 MiB device sparse
+        // workspace is charged in the long sparse window.
+        for chunk in [512, 1024] {
+            let b = breakdown_chunk(&cfg, chunk, false);
+            assert_eq!(b.host_sparse, 0, "chunk {chunk} must not charge host sparse");
+            assert_eq!(b.sparse_work, SPARSE_WORK, "chunk {chunk} reserves the device sparse workspace");
+        }
+        // Chunks > 1024 can reach host attention with a chunk <= 1024 (tail chunks) and keep the
+        // Vulkan host sparse allowance: ~3.44 GiB at 180k.
+        let big = breakdown_chunk(&cfg, 2048, false);
+        let cap = (180_000 + 128usize).next_multiple_of(16_384);
+        assert_eq!(big.host_sparse, 8 * cap * 640 * 4);
+        assert!(big.host_sparse > 3 * GIB && big.host_sparse < 4 * GIB);
+        assert_eq!(big.sparse_work, SPARSE_WORK);
+        // CUDA never builds ndev and keeps its host nemo_sparse path (32,768-key cap) at any chunk.
+        let cuda = breakdown_chunk(&cfg, 1024, true);
+        assert_eq!(cuda.host_sparse, 8 * CUDA_HOST_SPARSE_MAX_CTX * 640 * 4);
+        assert!(cuda.host_sparse < big.host_sparse);
+        assert!(breakdown_chunk(&cfg, 2048, true).host_sparse == cuda.host_sparse, "CUDA allowance is capped at 32,768 rows");
+        // n_ctx past the sparse window: neither device sparse workspace nor host sparse is admitted.
+        for chunk in [512, 1024, 2048] {
+            for cuda_backend in [false, true] {
+                let b = breakdown_chunk(&target_config(1_048_576), chunk, cuda_backend);
+                assert_eq!(b.sparse_work, 0, "n_ctx 1M/chunk {chunk}/cuda {cuda_backend} sparse_work must be 0");
+                assert_eq!(b.host_sparse, 0, "n_ctx 1M/chunk {chunk}/cuda {cuda_backend} host_sparse must be 0");
+            }
+        }
+    }
+
+    fn breakdown_chunk(cfg: &NemoConfig, chunk: usize, cuda_backend: bool) -> ReserveBreakdown {
+        reserve_breakdown(cfg, &ReserveOptions { chunk, cuda_backend, ..ReserveOptions::default() })
+    }
+
+    #[test]
     fn device_path_falls_back_to_dense_when_long_sparse_is_refused() {
         let cfg = target_config(180_000);
-        let breakdown = reserve_breakdown(&cfg, &ReserveOptions::default());
+        // chunk 2048 keeps both the device sparse workspace and the Vulkan host sparse allowance
+        // in the breakdown, so the dense-fallback path reserve can be checked for both removals.
+        let breakdown = breakdown_chunk(&cfg, 2048, false);
+        assert!(breakdown.sparse_work > 0 && breakdown.host_sparse > 0);
         let width_bytes = (2 * 256 + 128) * 4 * 8; // f32 rows across attention layers
         let long_kv = 180_000 * width_bytes;
         let dense_kv = DENSE_KV_ROWS * width_bytes;
@@ -989,9 +1106,12 @@ mod tests {
         assert_eq!(long.reserve, breakdown.total);
         assert_eq!(long.consumed, long_kv + breakdown.sparse_work);
         assert_eq!(long.reserve - long.consumed, breakdown.total - long_kv - breakdown.sparse_work);
+        assert!(breakdown.host_sparse > 0, "long path keeps the reachable host sparse allowance");
 
-        // Long path refused, dense fallback admitted: shrinks K/V but keeps sparse/host-sparse
-        // allowances reserved (only the actually allocated dense K/V is consumed).
+        // Long path refused, dense fallback admitted: shrinks K/V and drops the unreachable
+        // sparse/host-sparse allowances from the path reserve (the dense fallback has no
+        // device sparse workspace, so the host GPU sparse gate cannot run).
+        let dense_reserve = breakdown.total - long_kv + dense_kv - breakdown.sparse_work - breakdown.host_sparse;
         let mut calls = 0;
         let dense = plan_device_path(&cfg, &breakdown, true, |reserve| {
             calls += 1;
@@ -999,16 +1119,16 @@ mod tests {
                 assert_eq!(reserve, breakdown.total);
                 Err(AdmissionFailure::PressureSome(6.0))
             } else {
-                assert_eq!(reserve, breakdown.total - long_kv + dense_kv);
+                assert_eq!(reserve, dense_reserve);
                 Ok(())
             }
         }).unwrap();
         assert!(dense.dense_fallback && !dense.device_sparse && dense.rows == DENSE_KV_ROWS);
         assert_eq!(dense.consumed, dense_kv);
-        assert_eq!(dense.reserve, breakdown.total - long_kv + dense_kv);
-        assert_eq!(dense.reserve - dense.consumed, breakdown.total - long_kv,
-            "sparse_work and host_sparse stay reserved in reserved_left");
-        assert!(dense.reserve - dense.consumed >= breakdown.sparse_work + breakdown.host_sparse);
+        assert_eq!(dense.reserve, dense_reserve);
+        assert_eq!(dense.reserve - dense.consumed, breakdown.total - long_kv - breakdown.sparse_work - breakdown.host_sparse,
+            "unused sparse_work and host_sparse are excluded from the dense-fallback reserved_left");
+        assert!(dense.reserve - dense.consumed < breakdown.total - long_kv);
         assert!(dense.reserve < long.reserve);
 
         // Both paths refused: caller must fall back to the host path rather than allocate.
@@ -1026,32 +1146,34 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(dense_calls, 1);
-        assert_eq!(seen, breakdown.total - long_kv + dense_kv);
+        assert_eq!(seen, dense_reserve);
         assert_eq!(dense_only.rows, DENSE_KV_ROWS);
         assert!(!dense_only.dense_fallback && !dense_only.device_sparse);
         assert_eq!(dense_only.consumed, dense_kv);
 
-        // Trained context beyond the sparse window already plans the dense device path; sparse
-        // and over-window allowances stay reserved and only the dense K/V is consumed.
+        // Trained context beyond the sparse window already plans the dense device path with no
+        // sparse allowances charged or consumed.
         let trained = target_config(1_048_576);
         let trained_breakdown = reserve_breakdown(&trained, &ReserveOptions::default());
+        assert_eq!(trained_breakdown.sparse_work, 0);
+        assert_eq!(trained_breakdown.host_sparse, 0);
         let dense_trained = plan_device_path(&trained, &trained_breakdown, false, |_| Ok(())).unwrap();
         assert_eq!(dense_trained.rows, DENSE_KV_ROWS);
         assert_eq!(dense_trained.reserve, trained_breakdown.total);
         assert_eq!(dense_trained.consumed, trained_breakdown.device_kv);
         assert_eq!(dense_trained.reserve - dense_trained.consumed,
             trained_breakdown.total - dense_kv);
-        assert!(dense_trained.reserve - dense_trained.consumed >= trained_breakdown.sparse_work);
 
         // n_ctx > DEVICE_SPARSE_MAX_CTX with the long path requested (callers guard this) still
-        // only consumes the dense K/V; sparse/host allowances remain reserved.
+        // only consumes the dense K/V; no sparse allowance is charged for it.
         let over = target_config(300_000);
         let over_breakdown = reserve_breakdown(&over, &ReserveOptions::default());
+        assert_eq!(over_breakdown.sparse_work, 0);
+        assert_eq!(over_breakdown.host_sparse, 0);
         let dense_over = plan_device_path(&over, &over_breakdown, false, |_| Ok(())).unwrap();
         assert_eq!(dense_over.rows, DENSE_KV_ROWS);
         assert_eq!(dense_over.consumed, over_breakdown.device_kv);
         assert_eq!(dense_over.reserve - dense_over.consumed, over_breakdown.total - dense_kv);
-        assert!(dense_over.reserve - dense_over.consumed >= over_breakdown.sparse_work);
 
         // Non-sparse contexts pay neither sparse allowance.
         let short = target_config(1024);
@@ -1070,6 +1192,8 @@ mod tests {
         assert_eq!(r, exact);
         // The fallback covers the old KV + 5 GiB + staging formula plus the new state/scratch/draft/pressure terms.
         assert!(r > 180_000 * (2 * 256 + 128) * 4 * 8 + 5 * GIB);
+        let d = device_reserve_for_ctx(180_000, 512);
+        assert!(d > 0 && d < r, "device-only target reserve is a host-excluded subset of the full reserve");
     }
 
     #[test]

@@ -376,6 +376,10 @@ pub(crate) mod dev {
     /// VRAM each device keeps free beyond the weight budget and the margin for the buffers the budget does not cover
     /// (K/V, state, prompt scratch; in bytes). One value for every device; 0 until the architecture's entry sets one.
     static RESERVE: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
+    /// Optional device-only split for `RESERVE`: used for non-unified (discrete) budgets so host-only reserve terms
+    /// (host K/V/growth, host sparse caches, page-table safety headroom) do not shrink VRAM. `None` keeps the legacy
+    /// single-reserve behavior of other architectures; unified budgets always use the full `RESERVE`.
+    static RESERVE_DEVICE: LazyLock<Mutex<Option<usize>>> = LazyLock::new(|| Mutex::new(None));
     /// Whether `DEV` is open: None before the first `get` and after `free`.
     static OPEN: Mutex<Option<bool>> = Mutex::new(None);
     pub fn get() -> Option<&'static Mutex<Dev>> {
@@ -407,16 +411,34 @@ pub(crate) mod dev {
     fn margin_of(i: usize) -> usize { MARGIN.lock().unwrap().get(i).copied().unwrap_or(0) }
     /// The reserve every device leaves free beyond the margin, 0 when none was set.
     fn reserve() -> usize { *RESERVE.lock().unwrap() }
+    /// Device-only reserve split, None when no architecture set one (legacy full-reserve behavior).
+    fn reserve_device_split() -> Option<usize> { *RESERVE_DEVICE.lock().unwrap() }
     /// The largest of the margins: what a buffer allocated after the weights (the expert pool) leaves free on GPU 0.
     pub fn max_margin() -> usize { MARGIN.lock().unwrap().iter().copied().max().unwrap_or(0) }
     /// Keep `bytes` free on every device beyond the weight budget and the margin, for the buffers allocated after the
     /// budget fills (K/V, state, prompt scratch). Set before the GPUs open, by the architecture's entry; 0 (the
-    /// default) leaves the budget as the fraction alone sizes it.
-    pub fn set_reserve(bytes: usize) { *RESERVE.lock().unwrap() = bytes; }
+    /// default) leaves the budget as the fraction alone sizes it. Clears any device-only split (legacy behavior).
+    pub fn set_reserve(bytes: usize) {
+        *RESERVE.lock().unwrap() = bytes;
+        *RESERVE_DEVICE.lock().unwrap() = None;
+    }
+    /// Like `set_reserve`, with a separate device-only reserve for non-unified (discrete) budgets. Unified budgets
+    /// still deduct the full `bytes`; discrete budgets deduct `device_only` (host K/V, host sparse caches and host
+    /// safety headroom are not VRAM allocations).
+    pub fn set_reserve_split(bytes: usize, device_only: usize) {
+        *RESERVE.lock().unwrap() = bytes;
+        *RESERVE_DEVICE.lock().unwrap() = Some(device_only);
+    }
     /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin + reserve`
     /// bytes stay free for everything allocated after the weights.
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
         budget.min(free.saturating_sub(margin).saturating_sub(reserve))
+    }
+    /// Reserve deducted from a part's budget: unified memory uses the full reserve (the shared heap is bounded by
+    /// full host+device terms), non-unified VRAM uses the device-only split when the architecture set one, and
+    /// otherwise falls back to the legacy full reserve.
+    fn budget_reserve(unified: bool, full_reserve: usize, device_only: Option<usize>) -> usize {
+        if unified { full_reserve } else { device_only.unwrap_or(full_reserve) }
     }
     /// Unified-memory cap for `capped_budget`: the shared heap is still bounded by the driver's free
     /// figure and the live Linux `MemAvailable` snapshot. Without telemetry the driver figure stands
@@ -435,6 +457,7 @@ pub(crate) mod dev {
         // A load that never sets one (before the architecture is known) keeps the other families' old budget.
         MARGIN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *RESERVE.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *RESERVE_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     /// The share of `free` bytes of VRAM that `STRATA_DS_GPU_FRACTION` gives to the weights: one value, or
     /// `small,large` with `small` for a card that has less than 8 GB free.
@@ -1122,7 +1145,7 @@ pub(crate) mod dev {
         let new_host_kv = crate::nemochonk::memory::DEVICE_SPARSE_MAX_CTX * width;
         let old_reserve = reserve - new_host_kv - crate::nemochonk::memory::DEVICE_SPARSE_MAX_CTX * 256 * 4
             + old_host_kv + 1_048_576 * 256 * 4;
-        assert!(old_reserve > 29 * (1 << 30));
+        assert!(old_reserve > 28 * (1 << 30), "old 1M accounting reserve {} MiB", old_reserve / mib);
         assert_eq!(capped_budget(6 << 30, 20 << 30, 0, old_reserve), 0, "old accounting zeroed the discrete budget");
     }
     /// Gemma 4, Kolibri and Raon have a measured reserve that grows with `--ctx` and the chunk; the architectures
@@ -1156,6 +1179,40 @@ pub(crate) mod dev {
         super::dev_set_reserve(0);
         assert_eq!(reserve(), 0);
     }
+    #[test]
+    fn reserve_split_uses_device_only_for_discrete_and_full_for_unified_and_legacy() {
+        let mib = 1usize << 20;
+        let gib = 1usize << 30;
+        let cfg = crate::nemochonk::memory::target_config(180_000);
+        let breakdown = crate::nemochonk::memory::reserve_breakdown(
+            &cfg, &crate::nemochonk::memory::ReserveOptions { chunk: 1024, ..crate::nemochonk::memory::ReserveOptions::default() });
+        let (full, device) = (breakdown.total, breakdown.device_only);
+        assert!(device > 0 && device < full, "device-only reserve must be a strict host-excluded subset: {device} vs {full}");
+        // A 16 GiB-free discrete card with ctx=180k keeps a positive 6 GiB explicit budget under
+        // the device-only reserve instead of being cut down by host K/V, host sparse caches, page
+        // tables and desktop headroom.
+        assert_eq!(capped_budget(6 * gib, 16 * gib, 0, device), 6 * gib,
+            "device-only reserve {} MiB must leave 6 GiB on a 16 GiB-free card", device / mib);
+        assert!(capped_budget(6 * gib, 16 * gib, 0, full) < 6 * gib,
+            "full reserve includes host RAM terms and must cap the VRAM budget more tightly");
+        // Unified budgets keep deducting the full reserve from the heap/driver/live cap.
+        assert_eq!(budget_reserve(true, full, Some(device)), full);
+        assert_eq!(budget_reserve(false, full, Some(device)), device);
+        // Other architectures (no split set) keep the legacy single-reserve behavior.
+        assert_eq!(budget_reserve(false, full, None), full);
+        assert_eq!(budget_reserve(true, full, None), full);
+        // The global setter reaches the split, and `dev_set_reserve` clears it back to legacy.
+        set_reserve_split(full, device);
+        assert_eq!(reserve(), full);
+        assert_eq!(budget_reserve(false, reserve(), reserve_device_split()), device);
+        set_reserve(8 * gib);
+        assert_eq!(reserve(), 8 * gib);
+        assert_eq!(budget_reserve(false, reserve(), reserve_device_split()), 8 * gib, "legacy split unset falls back to full reserve");
+        set_reserve(0);
+        assert_eq!(reserve(), 0);
+        assert_eq!(budget_reserve(false, reserve(), reserve_device_split()), 0);
+    }
+
     #[test]
     fn heap_upload_keeps_host_bytes_when_the_model_exceeds_ram() {
         // A load-time repack lives on the heap; the CPU paths read it after the upload. With `fits_ram` false, `cold`
@@ -1577,12 +1634,13 @@ pub(crate) mod dev {
             // must not bypass available RAM. Cap by the live MemAvailable snapshot (or the driver's
             // free figure when telemetry is unavailable / outside Linux), then deduct margin+reserve.
             let cap = if unified { unified_budget_cap(heap_total, f, live_available) } else { f };
-            let budget = capped_budget(budget, cap, margin_of(i), reserve());
+            let resv = budget_reserve(unified, reserve(), reserve_device_split());
+            let budget = capped_budget(budget, cap, margin_of(i), resv);
             let explicit_requested = gb.map_or(0usize, |g| (g * 1e9) as usize);
             let clamped_explicit = gb.is_some() && unified && explicit_requested > budget;
             let device = ids[i];
             crate::say!("GPU {device}: {:.0} MiB free, weight budget {:.0} MiB (margin {:.0}, reserve {:.0})",
-                f as f64 / 1048576.0, budget as f64 / 1048576.0, margin_of(i) as f64 / 1048576.0, reserve() as f64 / 1048576.0);
+                f as f64 / 1048576.0, budget as f64 / 1048576.0, margin_of(i) as f64 / 1048576.0, resv as f64 / 1048576.0);
             if clamped_explicit {
                 crate::say!("GPU {device}: explicit weight budget clamped to {:.0} MiB by available memory and reserve", budget as f64 / 1048576.0);
             }
@@ -5257,6 +5315,9 @@ pub fn dev_margin() -> usize { dev::max_margin() }
 /// allocated after the budget fills (K/V, state, prompt scratch). Set before the GPUs open; 0 (the default) leaves
 /// the budget as the fraction alone sizes it.
 pub fn dev_set_reserve(bytes: usize) { dev::set_reserve(bytes) }
+/// `dev::set_reserve_split`: full reserve for unified memory and the device-only reserve for non-unified (discrete)
+/// VRAM budgets, for architectures whose reserve includes host-only terms (NemoChonk).
+pub fn dev_set_reserve_split(full: usize, device_only: usize) { dev::set_reserve_split(full, device_only) }
 /// The reserve an architecture needs from `--ctx` and its prefill chunk, in bytes: the buffers that the weight budget
 /// does not cover (K/V, state, prompt scratch), as a `fixed + per_chunk_token * chunk + per_ctx_token * ctx` form.
 /// Gemma 4, Kolibri and Raon have measured constants; the others return 0 until a model is at hand to measure on.

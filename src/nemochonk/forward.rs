@@ -186,6 +186,14 @@ pub struct NemoModel<'a> {
     admission: std::cell::RefCell<memory::AdmissionTracker>,
     /// Bytes pinned/imported into the device address space by `STRATA_MAP_EXPERTS=1` at load.
     pinned_host_bytes: usize,
+    /// Whether the reserve charged the host GPU sparse (`nemo_sparse`) allowance for this
+    /// model's chunk/backend; the host attention GPU sparse branch requires it so an uncharged
+    /// allowance can never be allocated unaccounted.
+    host_sparse_reserved: bool,
+    /// Whether the reserve's host-sparse allowance used the CUDA formula (32,768-key cap)
+    /// instead of the Vulkan formula (262,144-key cap). The gate only allows the matching
+    /// runtime backend so a backend/env mismatch falls back to CPU rather than under-reserving.
+    reserve_cuda_hint: bool,
     /// Page ranges imported by `STRATA_MAP_EXPERTS=1`: (start, len), unpinned/unregistered on drop.
     imported_host_ranges: Vec<(usize, usize)>,
     /// The K/V and indexer caches are current on the device (rows `0..dev_rows`) instead of in `kv`.
@@ -684,11 +692,20 @@ impl Drop for NemoModel<'_> {
 }
 
 /// Decision gate for the host `attention()` GPU sparse branch: it may allocate a device
-/// `NemoSparse` cache per layer, so it is allowed only when `build_ndev` admitted the long
-/// sparse device path (its `sparse_work` workspace exists). Dense-fallback and `None` plans run
-/// attention on the CPU with no unaccounted GPU allocations.
+/// `NemoSparse` cache per layer, so it is allowed only when:
+/// - the reserve charged the host sparse allowance (`host_sparse_reserved`), and
+/// - either `build_ndev` admitted the long sparse device path (`ndev_present` and
+///   `device_sparse_admitted`, i.e. `ndev.sparse_work` exists) or there is no `ndev` and the
+///   runtime backend is CUDA (`cuda_backend`; CUDA never builds `ndev` and preserves its host
+///   `nemo_sparse` path up to 32,768 keys).
+/// Dense-fallback and `None` Vulkan/HIP plans run attention on the CPU with no unaccounted GPU
+/// allocations. `sel_on`, `fast`, `!force_host` (reference host comparison), `!dumping`, exact
+/// shape and `STRATA_NEMO_NOGPUATT` remain required.
 fn host_attention_gpu_sparse_ready(
+    host_sparse_reserved: bool,
+    ndev_present: bool,
     device_sparse_admitted: bool,
+    cuda_backend: bool,
     sel_on: bool,
     fast: bool,
     force_host: bool,
@@ -696,7 +713,16 @@ fn host_attention_gpu_sparse_ready(
     shape_ok: bool,
     disabled: bool,
 ) -> bool {
-    device_sparse_admitted && sel_on && fast && !force_host && !dumping && shape_ok && !disabled
+    let allowance = host_sparse_reserved && if ndev_present { device_sparse_admitted } else { cuda_backend };
+    allowance && sel_on && fast && !force_host && !dumping && shape_ok && !disabled
+}
+
+/// Whether the already-open device path is CUDA. Avoids opening a device on CPU-only runs.
+fn open_cuda_backend() -> bool {
+    if !crate::deepseek::mat::dev::is_open() { return false; }
+    crate::deepseek::mat::dev::get().is_some_and(|d| {
+        d.lock().unwrap_or_else(|e| e.into_inner()).info().0 == "cuda"
+    })
 }
 
 impl<'a> NemoModel<'a> {
@@ -708,8 +734,13 @@ impl<'a> NemoModel<'a> {
         // K/V/state/scratch/draft room.
         let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
             .filter(|n| (1..=(1 << 20)).contains(n)).unwrap_or(memory::DEFAULT_CHUNK);
-        let reserve = memory::reserve_bytes(&cfg, chunk);
-        crate::deepseek::mat::dev_set_reserve(reserve);
+        let reserve_opts = memory::ReserveOptions::from_env(chunk);
+        let breakdown = memory::reserve_breakdown(&cfg, &reserve_opts);
+        let reserve = breakdown.total;
+        let host_sparse_reserved = breakdown.host_sparse > 0;
+        // Non-unified (discrete) budgets leave only the device-side reserve free; unified budgets
+        // still deduct the full host+device reserve.
+        crate::deepseek::mat::dev_set_reserve_split(reserve, breakdown.device_only);
         let mut pinned_host_bytes = 0usize;
         let mut imported_host_ranges: Vec<(usize, usize)> = Vec::new();
         // Unified memory (Vulkan iGPU, VK_EXT_external_memory_host): import the expert page ranges once and let every
@@ -828,6 +859,8 @@ impl<'a> NemoModel<'a> {
             reserved_left: reserve,
             admission: std::cell::RefCell::new(memory::AdmissionTracker::from_env()),
             pinned_host_bytes,
+            host_sparse_reserved,
+            reserve_cuda_hint: reserve_opts.cuda_backend,
             imported_host_ranges,
             kv_dev: false,
             dev_rows: 0,
@@ -1245,6 +1278,12 @@ impl<'a> NemoModel<'a> {
         })
     }
 
+    /// Supported prompt context bound for this model: the configured context capped at the
+    /// accounted host K/V row limit (`memory::host_kv_rows`). Callers validating prompt or
+    /// conversation length must use this instead of `cfg.n_ctx`, which may report the trained
+    /// 1,048,576 context when `--ctx` is omitted while the host cache is capped at 262,144 rows.
+    pub fn ctx_limit(&self) -> usize { memory::host_kv_rows(&self.cfg) }
+
     pub fn prefill_with_taps(
         &mut self,
         toks: &[u32],
@@ -1252,13 +1291,15 @@ impl<'a> NemoModel<'a> {
         mut on_taps: impl FnMut(&crate::deepseek::mat::dev::Dev, u64, usize) -> anyhow::Result<()>,
     ) -> anyhow::Result<Vec<f32>> {
         use crate::deepseek::mat::dev;
-        self.open_gdev();
-        anyhow::ensure!(!self.gdev.is_empty() && self.ndev.is_some(),
-            "nemochonk: GPU device path required for prefill_with_taps (recurrent device state or all-device attention path unavailable)");
+        // Reject an over-context prompt before opening the device path: `open_gdev` allocates
+        // recurrent, K/V and sparse device buffers that are unnecessary for an invalid request.
         anyhow::ensure!(self.toks.len().saturating_add(toks.len()) <= memory::host_kv_rows(&self.cfg)
             && self.toks.len().saturating_add(toks.len()) <= self.cfg.n_ctx,
             "nemochonk: prefill_with_taps exceeds supported context ({} + {} tokens; host K/V limit {}, configured n_ctx {})",
             self.toks.len(), toks.len(), memory::host_kv_rows(&self.cfg), self.cfg.n_ctx);
+        self.open_gdev();
+        anyhow::ensure!(!self.gdev.is_empty() && self.ndev.is_some(),
+            "nemochonk: GPU device path required for prefill_with_taps (recurrent device state or all-device attention path unavailable)");
         let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).min(1024).max(1);
         let n = self.cfg.n_embd;
         let n_taps = tap_layers.len();
@@ -2515,11 +2556,19 @@ impl<'a> NemoModel<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
         let t_core = std::time::Instant::now();
+        let ndev_present = self.ndev.is_some();
         let device_sparse_admitted = self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some());
         let device_kv_admitted = self.ndev.as_ref().is_some_and(|nd| nd.layers.get(il).is_some_and(|l| l.kv.is_some()));
         let gpu_attn_disabled = std::env::var_os("STRATA_NEMO_NOGPUATT").is_some();
         let shape_ok = (ih, id, cfg.idx_top_k, nh, hd) == (4, 128, 2048, 16, 256);
-        if host_attention_gpu_sparse_ready(device_sparse_admitted, sel_on, fast(), self.force_host, self.dumping(), shape_ok, gpu_attn_disabled)
+        let cuda_backend = !ndev_present && open_cuda_backend();
+        // The reserve must match the runtime backend's host-sparse formula: Vulkan/HIP long
+        // device paths use the 262,144-row allowance (charged for chunks > 1024); CUDA uses the
+        // 32,768-row allowance when opts.cuda_backend was set.
+        let host_sparse_allowance = self.host_sparse_reserved
+            && if ndev_present { !self.reserve_cuda_hint } else { self.reserve_cuda_hint };
+        if host_attention_gpu_sparse_ready(host_sparse_allowance, ndev_present, device_sparse_admitted, cuda_backend,
+                sel_on, fast(), self.force_host, self.dumping(), shape_ok, gpu_attn_disabled)
             && let Some(d) = crate::deepseek::mat::dev::get()
         {
             // Release the device lock before projecting the attention output.
@@ -2578,7 +2627,7 @@ impl<'a> NemoModel<'a> {
             self.tr("indexer_top_k", il as i32, &rows.iter().map(|&x| f32::from_bits(x as u32)).collect::<Vec<_>>());
         }
         let mut att = vec![0f32; nt * nh * hd];
-        if !sel_on && !self.dumping() && !gpu_attn_disabled && device_kv_admitted
+        if !sel_on && !self.dumping() && !self.force_host && !gpu_attn_disabled && device_kv_admitted
             && let Some(d) = crate::deepseek::mat::dev::get()
         {
             let got = { let d = d.lock().unwrap(); d.nemo_attn_chunk(&qp, &kv.k, &kv.v, p0, nt, nh, hd, scale) };
@@ -3115,16 +3164,26 @@ mod tests {
     #[test]
     fn host_attention_gpu_sparse_requires_admitted_device_sparse_path() {
         let ready = host_attention_gpu_sparse_ready;
-        assert!(ready(true, true, true, false, false, true, false));
-        // Dense fallback or build_ndev returning None has no sparse workspace: must use CPU.
-        assert!(!ready(false, true, true, false, false, true, false));
+        // Signature: (reserved, ndev_present, device_sparse, cuda, sel_on, fast, force_host, dumping, shape_ok, disabled)
+        // Vulkan long sparse device path admitted with a matching host-sparse allowance.
+        assert!(ready(true, true, true, false, true, true, false, false, true, false));
+        // Vulkan dense fallback (no sparse_work) or build_ndev returning None: must use CPU.
+        assert!(!ready(true, true, false, false, true, true, false, false, true, false));
+        assert!(!ready(true, false, false, false, true, true, false, false, true, false));
+        // CUDA has no ndev and keeps its host nemo_sparse path when the CUDA allowance was reserved.
+        assert!(ready(true, false, false, true, true, true, false, false, true, false));
+        assert!(!ready(false, true, true, true, true, true, false, false, true, false),
+            "CUDA host sparse requires the reserved allowance");
+        assert!(!ready(false, false, false, true, true, true, false, false, true, false));
+        // force_host disables both reference-host and Vulkan device-sparse cases.
+        assert!(!ready(true, true, true, false, true, true, true, false, true, false), "reference host run");
+        assert!(!ready(true, false, false, true, true, true, true, false, true, false), "reference host run on CUDA");
         // Every other gate still disables the GPU sparse branch.
-        assert!(!ready(true, false, true, false, false, true, false), "indexer off");
-        assert!(!ready(true, true, false, false, false, true, false), "fast off");
-        assert!(!ready(true, true, true, true, false, true, false), "reference host run");
-        assert!(!ready(true, true, true, false, true, true, false), "dumping");
-        assert!(!ready(true, true, true, false, false, false, false), "shape mismatch");
-        assert!(!ready(true, true, true, false, false, true, true), "NOGPUATT");
+        assert!(!ready(true, true, true, false, false, true, false, false, true, false), "indexer off");
+        assert!(!ready(true, true, true, false, true, false, false, false, true, false), "fast off");
+        assert!(!ready(true, true, true, false, true, true, false, true, true, false), "dumping");
+        assert!(!ready(true, true, true, false, true, true, false, false, false, false), "shape mismatch");
+        assert!(!ready(true, true, true, false, true, true, false, false, true, true), "NOGPUATT");
     }
 
     #[test]

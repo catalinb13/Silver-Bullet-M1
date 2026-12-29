@@ -709,12 +709,18 @@ fn spec_decode(
     Ok((out, eof, (tot_draft, tot_acc)))
 }
 
+/// Supported prompt limit used by `generate`, `chat` and `serve`: the configured context
+/// capped at the accounted host K/V row limit (`memory::host_kv_rows`, 262,144 rows). The
+/// trained context (`cfg.n_ctx == 1,048,576` when `--ctx` is omitted) is not reachable by the
+/// host K/V cache, so callers must validate against this bound to avoid an attention panic.
+pub(crate) fn supported_context(cfg: &super::NemoConfig) -> usize { super::memory::host_kv_rows(cfg) }
+
 /// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
 pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Option<&Gguf>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = NemoModel::new(g)?;
-    let max_ctx = m.cfg.n_ctx;
+    let max_ctx = supported_context(&m.cfg);
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
@@ -872,7 +878,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = NemoModel::new(g)?;
-    let max_ctx = m.cfg.n_ctx;
+    let max_ctx = supported_context(&m.cfg);
     let mut rng = smp.rng;
     let stdin = std::io::stdin();
     loop {
@@ -954,7 +960,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     let mut m = NemoModel::new(g)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     m.hold_experts();
-    let max_ctx = m.cfg.n_ctx;
+    let max_ctx = supported_context(&m.cfg);
     // The drafter is loaded here with the target and lives as long as it: the target keeps advancing its context.
     let mut df = match draft {
         Some(dg) => {
@@ -1073,6 +1079,22 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_context_caps_the_trained_context_at_the_host_kv_limit() {
+        let trained = crate::nemochonk::memory::target_config(1_048_576);
+        assert_eq!(supported_context(&trained), 262_144);
+        let short = crate::nemochonk::memory::target_config(180_000);
+        assert_eq!(supported_context(&short), 180_000);
+        let tiny = crate::nemochonk::memory::target_config(1024);
+        assert_eq!(supported_context(&tiny), 1024);
+        // Generate/chat/serve reject `len >= max_ctx`; the boundary matches the enforced host K/V limit.
+        let fits = |cfg, len| len < supported_context(cfg);
+        assert!(fits(&trained, 262_143));
+        assert!(!fits(&trained, 262_144));
+        assert!(fits(&short, 179_999));
+        assert!(!fits(&short, 180_000));
+    }
 
     // The strings below come from rendering the GGUF's `tokenizer.chat_template` with jinja2
     // (`bos_token` `<s>`, `eos_token` `</s>`).
