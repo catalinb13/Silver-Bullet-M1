@@ -121,6 +121,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemv_f_q6k_dn_soa", include_bytes!("spv/gemv_f_q6k_dn_soa.spv")),
     ("gemv_f_q8_soa", include_bytes!("spv/gemv_f_q8_soa.spv")),
     ("gemv_f_q8_sm_soa", include_bytes!("spv/gemv_f_q8_sm_soa.spv")),
+    ("gemv_f_q8_xs_soa", include_bytes!("spv/gemv_f_q8_xs_soa.spv")),
     ("moe_gemv_f_mxfp4_soa", include_bytes!("spv/moe_gemv_f_mxfp4_soa.spv")),
     ("moe_gemv_f_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_f_mxfp4_dn_soa.spv")),
     ("moe_gemv_f_iq3s_soa", include_bytes!("spv/moe_gemv_f_iq3s_soa.spv")),
@@ -2114,8 +2115,9 @@ fn fast_gemv_soa_kernel(ty: GgmlType, rows: usize, cols: usize) -> Option<(&'sta
     use GgmlType::*;
     match ty {
         Q6K if rows <= 4096 && cols <= 3072 => Some(("gemv_f_q6k_dn_soa", 64)),
-        Q6K => Some(("gemv_f_q6k_soa", 16)),
+        Q6K => Some(("gemv_f_q6k_soa", 32)),
         Q8_0 if rows >= 3072 && cols >= 1536 => Some(("gemv_f_q8_soa", 32)),
+        Q8_0 if rows <= 512 && cols >= 1536 => Some(("gemv_f_q8_xs_soa", 4)),
         Q8_0 => Some(("gemv_f_q8_sm_soa", 8)),
         _ => None,
     }
@@ -2251,8 +2253,8 @@ impl Vk {
 fn fast_moe_gemv_soa_kernel(ty: GgmlType, cols: usize) -> Option<(&'static str, usize)> {
     use GgmlType::*;
     match ty {
-        MXFP4 if cols >= 2048 => Some(("moe_gemv_f_mxfp4_dn_soa", 64)),
-        MXFP4 => Some(("moe_gemv_f_mxfp4_soa", 32)),
+        MXFP4 if cols >= 2048 => Some(("moe_gemv_f_mxfp4_dn_soa", 32)),
+        MXFP4 => Some(("moe_gemv_f_mxfp4_soa", 8)),
         IQ3S => Some(("moe_gemv_f_iq3s_soa", 4)),
         IQ3XXS => Some(("moe_gemv_f_iq3xxs_soa", 4)),
         _ => None,

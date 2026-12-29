@@ -22,13 +22,14 @@ float finish_val(float s) {
     return s;
 }
 
-float dot4_q5(uint q0, uint h, uint xv, float sc0, float sc1, float m0, float m1, inout float smin) {
+float dot4_q5_hoisted(uint q0, uint h, uint xv, inout float s0, inout float s1, inout float sm0, inout float sm1) {
     vec4 x0 = p.x.v[xv];
     vec4 x1 = p.x.v[xv + 8u];
-    smin = fma((x0.x + x0.y) + (x0.z + x0.w), m0, fma((x1.x + x1.y) + (x1.z + x1.w), m1, smin));
-    float d0 = dot(x0, vec4(unpack8((q0 & 0x0F0F0F0Fu) | ((h & 0x01010101u) << 4u))));
-    float d1 = dot(x1, vec4(unpack8(((q0 >> 4u) & 0x0F0F0F0Fu) | ((h & 0x02020202u) << 3u))));
-    return fma(d0, sc0, d1 * sc1);
+    sm0 += (x0.x + x0.y) + (x0.z + x0.w);
+    sm1 += (x1.x + x1.y) + (x1.z + x1.w);
+    s0 += dot(x0, vec4(unpack8((q0 & 0x0F0F0F0Fu) | ((h & 0x01010101u) << 4u))));
+    s1 += dot(x1, vec4(unpack8(((q0 >> 4u) & 0x0F0F0F0Fu) | ((h & 0x02020202u) << 3u))));
+    return 0.0;
 }
 
 void main() {
@@ -57,29 +58,38 @@ void main() {
             uint64_t b = rbase + uint64_t(i) * 176ul;
             uvec4 hdr = U4R(b).v[0];
             uvec4 qhv = U4R(b + 16ul).v[h16];
-            uvec4 qs0v = U4R(b + 48ul).v[qs0_u4];
-            uvec4 qs1v = U4R(b + 48ul).v[4u + qs0_u4];
-
             vec2 dm = unpackHalf2x16(hdr.x);
             uint sc0_w = (hdr.y >> sc_sh) & 0xFFFFu;
             uint sc4_w = (hdr.z >> sc_sh) & 0xFFFFu;
             uint sc8_w = (hdr.w >> sc_sh) & 0xFFFFu;
             uint sc04l = (sc4_w << 16u) | sc0_w;
             uint sc04h = (sc04l & 0xC0C0C0C0u) >> 2u;
-            vec4 sc0123 = vec4(unpack8(sc04l & 0x3F3F3F3Fu));
-            vec4 sc4567 = vec4(unpack8((((sc8_w << 12u) | sc8_w) & 0x0F0F0F0Fu) | sc04h));
 
             uint xv0 = i * 64u + y_v4;
             float smax = 0.0, smin = 0.0;
-            smax += dot4_q5(qs0v.x, qhv.x >> qh_sh, xv0 + 0u, sc0123.x, sc0123.y, sc0123.z, sc0123.w, smin);
-            smax += dot4_q5(qs0v.y, qhv.y >> qh_sh, xv0 + 1u, sc0123.x, sc0123.y, sc0123.z, sc0123.w, smin);
-            smax += dot4_q5(qs0v.z, qhv.z >> qh_sh, xv0 + 2u, sc0123.x, sc0123.y, sc0123.z, sc0123.w, smin);
-            smax += dot4_q5(qs0v.w, qhv.w >> qh_sh, xv0 + 3u, sc0123.x, sc0123.y, sc0123.z, sc0123.w, smin);
-            uint xv1 = xv0 + 32u;
-            smax += dot4_q5(qs1v.x, qhv.x >> (qh_sh + 4u), xv1 + 0u, sc4567.x, sc4567.y, sc4567.z, sc4567.w, smin);
-            smax += dot4_q5(qs1v.y, qhv.y >> (qh_sh + 4u), xv1 + 1u, sc4567.x, sc4567.y, sc4567.z, sc4567.w, smin);
-            smax += dot4_q5(qs1v.z, qhv.z >> (qh_sh + 4u), xv1 + 2u, sc4567.x, sc4567.y, sc4567.z, sc4567.w, smin);
-            smax += dot4_q5(qs1v.w, qhv.w >> (qh_sh + 4u), xv1 + 3u, sc4567.x, sc4567.y, sc4567.z, sc4567.w, smin);
+            {
+                uvec4 qs = U4R(b + 48ul).v[qs0_u4];
+                float a0 = 0.0, a1 = 0.0, b0 = 0.0, b1 = 0.0;
+                uint qsa[4] = uint[4](qs.x, qs.y, qs.z, qs.w);
+                uint qha[4] = uint[4](qhv.x, qhv.y, qhv.z, qhv.w);
+                [[unroll]] for (uint k = 0u; k < 4u; k++)
+                    dot4_q5_hoisted(qsa[k], qha[k] >> qh_sh, xv0 + k, a0, a1, b0, b1);
+                vec4 sc = vec4(unpack8(sc04l & 0x3F3F3F3Fu));
+                smax += a0 * sc.x + a1 * sc.y;
+                smin += b0 * sc.z + b1 * sc.w;
+            }
+            {
+                uvec4 qs = U4R(b + 48ul).v[4u + qs0_u4];
+                float a0 = 0.0, a1 = 0.0, b0 = 0.0, b1 = 0.0;
+                uint qsa[4] = uint[4](qs.x, qs.y, qs.z, qs.w);
+                uint qha[4] = uint[4](qhv.x, qhv.y, qhv.z, qhv.w);
+                uint xv1 = xv0 + 32u;
+                [[unroll]] for (uint k = 0u; k < 4u; k++)
+                    dot4_q5_hoisted(qsa[k], qha[k] >> (qh_sh + 4u), xv1 + k, a0, a1, b0, b1);
+                vec4 sc = vec4(unpack8((((sc8_w << 12u) | sc8_w) & 0x0F0F0F0Fu) | sc04h));
+                smax += a0 * sc.x + a1 * sc.y;
+                smin += b0 * sc.z + b1 * sc.w;
+            }
             acc = fma(dm.x, smax, fma(-dm.y, smin, acc));
         }
     }

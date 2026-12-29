@@ -88,14 +88,14 @@ for spec in "q6k 14 210" "q8 8 272"; do
     "$glslc" --target-env=vulkan1.3 -O -DFIXED_T=$2 -DFIXED_SBB=$3 -o "$out/gemm_f_mm32_$1.spv" gemm_f_mm32.comp
 done
 # Matrix-level SoA (in-place, zero extra bytes, 100% aligned loads) decode & prefill specializations.
-for spec in "q6k 14 128 8" "q6k_dn 14 256 4" "q8 8 256 8" "q8_sm 8 128 16"; do
+for spec in "q6k 14 256 8" "q6k_dn 14 256 4" "q8 8 256 8" "q8_sm 8 128 16" "q8_xs 8 128 32"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DLPR=$4 -o "$out/gemv_f_${1}_soa.spv" gemv_f_soa.comp
 done
 for w in 128 256; do
     "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=$w -DLPR=4 -DPAIR10=1 -o "$out/nemo_pair$w.spv" moe_gemv_f_soa.comp
 done
-for spec in "mxfp4 39 128 4" "mxfp4_dn 39 256 4"; do
+for spec in "mxfp4 39 64 8" "mxfp4_dn 39 256 8"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DLPR=$4 -o "$out/moe_gemv_f_${1}_soa.spv" moe_gemv_f_soa.comp
 done
