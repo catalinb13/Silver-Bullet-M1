@@ -1,0 +1,119 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// High-throughput FP16-dot IQ3_XXS SoA MoE GEMV with shared f16vec4 LUT + shared f16vec4 s_x.
+// Layout: [qs: N*64][aux: N*32][d: N*2] (16B-aligned Matrix-Level SoA).
+// Coalesced uvec4 qs + uvec2 aux + u16 d, 1 sub-block (64 vals = 2 ib) per lane.
+//   UP (cols <= 768):  FAST_WG=256, LPR=2, S_COLS_V4=192  (3.5 KB smem, rpw=128)
+//   DN (cols <= 4096): FAST_WG=256, LPR=4, S_COLS_V4=1024 (10.0 KB smem, rpw=64)
+#ifndef FAST_WG
+#define FAST_WG 256
+#endif
+#ifndef LPR
+#define LPR 2
+#endif
+#ifndef S_COLS_V4
+#define S_COLS_V4 192
+#endif
+layout(local_size_x = FAST_WG) in;
+#include "common.glsl"
+#include "tables.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U2R { uvec2 v[]; };
+layout(push_constant) uniform P { uint64_t w; I32 ids; V4 x; F32 y; uint64_t stride; uint rows; uint cols; uint xg; float lim; } p;
+
+shared f16vec4 s_lut[256];
+shared f16vec4 s_x[S_COLS_V4];
+
+uint ksign_(uint i) { return i | ((bitCount(i) & 1u) << 7u); }
+
+float finish_val(float s) {
+    if (p.lim > 0.0) { s = max(0.0, p.lim * tanh(s / p.lim)); s *= s; }
+    return s;
+}
+
+f16vec4 apply_sign4(f16vec4 g, uint s) {
+    return f16vec4(
+        (s & 1u) != 0u ? -g.x : g.x,
+        (s & 2u) != 0u ? -g.y : g.y,
+        (s & 4u) != 0u ? -g.z : g.z,
+        (s & 8u) != 0u ? -g.w : g.w);
+}
+
+f16vec4 dot_ib(uint q0, uint q1, uint aux, uint xv) {
+    uint sg0 = ksign_( aux         & 127u);
+    uint sg1 = ksign_((aux >> 7u ) & 127u);
+    uint sg2 = ksign_((aux >> 14u) & 127u);
+    uint sg3 = ksign_((aux >> 21u) & 127u);
+    f16vec4 s = f16vec4(0.0hf);
+    s = fma(s_x[xv + 0u], apply_sign4(s_lut[ q0        & 255u], sg0      ), s);
+    s = fma(s_x[xv + 1u], apply_sign4(s_lut[(q0 >> 8u) & 255u], sg0 >> 4u), s);
+    s = fma(s_x[xv + 2u], apply_sign4(s_lut[(q0 >>16u) & 255u], sg1      ), s);
+    s = fma(s_x[xv + 3u], apply_sign4(s_lut[ q0 >> 24u       ], sg1 >> 4u), s);
+    s = fma(s_x[xv + 4u], apply_sign4(s_lut[ q1        & 255u], sg2      ), s);
+    s = fma(s_x[xv + 5u], apply_sign4(s_lut[(q1 >> 8u) & 255u], sg2 >> 4u), s);
+    s = fma(s_x[xv + 6u], apply_sign4(s_lut[(q1 >>16u) & 255u], sg3      ), s);
+    s = fma(s_x[xv + 7u], apply_sign4(s_lut[ q1 >> 24u       ], sg3 >> 4u), s);
+    return s;
+}
+
+void main() {
+    uint k = gl_WorkGroupID.y;
+    int e = p.ids.v[k];
+    if (e < 0) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 256u; i += FAST_WG) {
+        uint g = iq3xxs_grid[i];
+        s_lut[i] = f16vec4(
+            float16_t(g & 255u),
+            float16_t((g >> 8u) & 255u),
+            float16_t((g >> 16u) & 255u),
+            float16_t(g >> 24u));
+    }
+    uint t = k / p.xg;
+    uint xbase = (t * p.cols) >> 2u;
+    uint nv4 = p.cols >> 2u;
+    for (uint i = tid; i < nv4; i += FAST_WG) s_x[i] = f16vec4(p.x.v[xbase + i]);
+    barrier();
+
+    const uint RPW = FAST_WG / uint(LPR);
+    uint row = gl_WorkGroupID.x * RPW + (tid / uint(LPR));
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint nb = p.cols >> 8u;
+    uint nq = nb * 4u;
+    uint N = p.rows * nb;
+    uint64_t wbase    = p.w + uint64_t(e) * p.stride;
+    uint64_t aux_base = wbase + uint64_t(N) * 64ul;
+    uint64_t d_base   = aux_base + uint64_t(N) * 32ul;
+
+    float acc = 0.0;
+    if (row < p.rows) {
+        uint r_nb = row * nb;
+        for (uint j = l_in_row; j < nq; j += uint(LPR)) {
+            uint blk = j >> 2u;
+            uint qsub = j & 3u;
+            uint idx = r_nb + blk;
+            uint qidx = idx * 4u + qsub;
+            uvec4 q = U4R(wbase).v[qidx];
+            uvec2 aux = U2R(aux_base).v[qidx];
+            float d_blk = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            float d0 = d_blk * (0.5 + float(aux.x >> 28u)) * 0.5;
+            float d1 = d_blk * (0.5 + float(aux.y >> 28u)) * 0.5;
+            uint xv = j * 16u;
+            f16vec4 s0 = dot_ib(q.x, q.y, aux.x, xv);
+            f16vec4 s1 = dot_ib(q.z, q.w, aux.y, xv + 8u);
+            float f0 = (float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w));
+            float f1 = (float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w));
+            acc = fma(f0, d0, acc);
+            acc = fma(f1, d1, acc);
+        }
+    }
+    if (uint(LPR) >= 8u) acc += subgroupShuffleXor(acc, 4u);
+    if (uint(LPR) >= 4u) acc += subgroupShuffleXor(acc, 2u);
+    if (uint(LPR) >= 2u) acc += subgroupShuffleXor(acc, 1u);
+    if (l_in_row == 0u && row < p.rows) p.y.v[k * p.rows + row] = finish_val(acc);
+}

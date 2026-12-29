@@ -101,6 +101,16 @@ for spec in "mxfp4 39 64 8" "mxfp4_dn 39 256 8"; do
 done
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=4 -o "$out/moe_gemv_f_mxfp4_h_soa.spv" moe_gemv_f_mxfp4_h_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -o "$out/moe_gemv_f_mxfp4_dn_h_soa.spv" moe_gemv_f_mxfp4_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=2 -DS_COLS_V4=192  -o "$out/moe_gemv_f_iq3s_h_soa.spv"      moe_gemv_f_iq3s_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DS_COLS_V4=1024 -o "$out/moe_gemv_f_iq3s_dn_h_soa.spv"   moe_gemv_f_iq3s_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=2 -DS_COLS_V4=192  -o "$out/moe_gemv_f_iq3xxs_h_soa.spv"    moe_gemv_f_iq3xxs_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DS_COLS_V4=1024 -o "$out/moe_gemv_f_iq3xxs_dn_h_soa.spv" moe_gemv_f_iq3xxs_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=1 -DS_COLS_V4=1024 -o "$out/moe_gemv_u1_iq3s_h_soa.spv"   moe_gemv_um_iq3s_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=2 -DS_COLS_V4=1024 -o "$out/moe_gemv_u2_iq3s_h_soa.spv"   moe_gemv_um_iq3s_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=4 -DS_COLS_V4=1024 -o "$out/moe_gemv_u4_iq3s_h_soa.spv"   moe_gemv_um_iq3s_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=1 -DS_COLS_V4=1024 -o "$out/moe_gemv_u1_iq3xxs_h_soa.spv" moe_gemv_um_iq3xxs_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=2 -DS_COLS_V4=1024 -o "$out/moe_gemv_u2_iq3xxs_h_soa.spv" moe_gemv_um_iq3xxs_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=4 -DS_COLS_V4=1024 -o "$out/moe_gemv_u4_iq3xxs_h_soa.spv" moe_gemv_um_iq3xxs_h_soa.comp
 for spec in "iq3s 21 64 4" "iq3xxs 18 64 4"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DFAST_ROWS=$4 -o "$out/moe_gemv_f_${1}_soa.spv" moe_gemv_f_soa.comp

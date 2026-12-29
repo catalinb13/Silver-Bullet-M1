@@ -128,7 +128,17 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_gemv_f_mxfp4_h_soa", include_bytes!("spv/moe_gemv_f_mxfp4_h_soa.spv")),
     ("moe_gemv_f_mxfp4_dn_h_soa", include_bytes!("spv/moe_gemv_f_mxfp4_dn_h_soa.spv")),
     ("moe_gemv_f_iq3s_soa", include_bytes!("spv/moe_gemv_f_iq3s_soa.spv")),
+    ("moe_gemv_f_iq3s_h_soa", include_bytes!("spv/moe_gemv_f_iq3s_h_soa.spv")),
+    ("moe_gemv_f_iq3s_dn_h_soa", include_bytes!("spv/moe_gemv_f_iq3s_dn_h_soa.spv")),
     ("moe_gemv_f_iq3xxs_soa", include_bytes!("spv/moe_gemv_f_iq3xxs_soa.spv")),
+    ("moe_gemv_f_iq3xxs_h_soa", include_bytes!("spv/moe_gemv_f_iq3xxs_h_soa.spv")),
+    ("moe_gemv_f_iq3xxs_dn_h_soa", include_bytes!("spv/moe_gemv_f_iq3xxs_dn_h_soa.spv")),
+    ("moe_gemv_u1_iq3s_h_soa", include_bytes!("spv/moe_gemv_u1_iq3s_h_soa.spv")),
+    ("moe_gemv_u2_iq3s_h_soa", include_bytes!("spv/moe_gemv_u2_iq3s_h_soa.spv")),
+    ("moe_gemv_u4_iq3s_h_soa", include_bytes!("spv/moe_gemv_u4_iq3s_h_soa.spv")),
+    ("moe_gemv_u1_iq3xxs_h_soa", include_bytes!("spv/moe_gemv_u1_iq3xxs_h_soa.spv")),
+    ("moe_gemv_u2_iq3xxs_h_soa", include_bytes!("spv/moe_gemv_u2_iq3xxs_h_soa.spv")),
+    ("moe_gemv_u4_iq3xxs_h_soa", include_bytes!("spv/moe_gemv_u4_iq3xxs_h_soa.spv")),
     ("moe_gemv_sched", include_bytes!("spv/moe_gemv_sched.spv")),
     ("moe_gemv_sched_iq3s_m2", include_bytes!("spv/moe_gemv_sched_iq3s_m2.spv")),
     ("moe_gemv_sched_iq3s_m4", include_bytes!("spv/moe_gemv_sched_iq3s_m4.spv")),
@@ -1955,16 +1965,23 @@ impl Vk {
                 }
             }
             if self.0.coop8 && tiles != 0 && matches!(ty, GgmlType::IQ3S | GgmlType::IQ3XXS) && (x & 15) == 0 && (x_stride & 3) == 0 && cols.is_multiple_of(256) {
+                let use_iq3_h = soa_ok && cols <= 4096 && std::env::var_os("STRATA_VK_NO_IQ3_H").is_none();
                 // The u4 kernels run one warp over 4 rows (FAST_ROWS=4), the u1/u2 kernels two warps over 2.
-                let (kname, rpw) = match (small_bm, ty, soa_ok) {
-                    (Some(1), GgmlType::IQ3S, false) => ("moe_gemm_u1_iq3s", 2),
-                    (Some(1), GgmlType::IQ3XXS, false) => ("moe_gemm_u1_iq3xxs", 2),
-                    (Some(2), GgmlType::IQ3S, false) => ("moe_gemm_u2_iq3s", 2),
-                    (Some(2), GgmlType::IQ3XXS, false) => ("moe_gemm_u2_iq3xxs", 2),
-                    (Some(4), GgmlType::IQ3S, false) => ("moe_gemm_u4_iq3s", 4),
-                    (Some(4), GgmlType::IQ3XXS, false) => ("moe_gemm_u4_iq3xxs", 4),
-                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3S, true) => ("moe_gemm_u4_iq3s_soa", 2),
-                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3XXS, true) => ("moe_gemm_u4_iq3xxs_soa", 2),
+                let (kname, rpw) = match (small_bm, ty, soa_ok, use_iq3_h) {
+                    (Some(1), GgmlType::IQ3S, true, true) => ("moe_gemv_u1_iq3s_h_soa", 64),
+                    (Some(1), GgmlType::IQ3XXS, true, true) => ("moe_gemv_u1_iq3xxs_h_soa", 64),
+                    (Some(2), GgmlType::IQ3S, true, true) => ("moe_gemv_u2_iq3s_h_soa", 64),
+                    (Some(2), GgmlType::IQ3XXS, true, true) => ("moe_gemv_u2_iq3xxs_h_soa", 64),
+                    (Some(4), GgmlType::IQ3S, true, true) => ("moe_gemv_u4_iq3s_h_soa", 64),
+                    (Some(4), GgmlType::IQ3XXS, true, true) => ("moe_gemv_u4_iq3xxs_h_soa", 64),
+                    (Some(1), GgmlType::IQ3S, false, _) => ("moe_gemm_u1_iq3s", 2),
+                    (Some(1), GgmlType::IQ3XXS, false, _) => ("moe_gemm_u1_iq3xxs", 2),
+                    (Some(2), GgmlType::IQ3S, false, _) => ("moe_gemm_u2_iq3s", 2),
+                    (Some(2), GgmlType::IQ3XXS, false, _) => ("moe_gemm_u2_iq3xxs", 2),
+                    (Some(4), GgmlType::IQ3S, false, _) => ("moe_gemm_u4_iq3s", 4),
+                    (Some(4), GgmlType::IQ3XXS, false, _) => ("moe_gemm_u4_iq3xxs", 4),
+                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3S, true, false) => ("moe_gemm_u4_iq3s_soa", 2),
+                    (Some(1) | Some(2) | Some(4), GgmlType::IQ3XXS, true, false) => ("moe_gemm_u4_iq3xxs_soa", 2),
                     _ => ("", 2),
                 };
                 if !kname.is_empty() {
@@ -2317,12 +2334,17 @@ fn q6k_f16_m2_kernel(rows: usize, cols: usize) -> (&'static str, usize) {
 
 fn fast_moe_gemv_soa_kernel(ty: GgmlType, cols: usize) -> Option<(&'static str, usize)> {
     use GgmlType::*;
+    let no_iq3_h = std::env::var_os("STRATA_VK_NO_IQ3_H").is_some();
     match ty {
         MXFP4 if (2048..=4096).contains(&cols) && std::env::var_os("STRATA_VK_NO_MX_H").is_none() => Some(("moe_gemv_f_mxfp4_dn_h_soa", 32)),
         MXFP4 if cols <= 4096 && std::env::var_os("STRATA_VK_NO_MX_H").is_none() => Some(("moe_gemv_f_mxfp4_h_soa", 32)),
         MXFP4 if cols >= 2048 => Some(("moe_gemv_f_mxfp4_dn_soa", 32)),
         MXFP4 => Some(("moe_gemv_f_mxfp4_soa", 8)),
+        IQ3S if cols <= 768 && !no_iq3_h => Some(("moe_gemv_f_iq3s_h_soa", 128)),
+        IQ3S if (2048..=4096).contains(&cols) && !no_iq3_h => Some(("moe_gemv_f_iq3s_dn_h_soa", 64)),
         IQ3S => Some(("moe_gemv_f_iq3s_soa", 4)),
+        IQ3XXS if cols <= 768 && !no_iq3_h => Some(("moe_gemv_f_iq3xxs_h_soa", 128)),
+        IQ3XXS if (2048..=4096).contains(&cols) && !no_iq3_h => Some(("moe_gemv_f_iq3xxs_dn_h_soa", 64)),
         IQ3XXS => Some(("moe_gemv_f_iq3xxs_soa", 4)),
         _ => None,
     }

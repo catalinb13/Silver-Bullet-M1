@@ -2419,7 +2419,7 @@ pub(crate) mod dev {
             // allocated at backend open and existing `repack_tmp` is already resident.
             let can_soa_est = |m: &Mat, stride: usize| {
                 self.parts[d].be.supports_soa()
-                    && m.ty == GgmlType::MXFP4
+                    && matches!(m.ty, GgmlType::MXFP4 | GgmlType::IQ3S | GgmlType::IQ3XXS)
                     && m.cols.is_multiple_of(256)
                     && (stride & 15) == 0
             };
@@ -2448,7 +2448,7 @@ pub(crate) mod dev {
             };
             let can_soa = |m: &Mat, addr: u64, stride: usize| {
                 p.be.supports_soa()
-                    && m.ty == GgmlType::MXFP4
+                    && matches!(m.ty, GgmlType::MXFP4 | GgmlType::IQ3S | GgmlType::IQ3XXS)
                     && m.cols.is_multiple_of(256)
                     && (stride & 15) == 0
                     && (addr & 15) == 0
