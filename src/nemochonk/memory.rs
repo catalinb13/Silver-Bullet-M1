@@ -838,6 +838,31 @@ pub fn adaptive_upload_chunk(available: Option<usize>, pinned: usize, reserve: u
     (headroom / 16).max(min_bytes).min(max_bytes).max(min_bytes)
 }
 
+/// Soft pressure threshold (25% of the hard admission limit): above this the importer paces
+/// between expensive layer pins/uploads instead of letting a compressed-file fault burst push
+/// PSI past the refusal limit and latch preload into staging. Pure so it is unit-testable.
+pub fn psi_above_soft(sample: &MemoryPressure, policy: &PressurePolicy) -> bool {
+    let above = |v: Option<f32>, max: f32| v.is_some_and(|v| max > 0.0 && v >= max * 0.25);
+    above(sample.psi_some_avg10, policy.some_avg10_max) || above(sample.psi_full_avg10, policy.full_avg10_max)
+}
+
+/// Bounded pressure-aware pacing between pin/upload steps: polls live telemetry and sleeps in
+/// small steps only while PSI is above the soft threshold, up to `max_wait`. Returns immediately
+/// when quiet or when telemetry is unavailable; never an unconditional sleep, and the bound keeps
+/// progress guaranteed so the admission gate still makes the final refusal decision.
+pub fn pace_if_pressured(policy: &PressurePolicy, max_wait: Duration, step: Duration) -> Duration {
+    if max_wait.is_zero() || step.is_zero() { return Duration::ZERO; }
+    let t0 = Instant::now();
+    loop {
+        let Some(sample) = crate::memory::linux_memory_pressure() else { break; };
+        if !psi_above_soft(&sample, policy) { break; }
+        let elapsed = t0.elapsed();
+        if elapsed >= max_wait { break; }
+        std::thread::sleep(step.min(max_wait - elapsed));
+    }
+    t0.elapsed()
+}
+
 /// Shrink an upload chunk when the latest pressure sample is near the refusal threshold:
 /// `psi_some` or `psi_full` at or above 75% of its policy maximum reduces the chunk to one
 /// quarter, never below `min_bytes`. No sleeps are introduced; bounded retries stay in the
@@ -849,6 +874,8 @@ pub fn psi_paced_chunk(chunk: usize, min_bytes: usize, sample: Option<&MemoryPre
     let near = |v: Option<f32>, max: f32| v.is_some_and(|v| max > 0.0 && v >= max * 0.75);
     if near(s.psi_some_avg10, policy.some_avg10_max) || near(s.psi_full_avg10, policy.full_avg10_max) {
         (chunk / 4).max(min_bytes)
+    } else if psi_above_soft(s, policy) {
+        (chunk / 2).max(min_bytes)
     } else {
         chunk
     }
@@ -865,18 +892,29 @@ pub struct PreloadGate {
     pinned: usize,
     retry_wait: Duration,
     stopped: Option<AdmissionFailure>,
+    /// Maximum pressure-aware pacing wait after an admitted chunk (zero disables; tests keep
+    /// zero so they never depend on host PSI).
+    pace_max: Duration,
 }
 
 impl PreloadGate {
     pub fn new(policy: PressurePolicy, reserve: usize, pinned: usize, retry_wait: Duration) -> Self {
-        Self { tracker: AdmissionTracker::new(policy), reserve, pinned, retry_wait, stopped: None }
+        Self { tracker: AdmissionTracker::new(policy), reserve, pinned, retry_wait, stopped: None, pace_max: Duration::ZERO }
     }
 
     pub fn from_env(reserve: usize, pinned: usize) -> Self {
         let retry_ms = std::env::var("STRATA_NEMO_PRELOAD_RETRY_MS").ok()
             .and_then(|v| v.parse::<u64>().ok()).unwrap_or(PRELOAD_RETRY_MS).min(2_000);
-        Self::new(PressurePolicy::from_env(), reserve, pinned, Duration::from_millis(retry_ms))
+        // Opt-in only: a 500 ms default measured worse on the full model (slow PSI-average decay
+        // caused long waits without lowering peak PSI); keep pacing disabled unless requested.
+        let pace_ms = std::env::var("STRATA_NEMO_PACE_MS").ok()
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(5_000);
+        let mut g = Self::new(PressurePolicy::from_env(), reserve, pinned, Duration::from_millis(retry_ms));
+        g.pace_max = Duration::from_millis(pace_ms);
+        g
     }
+
+    pub fn set_pace_max(&mut self, pace_max: Duration) { self.pace_max = pace_max; }
 
     pub fn reserve(&self) -> usize { self.reserve }
     pub fn pinned(&self) -> usize { self.pinned }
@@ -896,7 +934,14 @@ impl PreloadGate {
             Duration::from_millis(RECOVERY_POLL_MS),
             std::thread::sleep,
         );
-        if let Err(e) = &result { self.stopped = Some(e.clone()); }
+        if let Err(e) = &result {
+            self.stopped = Some(e.clone());
+        } else if !self.pace_max.is_zero() {
+            // Pressure-aware pacing after an admitted chunk: wait only while PSI is above the
+            // soft threshold, bounded by `pace_max`, so a burst of source reads/transfers does
+            // not push the next chunk over the hard admission limit and latch the gate.
+            let _ = pace_if_pressured(&self.tracker.policy(), self.pace_max, Duration::from_millis(25));
+        }
         result
     }
 
@@ -924,6 +969,28 @@ mod tests {
 
     fn slices(chunk: usize) -> ReserveBreakdown {
         reserve_breakdown(&target_config(4096), &ReserveOptions { chunk, ..ReserveOptions::default() })
+    }
+
+    #[test]
+    fn psi_soft_threshold_triggers_only_above_quarter_of_policy_max() {
+        let policy = PressurePolicy::default();
+        let mut s = sample(64 * 1024);
+        assert!(!psi_above_soft(&s, &policy), "zero PSI is quiet");
+        s.psi_some_avg10 = Some(1.24);
+        s.psi_full_avg10 = Some(0.49);
+        assert!(!psi_above_soft(&s, &policy));
+        s.psi_some_avg10 = Some(1.25);
+        assert!(psi_above_soft(&s, &policy), "25% of some max = 1.25");
+        s.psi_some_avg10 = Some(0.0);
+        s.psi_full_avg10 = Some(0.5);
+        assert!(psi_above_soft(&s, &policy), "25% of full max = 0.5");
+        s.psi_some_avg10 = None;
+        s.psi_full_avg10 = None;
+        assert!(!psi_above_soft(&s, &policy), "missing PSI telemetry does not pace");
+        // Zero policy max disables the soft trigger.
+        let off = PressurePolicy { some_avg10_max: 0.0, full_avg10_max: 0.0, ..policy };
+        s.psi_some_avg10 = Some(9.0);
+        assert!(!psi_above_soft(&s, &off));
     }
 
     #[test]
@@ -1745,5 +1812,15 @@ mod tests {
         assert_eq!(adaptive_upload_chunk(Some(8 * gb + 512 * MIB), 256 * MIB, 8 * gb, max, min), 16 * MIB);
         // Degenerate bounds stay coherent.
         assert_eq!(adaptive_upload_chunk(Some(0), 0, 0, 128, 512), 128);
+        // PSI pacing shrinks chunks in two steps: half above the soft threshold, quarter near the hard limit.
+        let policy = PressurePolicy::default();
+        let mut s = sample(64 * 1024);
+        assert_eq!(psi_paced_chunk(64 * MIB, 4 * MIB, Some(&s), &policy), 64 * MIB);
+        s.psi_some_avg10 = Some(1.5);
+        assert_eq!(psi_paced_chunk(64 * MIB, 4 * MIB, Some(&s), &policy), 32 * MIB);
+        s.psi_some_avg10 = Some(4.0);
+        assert_eq!(psi_paced_chunk(64 * MIB, 4 * MIB, Some(&s), &policy), 16 * MIB);
+        s.psi_some_avg10 = Some(4.0);
+        assert_eq!(psi_paced_chunk(8 * MIB, 4 * MIB, Some(&s), &policy), 4 * MIB, "never below min");
     }
 }

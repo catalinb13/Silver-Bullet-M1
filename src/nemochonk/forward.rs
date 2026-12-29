@@ -670,8 +670,14 @@ fn import_spilled_experts(
     let effective_pinned = |new_used: usize| -> usize {
         if super::memory::pinned_pages_counted_in_available() { 0 } else { model_pinned.saturating_add(new_used) }
     };
-    let mut tracker = super::memory::AdmissionTracker::new(super::memory::PressurePolicy::from_env());
+    let policy = super::memory::PressurePolicy::from_env();
+    let mut tracker = super::memory::AdmissionTracker::new(policy.clone());
     tracker.seed_swap_baseline(preload_swap_baseline);
+    // Optional bounded pressure-aware pacing between mapped layers (`STRATA_NEMO_PACE_MS`,
+    // default 0/off: a 500 ms experiment on the full model did not lower peak PSI because avg10
+    // decays slowly; kept as an explicit control for future pacing studies).
+    let pace_max = std::time::Duration::from_millis(
+        std::env::var("STRATA_NEMO_PACE_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(5_000));
     let Some(start_snap) = crate::memory::linux_memory_pressure() else {
         crate::detail!("nemochonk: zero-copy mapping skipped: Linux memory telemetry unavailable (fail closed; reserve {} MiB)", reserve >> 20);
         return;
@@ -828,6 +834,9 @@ fn import_spilled_experts(
             used = mapped_after;
             raw_used = raw_used.saturating_add(up_len.saturating_add(down_len));
             layers += 1; new_layers += 1; imported += 2;
+            if !pace_max.is_zero() {
+                let _ = super::memory::pace_if_pressured(&policy, pace_max, std::time::Duration::from_millis(25));
+            }
             continue;
         }
     }
