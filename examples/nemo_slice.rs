@@ -31,6 +31,37 @@ fn main() -> anyhow::Result<()> {
         m.prefill_with_taps(chunk, &[0], |_,_,_| Ok(()))?;
         eprintln!("pp512 end={} {:.2} ms", (i+1)*512, start.elapsed().as_secs_f64()*1000.);
     }
+    if std::env::var_os("STRATA_SLICE_CHECK_DECODE").is_some() {
+        anyhow::ensure!(!dump, "run decode comparison separately from logits dump");
+        let mut worst_rel = 0f64;
+        let mut worst_abs = 0f32;
+        let argmax = |row: &[f32]| row.iter().enumerate().max_by(|a,b| a.1.total_cmp(b.1)).unwrap().0;
+        for pair in ids[3072..].chunks_exact(2) {
+            let pos = m.verify_block(pair, &snap, &[0])?;
+            let logits = m.read_verify_logits(&snap, 2)?;
+            let reference = &logits[cfg.n_vocab..];
+            m.rollback_verify(&snap, pos, 1);
+            let before = m.sparse_decode_calls();
+            let got = m.prefill(&pair[1..]);
+            anyhow::ensure!(m.sparse_decode_calls() > before, "fused sparse decode was skipped");
+            anyhow::ensure!(got.len() == reference.len() && got.iter().chain(reference).all(|v| v.is_finite()));
+            let mut err = 0f64;
+            let mut norm = 0f64;
+            for (&a, &b) in got.iter().zip(reference) {
+                err += (a as f64 - b as f64).powi(2);
+                norm += (b as f64).powi(2);
+                worst_abs = worst_abs.max((a - b).abs());
+            }
+            worst_rel = worst_rel.max((err / norm.max(f64::MIN_POSITIVE)).sqrt());
+            anyhow::ensure!(argmax(&got) == argmax(reference) && worst_rel <= 2e-3 && worst_abs <= 2e-2,
+                "decode at {} argmax {} vs {}, worst relL2 {worst_rel:e} maxabs {worst_abs:e}", pos + 1, argmax(&got), argmax(reference));
+        }
+        eprintln!("fused sparse decode passed {} rows, worst relL2 {worst_rel:e} maxabs {worst_abs:e}", ids[3072..].len()/2);
+        drop(snap);
+        drop(m);
+        rusting_strata::deepseek::mat::dev_free();
+        return Ok(());
+    }
     let mut times = Vec::new();
     for pair in ids[3072..].windows(2) {
         let start = Instant::now();

@@ -347,6 +347,8 @@ pub(crate) mod dev {
 
     #[derive(Default)]
     pub struct Dev {
+        // Original unified weight request and available room before the runtime reserve.
+        unified_budget: Option<(usize, usize, usize)>,
         pub(crate) parts: Vec<Part>,
         pub ex: std::collections::HashMap<usize, usize>,
         pub exs: Vec<(u32, usize, u64, f32)>,
@@ -1310,6 +1312,25 @@ pub(crate) mod dev {
         guard
     }
     #[test]
+    fn released_budget_respects_request_and_unified_cap() {
+        let empty = || Buf::new(0, 0, ());
+        let mut d = Dev::default();
+        d.parts.push(Part {
+            index: 0, be: crate::expert_cache::tests::copy_stub(|_, _| Ok(())), ts: vec![], x: empty(), y: empty(),
+            stage: empty(), bytes: 0, budget: 4, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
+        });
+        d.add_budget(3);
+        assert_eq!(d.parts[0].budget, 4); // discrete
+        d.unified_budget = Some((6, 10, 6));
+        d.add_budget(1);
+        assert_eq!(d.parts[0].budget, 5);
+        d.add_budget(4);
+        assert_eq!(d.parts[0].budget, 6);
+        d.add_budget(1);
+        assert_eq!(d.parts[0].budget, 6);
+    }
+    #[test]
     fn upload_to_charges_actual_device_bytes_for_f16_conversion() {
         let empty = || Buf::new(0, 0, ());
         let mut d = Dev::default();
@@ -1802,6 +1823,7 @@ pub(crate) mod dev {
         // Re-read live Linux MemAvailable rather than relying only on the one-time `mem_info` snapshot:
         // a desktop/other process can consume memory between backend open and the budget decision.
         let live_available = mem_available_opt();
+        let mut unified_budget = None;
         let mut parts = bes.into_iter().zip(&free).enumerate().map(|(i, (be, &f))| {
             // `--vram-margin` of the caller: every allocation on the device from here on, these buffers included, keeps
             // that much free. State, K/V and prompt scratch come later and live outside the budget.
@@ -1822,6 +1844,7 @@ pub(crate) mod dev {
             // free figure when telemetry is unavailable / outside Linux), then deduct margin+reserve.
             let cap = if unified { unified_budget_cap(heap_total, f, live_available) } else { f };
             let resv = budget_reserve(unified, reserve(), reserve_device_split());
+            if unified { unified_budget = Some((budget, cap.saturating_sub(margin_of(i)), resv)); }
             let budget = capped_budget(budget, cap, margin_of(i), resv);
             let explicit_requested = gb.map_or(0usize, |g| (g * 1e9) as usize);
             let clamped_explicit = gb.is_some() && unified && explicit_requested > budget;
@@ -1847,7 +1870,7 @@ pub(crate) mod dev {
                 total -= p.budget;
             }
         }
-        Some(Dev { parts, deepseek: layer_bytes.is_some(), ..Default::default() })
+        Some(Dev { parts, unified_budget, deepseek: layer_bytes.is_some(), ..Default::default() })
     }
     /// One buffer for sections of these byte sizes, and the offset of each (a multiple of 16): the part's scratch,
     /// grown when short. Not zeroed: every caller uploads a section or has a kernel write all of it before reading.
@@ -1895,7 +1918,12 @@ pub(crate) mod dev {
         /// (for example the host-fallback K/V reserve after the device path is admitted and guarded).
         /// Live admission still limits every upload/mapping against current `MemAvailable`.
         pub fn add_budget(&mut self, bytes: usize) {
-            if let Some(p) = self.parts.first_mut() { p.budget = p.budget.saturating_add(bytes); }
+            let Some((request, room, reserve)) = &mut self.unified_budget else { return };
+            let old = capped_budget(*request, *room, 0, *reserve);
+            *reserve = reserve.saturating_sub(bytes);
+            let gain = capped_budget(*request, *room, 0, *reserve) - old;
+            let p = &mut self.parts[0];
+            p.budget = p.budget.saturating_add(gain).min(*request);
         }
         /// Bytes still available under the expert budget (plain weights already subtracted).
         pub fn budget_left(&self) -> usize {

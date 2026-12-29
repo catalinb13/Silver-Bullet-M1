@@ -187,6 +187,7 @@ pub struct NemoModel<'a> {
     /// and runtime guards prohibit a host fallback, the reserve (and budget) is released; host
     /// `attention()` allocation is then a hard invariant violation rather than an unaccounted OOM.
     host_kv_reserved: bool,
+    sparse_decode_calls: usize,
     /// Live admission tracker shared across device-path allocations (`build_ndev` K/V/sparse and
     /// `init_verify_snap`) so swap churn is measured between consecutive checks, not from a fresh
     /// baseline each time.
@@ -1114,6 +1115,7 @@ impl<'a> NemoModel<'a> {
             reserved_left: reserve,
             reserve_opts: reserve_opts.clone(),
             host_kv_reserved: true,
+            sparse_decode_calls: 0,
             admission: std::cell::RefCell::new(memory::AdmissionTracker::from_env()),
             pinned_host_bytes,
             pin_accounting: memory::PinAccounting::default(),
@@ -1597,6 +1599,9 @@ impl<'a> NemoModel<'a> {
         !self.gdev.is_empty() && self.ndev.is_some()
     }
 
+    /// Fused sparse attention dispatch count for differential testing.
+    pub fn sparse_decode_calls(&self) -> usize { self.sparse_decode_calls }
+
     pub fn init_verify_snap(&mut self, max_nt: usize, n_taps: usize) -> anyhow::Result<VerifySnap> {
         use crate::deepseek::mat::dev;
         self.open_gdev();
@@ -1609,27 +1614,11 @@ impl<'a> NemoModel<'a> {
         // to stay available and fail explicitly rather than allocating verify buffers under pressure.
         let reserve = self.reserved_left;
         let pinned = self.pin_charge();
-        // Models loaded without draft/verify reserve (direct `NemoModel::new` callers) must fit the
-        // snapshot on top of the remaining reserve; draft models already charged it in the reserve.
-        let need = if self.reserve_opts.max_verify_nt > 0 {
-            0
-        } else {
-            let rec = (0..cfg.n_layer).filter(|&il| cfg.recurrent(il)).count();
-            let tiles = cfg.n_vocab.div_ceil(16);
-            rec.saturating_mul(
-                4usize.saturating_mul(3 * ch)
-                    .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(ch))
-                    .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(state_len)))
-                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd))
-                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(cfg.n_vocab))
-                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(n_taps).saturating_mul(cfg.n_embd))
-                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd))
-                .saturating_add(4usize.saturating_mul(cfg.n_embd))
-                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(3 * cfg.n_embd))
-                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd).saturating_mul(3))
-                .saturating_add(4usize.saturating_mul(2).saturating_mul(max_nt).saturating_mul(tiles))
-                .saturating_add(4usize.saturating_mul(2).saturating_mul(max_nt))
-        };
+        // Direct callers may request a wider snapshot or more taps than planned.
+        let rec = (0..cfg.n_layer).filter(|&il| cfg.recurrent(il)).count();
+        let actual = memory::reserve_verify_snap(cfg, max_nt, n_taps, ch, state_len, rec);
+        let planned = memory::reserve_breakdown(cfg, &self.reserve_opts).verify_snap;
+        let need = actual.saturating_sub(planned);
         // Verify buffers are small and mandatory for speculative decode, and a preload burst
         // can leave avg10 PSI above the normal threshold while headroom is still large. Retry
         // for a bounded interval (normal policy, preserving the swap baseline), then fail closed.
@@ -2660,6 +2649,7 @@ impl<'a> NemoModel<'a> {
                         nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, (h, dk, dv, r), cfg.eps, cfg.decay_min, true, defer_write),
                     Mixer::Attn { .. } if p0 >= super::dev::CTX && self.kv_dev && nd.sparse_work.is_some() => {
                         let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, .. } = &l.mixer else { unreachable!() };
+                        self.sparse_decode_calls += 1;
                         nd.mix_attn_sparse(&d, il, [q, k, v, o, idx_k], (idx_q, idx_w), cfg.norm_eps,
                             self.attn_dims(), p0, cfg.eps, nd.f16_kv, true, defer_write)
                     }

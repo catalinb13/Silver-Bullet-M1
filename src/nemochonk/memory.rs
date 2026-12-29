@@ -203,7 +203,8 @@ impl ReserveOptions {
             let blk = var("STRATA_DFLASH_BLOCK")
                 .and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(2, 16);
             let copy_min = var("STRATA_DFLASH_COPY_MIN").and_then(|v| v.parse::<usize>().ok());
-            opts.max_verify_nt = if copy_min.is_some() { blk.max(4) } else { blk };
+            opts.max_verify_nt = if var("STRATA_NEMO_VERIFY_REPLAY").is_some() { 16 }
+                else if copy_min.is_some() { blk.max(4) } else { blk };
         } else {
             opts.draft_bytes = 0;
             opts.max_verify_nt = 0;
@@ -369,7 +370,7 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     let gdn_state = gdn_host.saturating_add(gdn_device);
 
     let verify_snap = if opts.max_verify_nt == 0 { 0 }
-        else { reserve_verify_snap(cfg, opts.max_verify_nt, ch, state_len, rec) };
+        else { reserve_verify_snap(cfg, opts.max_verify_nt, TARGET_TAP_LAYERS, ch, state_len, rec) };
 
     // The device sparse workspace (~72 MiB) is allocated only by `build_ndev`'s long sparse
     // path (`2048 < n_ctx <= 262,144`); past the sparse window the device path is dense and no
@@ -434,14 +435,14 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     }
 }
 
-fn reserve_verify_snap(cfg: &NemoConfig, max_nt: usize, ch: usize, state_len: usize, rec: usize) -> usize {
+pub(super) fn reserve_verify_snap(cfg: &NemoConfig, max_nt: usize, n_taps: usize, ch: usize, state_len: usize, rec: usize) -> usize {
     let max_nt = max_nt.max(1);
     let prev_conv = rec.saturating_mul(4 * 3).saturating_mul(ch);
     let snap_qkv = rec.saturating_mul(4usize.saturating_mul(max_nt)).saturating_mul(ch);
     let snap_st = rec.saturating_mul(4usize.saturating_mul(max_nt)).saturating_mul(state_len);
     let cur = 4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd);
     let logits = 4usize.saturating_mul(max_nt).saturating_mul(cfg.n_vocab);
-    let taps = 4usize.saturating_mul(max_nt).saturating_mul(TARGET_TAP_LAYERS).saturating_mul(cfg.n_embd);
+    let taps = 4usize.saturating_mul(max_nt).saturating_mul(n_taps).saturating_mul(cfg.n_embd);
     let tap_tmp = 4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd);
     let ones = 4usize.saturating_mul(cfg.n_embd);
     let xs = 12usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd);
@@ -585,6 +586,8 @@ pub fn mapped_layer_fits(used_mapped: usize, layer_mapped: usize, budget: usize)
 /// 5.38), swap churn over 32 MiB per check, or less than 256 MiB of free swap when configured.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PressurePolicy {
+    pub explicit_some: bool,
+    pub explicit_full: bool,
     pub some_avg10_max: f32,
     pub full_avg10_max: f32,
     pub swap_delta_max: usize,
@@ -595,11 +598,16 @@ pub struct PressurePolicy {
 
 impl Default for PressurePolicy {
     fn default() -> Self {
-        Self { some_avg10_max: 5.0, full_avg10_max: 2.0, swap_delta_max: 32 * MIB, min_swap_free: 256 * MIB, require_psi: true, require_swap_io: true }
+        Self { explicit_some: false, explicit_full: false, some_avg10_max: 5.0, full_avg10_max: 2.0, swap_delta_max: 32 * MIB, min_swap_free: 256 * MIB, require_psi: true, require_swap_io: true }
     }
 }
 
 impl PressurePolicy {
+    fn relax_defaults(&mut self, max: f32) {
+        if !self.explicit_some { self.some_avg10_max = self.some_avg10_max.max(max); }
+        if !self.explicit_full { self.full_avg10_max = self.full_avg10_max.max(max); }
+    }
+
     /// Stricter thresholds applied for the first clean sample after a refusal, so admission does
     /// not oscillate around a threshold. Normal thresholds return once the sample is admitted.
     pub fn hysteresis(&self) -> Self {
@@ -619,6 +627,8 @@ impl PressurePolicy {
         let mib = |key: &str, default: usize| var(key).and_then(|v| v.parse::<usize>().ok()).map(|v| v.saturating_mul(MIB)).unwrap_or(default);
         let flag = |key: &str, default: bool| match var(key).as_deref() { Some("0") => false, Some(_) => true, None => default };
         Self {
+            explicit_some: var("STRATA_NEMO_PRESSURE_SOME_MAX").is_some(),
+            explicit_full: var("STRATA_NEMO_PRESSURE_FULL_MAX").is_some(),
             some_avg10_max: f("STRATA_NEMO_PRESSURE_SOME_MAX", d.some_avg10_max),
             full_avg10_max: f("STRATA_NEMO_PRESSURE_FULL_MAX", d.full_avg10_max),
             swap_delta_max: mib("STRATA_NEMO_SWAP_DELTA_MAX_MB", d.swap_delta_max),
@@ -809,8 +819,7 @@ impl AdmissionTracker {
         need: usize,
     ) -> Result<MemoryPressure, AdmissionFailure> {
         let saved = self.policy;
-        self.policy.some_avg10_max = self.policy.some_avg10_max.max(10.0);
-        self.policy.full_avg10_max = self.policy.full_avg10_max.max(10.0);
+        self.policy.relax_defaults(10.0);
         let r = self.observe_normal_policy(sample, pinned, pending, reserve, need);
         self.policy = saved;
         r
@@ -928,8 +937,7 @@ impl AdmissionTracker {
         {
             let sample = crate::memory::linux_memory_pressure();
             let saved = self.policy;
-            self.policy.some_avg10_max = self.policy.some_avg10_max.max(max_psi);
-            self.policy.full_avg10_max = self.policy.full_avg10_max.max(max_psi);
+            self.policy.relax_defaults(max_psi);
             let r = self.observe_sample_inner(sample.as_ref(), pinned, pending, reserve.saturating_add(floor), need, Instant::now(), true);
             self.policy = saved;
             r.map(Some)
@@ -1562,6 +1570,16 @@ mod tests {
     }
 
     #[test]
+    fn relaxed_admission_preserves_each_explicit_limit() {
+        for (key, expected) in [("STRATA_NEMO_PRESSURE_SOME_MAX", (5., 10.)),
+                                ("STRATA_NEMO_PRESSURE_FULL_MAX", (10., 5.))] {
+            let mut p = PressurePolicy::from_env_with(|k| (k == key).then(|| "5".into()));
+            p.relax_defaults(10.);
+            assert_eq!((p.some_avg10_max, p.full_avg10_max), expected);
+        }
+    }
+
+    #[test]
     fn runtime_reserve_excludes_unused_allocations_and_sizes_verify_for_block_width() {
         let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
             pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_string())
@@ -1589,6 +1607,10 @@ mod tests {
         let v2 = reserve_breakdown(&cfg_short, &d2).verify_snap;
         let d16 = ReserveOptions::from_env_runtime_with(512, true, env(base), false);
         assert_eq!(d16.max_verify_nt, 4);
+        let replay = ReserveOptions::from_env_runtime_with(512, true,
+            |k| (k == "STRATA_NEMO_VERIFY_REPLAY").then(|| "1".into()), false);
+        assert_eq!(replay.max_verify_nt, 16);
+        assert!(reserve_breakdown(&cfg_short, &replay).verify_snap > reserve_breakdown(&cfg_short, &d16).verify_snap);
         let v4 = reserve_breakdown(&cfg_short, &d16).verify_snap;
         assert!(v2 > 0 && v4 > v2 && v4 < 4 * v2, "verify reserve grows with actual width");
         let dcopy = ReserveOptions::from_env_runtime_with(512, true, env(&[
