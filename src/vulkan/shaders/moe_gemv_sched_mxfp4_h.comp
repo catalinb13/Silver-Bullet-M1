@@ -1,0 +1,134 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Native FP16-dot MXFP4 SoA descriptor-driven MoE GEMV with shared f16vec4 s_x for verify2/small-batch.
+// Matches moe_gemv_sched.comp push constants & descriptor layout exactly.
+// Up to 1.33x (M1 UP, 325 GB/s), 1.21x (M1 DN, 298 GB/s), 1.39x (M2 UP), 1.76x (M2 DN) on M1 Max.
+#ifndef FAST_WG
+#define FAST_WG 256
+#endif
+#ifndef LPR
+#define LPR 4
+#endif
+#ifndef MAX_M
+#define MAX_M 1
+#endif
+#ifndef S_COLS_V4
+#define S_COLS_V4 192
+#endif
+#ifndef USE_SX
+#define USE_SX 1
+#endif
+layout(local_size_x = FAST_WG) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(push_constant) uniform P {
+    uint64_t w;
+    uint64_t stride;
+    U32 desc;
+    V4 x;
+    F32 y;
+    uint rows;
+    uint cols;
+    uint xg;
+    uint bucket;
+    uint base;
+    float lim;
+} p;
+
+uint e2m1_pair_f16(uint x) { return ((x & 0x00070007u) << 9u) | ((x & 0x00080008u) << 12u); }
+float finish_val(float s) {
+    if (p.lim > 0.0) { s = max(0.0, p.lim * tanh(s / p.lim)); s *= s; }
+    return s;
+}
+
+#if USE_SX
+shared f16vec4 s_x[MAX_M * S_COLS_V4];
+#endif
+
+void main() {
+    uint gy = gl_WorkGroupID.y;
+    if (gy >= p.desc.v[p.bucket]) return;
+    uint dw = 24u + (p.base + gy) * 8u;
+    int e = int(p.desc.v[dw]);
+    uint u = min(p.desc.v[dw + 1u], uint(MAX_M));
+    if (e < 0 || u == 0u) return;
+
+    uint slots[MAX_M];
+    uint xbase[MAX_M];
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+        uint sm = m < u ? p.desc.v[dw + 2u + m] : p.desc.v[dw + 2u];
+        slots[m] = sm;
+        xbase[m] = ((sm / p.xg) * p.cols) >> 2u;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint nb = p.cols >> 5u;
+#if USE_SX
+    uint nv4 = p.cols >> 2u;
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+        if (m < u) {
+            uint xb = xbase[m];
+            uint sb = m * uint(S_COLS_V4);
+            for (uint i = tid; i < nv4; i += FAST_WG) s_x[sb + i] = f16vec4(p.x.v[xb + i]);
+        }
+    }
+    barrier();
+#endif
+
+    const uint RPW = uint(FAST_WG) / uint(LPR);
+    uint row = gl_WorkGroupID.x * RPW + (tid / uint(LPR));
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint64_t wbase = p.w + uint64_t(e) * p.stride;
+    uint64_t ebase = wbase + uint64_t(p.rows) * uint64_t(nb) * 16ul;
+
+    float acc[MAX_M];
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = 0.0;
+    if (row < p.rows) {
+        for (uint i = l_in_row; i < nb; i += uint(LPR)) {
+            uint idx = row * nb + i;
+            uvec4 q = U4R(wbase + uint64_t(idx) * 16ul).v[0];
+            uint eb = uint(U8(ebase).v[idx]);
+            float d = uintBitsToFloat((min(eb, 240u) + 14u) << 23u);
+            uint xv = i * 8u;
+            uint qa[4] = uint[4](q.x, q.y, q.z, q.w);
+            f16vec4 s4[MAX_M];
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) s4[m] = f16vec4(0.0);
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                uint lo = qa[c] & 0x0F0F0F0Fu, hi = (qa[c] >> 4u) & 0x0F0F0F0Fu;
+                f16vec2 l0 = unpackFloat2x16(e2m1_pair_f16(lo));
+                f16vec2 l1 = unpackFloat2x16(e2m1_pair_f16(lo >> 8u));
+                f16vec2 h0 = unpackFloat2x16(e2m1_pair_f16(hi));
+                f16vec2 h1 = unpackFloat2x16(e2m1_pair_f16(hi >> 8u));
+                f16vec4 v0 = f16vec4(l0.x, l1.x, l0.y, l1.y);
+                f16vec4 v1 = f16vec4(h0.x, h1.x, h0.y, h1.y);
+                [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+#if USE_SX
+                    uint sb = m * uint(S_COLS_V4) + xv + c;
+                    s4[m] = fma(s_x[sb], v0, s4[m]);
+                    s4[m] = fma(s_x[sb + 4u], v1, s4[m]);
+#else
+                    uint xo = xbase[m] + xv + c;
+                    s4[m] = fma(f16vec4(p.x.v[xo]), v0, s4[m]);
+                    s4[m] = fma(f16vec4(p.x.v[xo + 4u]), v1, s4[m]);
+#endif
+                }
+            }
+            [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+                float s = (float(s4[m].x) + float(s4[m].y)) + (float(s4[m].z) + float(s4[m].w));
+                acc[m] = fma(s, d, acc[m]);
+            }
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+        if (uint(LPR) >= 32u) acc[m] += subgroupShuffleXor(acc[m], 16u);
+        if (uint(LPR) >= 16u) acc[m] += subgroupShuffleXor(acc[m], 8u);
+        if (uint(LPR) >= 8u)  acc[m] += subgroupShuffleXor(acc[m], 4u);
+        if (uint(LPR) >= 4u)  acc[m] += subgroupShuffleXor(acc[m], 2u);
+        if (uint(LPR) >= 2u)  acc[m] += subgroupShuffleXor(acc[m], 1u);
+        if (l_in_row == 0u && row < p.rows && m < u)
+            p.y.v[slots[m] * p.rows + row] = finish_val(acc[m]);
+    }
+}

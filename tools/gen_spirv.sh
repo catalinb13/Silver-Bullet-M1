@@ -208,3 +208,19 @@ done
 "$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_minp_max.spv" nemo_minp_max.comp
 "$glslc" --target-env=vulkan1.3 -O -DFINAL=1 -o "$out/nemo_minp_max_final.spv" nemo_minp_max.comp
 "$glslc" --target-env=vulkan1.3 -O -DROWCUT=1 -o "$out/nemo_minp_filter_ptr.spv" nemo_minp_filter.comp
+# DFlash2 & verify2 high-throughput kernels (magic-bias FP16 Q6_K/Q5_K M2, split-key vec4 attn, MXFP4 u2 f16 dot).
+"$glslc" --target-env=vulkan1.3 -O -DUSE_SX=1 -DUSE_SBP=0 -DFAST_WG=256 -DLPR=4  -DMAX_M=2 -o "$out/gemvn_q6k_f16_m2_l4_sx.spv" gemvn_q6k_f16_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DUSE_SX=1 -DUSE_SBP=0 -DFAST_WG=256 -DLPR=8  -DMAX_M=2 -o "$out/gemvn_q6k_f16_m2_l8_sx.spv" gemvn_q6k_f16_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DUSE_SX=1 -DUSE_SBP=0 -DFAST_WG=256 -DLPR=16 -DMAX_M=2 -o "$out/gemvn_q6k_f16_m2_l16_sx.spv" gemvn_q6k_f16_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DUSE_SX=0 -DUSE_SBP=1 -DFAST_WG=256 -DLPR=8  -DMAX_M=2 -o "$out/gemvn_q6k_f16_m2_ns.spv" gemvn_q6k_f16_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=2 -o "$out/gemvn_q6k_m2_l4_sx.spv" gemvn_q6k_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q6k_m2_l8_sx.spv" gemvn_q6k_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q6k_m2_lim_l4_sx.spv" gemvn_q6k_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q6k_m2_lim_l8_sx.spv" gemvn_q6k_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=2 -DS_COLS_V4=1024 -o "$out/moe_gemv_u2_mxfp4_dn_h_soa.spv" moe_gemv_u2_mxfp4_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=1 -DS_COLS_V4=192  -DUSE_SX=1 -o "$out/moe_gemv_sched_mxfp4_h_m1.spv"    moe_gemv_sched_mxfp4_h.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=2 -DS_COLS_V4=192  -DUSE_SX=1 -o "$out/moe_gemv_sched_mxfp4_h_m2.spv"    moe_gemv_sched_mxfp4_h.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=4 -DMAX_M=4 -DS_COLS_V4=192  -DUSE_SX=1 -o "$out/moe_gemv_sched_mxfp4_h_m4.spv"    moe_gemv_sched_mxfp4_h.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=4 -DMAX_M=1 -DS_COLS_V4=1024 -DUSE_SX=1 -o "$out/moe_gemv_sched_mxfp4_dn_h_m1.spv" moe_gemv_sched_mxfp4_h.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -DS_COLS_V4=1024 -DUSE_SX=1 -o "$out/moe_gemv_sched_mxfp4_dn_h_m2.spv" moe_gemv_sched_mxfp4_h.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=8 -DMAX_M=4 -DS_COLS_V4=1024 -DUSE_SX=0 -o "$out/moe_gemv_sched_mxfp4_dn_h_m4.spv" moe_gemv_sched_mxfp4_h.comp

@@ -1,0 +1,91 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+// Warp-parallel split-key vec4 online-softmax attention for DFlash2 (hd == 128).
+// Each warp holds the entire query head (32 vec4s) in registers, processes stride-NW keys
+// with 128-bit coalesced K/V loads and zero barriers in the loop, then merges NW partial
+// (m, l, acc) states once at the end via shared memory (6.5x-9.4x faster on M1 Max).
+#ifndef FAST_WG
+#define FAST_WG 512
+#endif
+layout(local_size_x = FAST_WG) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer V4W { vec4 v[]; };
+layout(push_constant) uniform P {
+    F32 q; F32 kc; F32 vc; F32 o;
+    uint nh; uint nkv; uint hd; uint start; uint nt; uint win; uint swa; float scale;
+    U16 o16;
+} p;
+
+const uint NW = FAST_WG / 32u;
+shared float sm[NW];
+shared float sl[NW];
+shared vec4 sacc[NW][32];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint stride4 = p.nkv * 32u;
+    uint base4 = (h / (p.nh / p.nkv)) * 32u;
+    uint qa4 = (t * p.nh + h) * 32u;
+    uint end = p.start + (p.swa != 0u ? t + 1u : p.nt);
+    uint first = p.swa != 0u && end > p.win ? end - p.win : 0u;
+
+    V4 qv = V4(uint64_t(p.q));
+    V4 kv = V4(uint64_t(p.kc));
+    V4 vv = V4(uint64_t(p.vc));
+    vec4 q4 = qv.v[qa4 + lane];
+    float log2e_scale = p.scale * 1.4426950408889634;
+
+    float m = -3.0e38;
+    float l = 0.0;
+    vec4 acc = vec4(0.0);
+
+    for (uint pos = first + warp; pos < end; pos += NW) {
+        uint idx = pos * stride4 + base4 + lane;
+        vec4 k4 = kv.v[idx];
+        float s = warp_sum(dot(q4, k4)) * log2e_scale;
+        vec4 v4 = vv.v[idx];
+        float next_m = max(m, s);
+        float a = exp2(m - next_m);
+        float pr = exp2(s - next_m);
+        acc = fma(acc, vec4(a), v4 * pr);
+        l = fma(l, a, pr);
+        m = next_m;
+    }
+
+    if (lane == 0u) {
+        sm[warp] = m;
+        sl[warp] = l;
+    }
+    sacc[warp][lane] = acc;
+    barrier();
+
+    if (warp == 0u) {
+        float mg = sm[0];
+        [[unroll]] for (uint w = 1u; w < NW; w++) mg = max(mg, sm[w]);
+        float lg = 0.0;
+        vec4 ag = vec4(0.0);
+        [[unroll]] for (uint w = 0u; w < NW; w++) {
+            float lw = sl[w];
+            if (lw > 0.0) {
+                float a = exp2(sm[w] - mg);
+                lg = fma(lw, a, lg);
+                ag = fma(sacc[w][lane], vec4(a), ag);
+            }
+        }
+        vec4 out4 = ag * (1.0 / lg);
+        V4W(uint64_t(p.o)).v[qa4 + lane] = out4;
+        if (uint64_t(p.o16) != 0ul) {
+            uint oa = (qa4 + lane) * 4u;
+            vec4 c = clamp(out4, vec4(-65504.0), vec4(65504.0));
+            U32(uint64_t(p.o16) + uint64_t(oa * 2u)).v[0] = packFloat2x16(f16vec2(c.x, c.y));
+            U32(uint64_t(p.o16) + uint64_t(oa * 2u) + 4ul).v[0] = packFloat2x16(f16vec2(c.z, c.w));
+        }
+    }
+}

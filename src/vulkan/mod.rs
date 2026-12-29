@@ -147,9 +147,17 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_gemv_sched_mxfp4_dn_m1", include_bytes!("spv/moe_gemv_sched_mxfp4_dn_m1.spv")),
     ("moe_gemv_sched_mxfp4_dn_m2", include_bytes!("spv/moe_gemv_sched_mxfp4_dn_m2.spv")),
     ("moe_gemv_sched_mxfp4_dn_m4", include_bytes!("spv/moe_gemv_sched_mxfp4_dn_m4.spv")),
+    ("moe_gemv_sched_mxfp4_h_m1", include_bytes!("spv/moe_gemv_sched_mxfp4_h_m1.spv")),
+    ("moe_gemv_sched_mxfp4_h_m2", include_bytes!("spv/moe_gemv_sched_mxfp4_h_m2.spv")),
+    ("moe_gemv_sched_mxfp4_h_m4", include_bytes!("spv/moe_gemv_sched_mxfp4_h_m4.spv")),
+    ("moe_gemv_sched_mxfp4_dn_h_m1", include_bytes!("spv/moe_gemv_sched_mxfp4_dn_h_m1.spv")),
+    ("moe_gemv_sched_mxfp4_dn_h_m2", include_bytes!("spv/moe_gemv_sched_mxfp4_dn_h_m2.spv")),
+    ("moe_gemv_sched_mxfp4_dn_h_m4", include_bytes!("spv/moe_gemv_sched_mxfp4_dn_h_m4.spv")),
     ("moe_gemv_u1_mxfp4_soa", include_bytes!("spv/moe_gemv_u1_mxfp4_soa.spv")),
     ("moe_gemv_u2_mxfp4_soa", include_bytes!("spv/moe_gemv_u2_mxfp4_soa.spv")),
+    ("moe_gemv_u2_mxfp4_h_soa", include_bytes!("spv/moe_gemv_u2_mxfp4_h_soa.spv")),
     ("moe_gemv_u2_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_u2_mxfp4_dn_soa.spv")),
+    ("moe_gemv_u2_mxfp4_dn_h_soa", include_bytes!("spv/moe_gemv_u2_mxfp4_dn_h_soa.spv")),
     ("moe_gemv_u4_mxfp4_soa", include_bytes!("spv/moe_gemv_u4_mxfp4_soa.spv")),
     ("moe_gemv_u4_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_u4_mxfp4_dn_soa.spv")),
     ("gemv_f_q5k_u4", include_bytes!("spv/gemv_f_q5k_u4.spv")),
@@ -168,6 +176,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_bf16_l32_m2", include_bytes!("spv/gemvn_bf16_l32_m2.spv")),
     ("gemvn_q6k_m2_w256_soa", include_bytes!("spv/gemvn_q6k_m2_w256_soa.spv")),
     ("gemvn_q6k_m2_lim_w256_soa", include_bytes!("spv/gemvn_q6k_m2_lim_w256_soa.spv")),
+    ("gemvn_q6k_m2_l4_sx", include_bytes!("spv/gemvn_q6k_m2_l4_sx.spv")),
+    ("gemvn_q6k_m2_l8_sx", include_bytes!("spv/gemvn_q6k_m2_l8_sx.spv")),
+    ("gemvn_q6k_m2_lim_l4_sx", include_bytes!("spv/gemvn_q6k_m2_lim_l4_sx.spv")),
+    ("gemvn_q6k_m2_lim_l8_sx", include_bytes!("spv/gemvn_q6k_m2_lim_l8_sx.spv")),
     ("gemvn_bf16_pair_m2", include_bytes!("spv/gemvn_bf16_pair_m2.spv")),
     ("gemvn_bf16_pair_m4", include_bytes!("spv/gemvn_bf16_pair_m4.spv")),
     ("gemvn_bf16_m4", include_bytes!("spv/gemvn_bf16_m4.spv")),
@@ -184,6 +196,11 @@ const SPV: &[(&str, &[u8])] = &[
 ("f32_to_f16", include_bytes!("spv/f32_to_f16.spv")),
     ("gemvn_q6k_f16_m4_soa", include_bytes!("spv/gemvn_q6k_f16_m4_soa.spv")),
     ("gemvn_q6k_f16_m2_soa", include_bytes!("spv/gemvn_q6k_f16_m2_soa.spv")),
+    ("gemvn_q6k_f16_m2_l4_sx", include_bytes!("spv/gemvn_q6k_f16_m2_l4_sx.spv")),
+    ("gemvn_q6k_f16_m2_l8_sx", include_bytes!("spv/gemvn_q6k_f16_m2_l8_sx.spv")),
+    ("gemvn_q6k_f16_m2_l16_sx", include_bytes!("spv/gemvn_q6k_f16_m2_l16_sx.spv")),
+    ("gemvn_q6k_f16_m2_ns", include_bytes!("spv/gemvn_q6k_f16_m2_ns.spv")),
+    ("gemvn_q5k_f16_sx", include_bytes!("spv/gemvn_q5k_f16_sx.spv")),
     ("gemvn_q4_f16_m2_soa", include_bytes!("spv/gemvn_q4_f16_m2_soa.spv")),
     ("gemvn_q5_0_f16_m2_soa", include_bytes!("spv/gemvn_q5_0_f16_m2_soa.spv")),
     ("gemvn_q8_f16_m2_soa", include_bytes!("spv/gemvn_q8_f16_m2_soa.spv")),
@@ -337,6 +354,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_attend2_f16", include_bytes!("spv/nemo_attend2_f16.spv")),
     ("nemo_attn_rows", include_bytes!("spv/nemo_attn_rows.spv")),
     ("dflash_attn_rows", include_bytes!("spv/dflash_attn_rows.spv")),
+    ("dflash_attn_sv", include_bytes!("spv/dflash_attn_sv.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     ("nemo_attn_chunk_cm", include_bytes!("spv/nemo_attn_chunk_cm.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
@@ -1920,8 +1938,11 @@ impl Vk {
                         return self.run(kname, &[], [rows.div_ceil(rpw), n_tiles, 1], &args);
                     }
                     Some(2) => {
+                        let use_mx_h = std::env::var_os("STRATA_VK_NO_MX_H").is_none();
                         let (kname, rpw) = match (soa_ok, cols >= 2048) {
+                            (true, true) if use_mx_h && cols <= 4096 => ("moe_gemv_u2_mxfp4_dn_h_soa", 64),
                             (true, true) => ("moe_gemv_u2_mxfp4_dn_soa", 64),
+                            (true, false) if use_mx_h && cols <= 768 => ("moe_gemv_u2_mxfp4_h_soa", 32),
                             (true, false) => ("moe_gemv_u2_mxfp4_soa", 32),
                             (false, _) => ("moe_gemv_u2_mxfp4", 4),
                         };
@@ -2179,11 +2200,15 @@ impl Vk {
                     let rem = nt - off;
                     let cnt = rem.min(max_chunk);
                     if ty == Q6K && cnt <= 2 && !approx_q8 && std::env::var_os("STRATA_VK_Q6_F16_ONLY").is_none() {
-                        let (kname, rpw) = if rows <= 4096 {
-                            ("gemvn_q6k_m2_w256_soa", 32)
-                        } else { ("gemvn_q6k_m2_soa", 16) };
                         let xa = x + (4 * off * xs) as u64;
                         let ya = y + (4 * off * ys) as u64;
+                        let (kname, rpw) = if rows <= 4096 && cols <= 3072 && (cols & 255) == 0 && (xa & 15) == 0 && (xs & 3) == 0
+                            && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none()
+                        {
+                            if rows >= 3584 { ("gemvn_q6k_m2_l4_sx", 64) } else { ("gemvn_q6k_m2_l8_sx", 32) }
+                        } else if rows <= 4096 {
+                            ("gemvn_q6k_m2_w256_soa", 32)
+                        } else { ("gemvn_q6k_m2_soa", 16) };
                         self.run(kname, &[], [rows.div_ceil(rpw), 1, 1],
                                  &[&w_ptr, &xa, &ya, &(rows as u32), &(cols as u32), &(xs as u32), &(ys as u32), &(cnt as u32), &scale])?;
                         off += cnt;
@@ -2203,11 +2228,12 @@ impl Vk {
                         if st.batch { st.packed_x = Some(key); }
                     }
                     let (kname, rpw) = match ty {
-                        Q6K if cnt <= 2 => ("gemvn_q6k_f16_m2_soa", 16),
+                        Q6K if cnt <= 2 => q6k_f16_m2_kernel(rows, cols),
                         Q6K => ("gemvn_q6k_f16_m4_soa", 16),
                         Q8_0 => ("gemvn_q8_f16_m2_soa", 16),
                         Q4_0 => ("gemvn_q4_f16_m2_soa", 16),
                         Q5_0 => ("gemvn_q5_0_f16_m2_soa", 16),
+                        Q5K if cnt <= 2 && cols <= 3072 && (cols & 255) == 0 && std::env::var_os("STRATA_VK_NO_Q5K_M2_SX").is_none() => ("gemvn_q5k_f16_sx", 128),
                         Q5K if cnt <= 2 => ("gemvn_q5k_f16_m2", 16),
                         Q5K => ("gemvn_q5k_f16_m4", 16),
                         _ => return Ok(false),
@@ -2259,6 +2285,20 @@ impl Vk {
     }
 }
 
+fn q6k_f16_m2_kernel(rows: usize, cols: usize) -> (&'static str, usize) {
+    if std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_some() || !cols.is_multiple_of(256) {
+        ("gemvn_q6k_f16_m2_soa", 16)
+    } else if cols <= 3072 && rows >= 8192 {
+        ("gemvn_q6k_f16_m2_l4_sx", 64)
+    } else if cols <= 3072 && rows >= 2048 {
+        ("gemvn_q6k_f16_m2_l8_sx", 32)
+    } else if cols <= 3072 {
+        ("gemvn_q6k_f16_m2_l16_sx", 16)
+    } else {
+        ("gemvn_q6k_f16_m2_ns", 32)
+    }
+}
+
 fn fast_moe_gemv_soa_kernel(ty: GgmlType, cols: usize) -> Option<(&'static str, usize)> {
     use GgmlType::*;
     match ty {
@@ -2278,6 +2318,16 @@ fn fast_sched_moe_kernel(ty: GgmlType, bucket: usize, cols: usize, soa: bool) ->
     let m = match bucket { 0 => 1, 1 => 2, 2 => 4, _ => return None };
     match ty {
         MXFP4 if !soa => None,
+        MXFP4 if (2048..=4096).contains(&cols) && std::env::var_os("STRATA_VK_NO_MX_H").is_none() => Some(match m {
+            1 => ("moe_gemv_sched_mxfp4_dn_h_m1", 32),
+            2 => ("moe_gemv_sched_mxfp4_dn_h_m2", 32),
+            _ => ("moe_gemv_sched_mxfp4_dn_h_m4", 16),
+        }),
+        MXFP4 if cols <= 768 && std::env::var_os("STRATA_VK_NO_MX_H").is_none() => Some(match m {
+            1 => ("moe_gemv_sched_mxfp4_h_m1", 64),
+            2 => ("moe_gemv_sched_mxfp4_h_m2", 64),
+            _ => ("moe_gemv_sched_mxfp4_h_m4", 64),
+        }),
         MXFP4 if cols >= 2048 => Some(match m {
             1 => ("moe_gemv_sched_mxfp4_dn_m1", 32),
             2 => ("moe_gemv_sched_mxfp4_dn_m2", 16),
@@ -2915,7 +2965,7 @@ impl Backend for Vk {
             return Ok(false);
         }
         let (kname, rpw) = match (w.ty, nt) {
-            (GgmlType::Q6K, 1..=2) => ("gemvn_q6k_f16_m2_soa", 16),
+            (GgmlType::Q6K, 1..=2) => q6k_f16_m2_kernel(w.rows, w.cols),
             (GgmlType::Q6K, _) => ("gemvn_q6k_f16_m4_soa", 16),
             (GgmlType::Q8_0, 1..=2) => ("gemvn_q8_f16_m2_soa", 16),
             _ => return Ok(false),
@@ -2931,6 +2981,9 @@ impl Backend for Vk {
             return Ok(false);
         }
         let (kname, rpw) = match w.ty {
+            GgmlType::Q6K if w.rows <= 4096 && w.cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none() => {
+                if w.rows >= 3584 { ("gemvn_q6k_m2_lim_l4_sx", 64) } else { ("gemvn_q6k_m2_lim_l8_sx", 32) }
+            }
             GgmlType::Q6K if w.rows <= 4096 => ("gemvn_q6k_m2_lim_w256_soa", 32),
             GgmlType::Q6K => ("gemvn_q6k_m2_lim_soa", 16),
             _ => ("gemvn_q8_m2_lim_soa", 16),
@@ -4032,14 +4085,17 @@ impl Backend for Vk {
     }
     fn dflash_attn_f16(&self, q: u64, kc: u64, vc: u64, o: u64, o16: u64, nh: usize, nkv: usize, hd: usize,
                        start: usize, b_len: usize, win: usize, swa: bool, scale: f32) -> anyhow::Result<bool> {
+        let sv = hd == 128 && (q & 15) == 0 && (kc & 15) == 0 && (vc & 15) == 0 && (o & 15) == 0 && (o16 & 3) == 0
+            && std::env::var_os("STRATA_VK_NO_DFLASH_ATTN_SV").is_none();
         let rows = self.0.nemo_rows && hd == 128 && b_len <= 4 && start >= 32;
+        let fast = if sv { "dflash_attn_sv" } else if rows { "dflash_attn_rows" } else { "dflash_attn_f16" };
         let dispatch = |kernel| self.run(kernel, &[], [nh, b_len, 1], &[&q, &kc, &vc, &o,
                  &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(b_len as u32), &(win as u32), &(swa as u32), &scale, &o16]);
-        if rows && self.0.check_nemo_rows {
+        if (sv || rows) && self.0.check_nemo_rows {
             self.check_attention("draft", o, o16, nh * b_len * hd,
-                || dispatch("dflash_attn_f16"), || dispatch("dflash_attn_rows"))?;
+                || dispatch("dflash_attn_f16"), || dispatch(fast))?;
         } else {
-            dispatch(if rows { "dflash_attn_rows" } else { "dflash_attn_f16" })?;
+            dispatch(fast)?;
         }
         Ok(true)
     }
