@@ -1,19 +1,20 @@
 #version 460
 #pragma use_vulkan_memory_model
 #extension GL_EXT_control_flow_attributes : require
-layout(local_size_x = 256) in;
+layout(local_size_x = 128) in;
 #include "common.glsl"
 // NemoChonk recurrent layer, a chunk of nt tokens, step 2: per token the decay, the 3 Householder updates of the
 // delta-net state, the read and the output gate, as nemo_gdp does for one token (the per-head RMS norm is
 // nemo_gdp_norm's). Each workgroup (8 warps, 256 invocations) owns 32 value rows of one head (grid [h, ceil(dv/32), 1]
 // -> 48 WGs for h=24, dv=64, filling all 32 M1 Max cores). Preloads TILE_T=4 tokens of q/k/v/alpha/beta into shared
 // memory with coalesced loads so there is only 1 barrier per 4 tokens and zero q/k register arrays (low GPRs).
-layout(push_constant) uniform P { F32 mixed; F32 al; F32 be; F32 gt; F32 dtb; F32 a; F32 state; F32 o;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P { F32 mixed; F32 al; F32 be; F32 gt; F32 dtb; F32 a; V4 state; F32 o;
 #ifdef SNAP_STATE
-                                  F32 snap_st;
+                                  V4 snap_st;
 #endif
                                   uint h; uint dv; uint nt; uint ch; float scale; float dmin; uint has_min; } p;
-const uint DK = 128u, EPL = 16u, TILE_T = 4u, ROWS_WG = 32u;
+const uint DK = 128u, DK4 = 32u, EPL4 = 4u, TILE_T = 4u, ROWS_WG = 16u;
 shared float sq[TILE_T][DK];
 shared float sk0[TILE_T][DK];
 shared float sk1[TILE_T][DK];
@@ -31,27 +32,22 @@ void main() {
     bool live = j < dv;
     uint row = hd * dv + j;
     float dtb = p.dtb.v[hd], a_h = p.a.v[hd];
-    float st[EPL];
-    [[unroll]] for (uint m = 0u; m < EPL; m++) st[m] = live ? p.state.v[row * DK + sub + 8u * m] : 0.0;
+    vec4 st[EPL4];
+    [[unroll]] for (uint m = 0u; m < EPL4; m++) st[m] = live ? p.state.v[row * DK4 + sub + 8u * m] : vec4(0.0);
 
     for (uint t0 = 0u; t0 < p.nt; t0 += TILE_T) {
         uint tlim = min(TILE_T, p.nt - t0);
-        uint k_col = tid & 127u;
-        uint k_half = tid >> 7u;  // 0 or 1
-        // Coalesced preload of q, k0, k1, k2 for TILE_T tokens (2 tokens per pass of 256 threads).
-        [[unroll]] for (uint tk = 0u; tk < TILE_T; tk += 2u) {
-            uint tt = tk + k_half;
-            if (tt < tlim) {
-                uint tb = (t0 + tt) * ch + hd * DK + k_col;
-                sq[tt][k_col] = p.mixed.v[tb];
-                sk0[tt][k_col] = p.mixed.v[tb + h * DK];
-                sk1[tt][k_col] = p.mixed.v[tb + 2u * h * DK];
-                sk2[tt][k_col] = p.mixed.v[tb + 3u * h * DK];
-            }
+        // Coalesced preload of q, k0, k1, k2 for TILE_T tokens (128 threads = 1 token per pass).
+        for (uint tt = 0u; tt < tlim; tt++) {
+            uint tb = (t0 + tt) * ch + hd * DK + tid;
+            sq[tt][tid] = p.mixed.v[tb];
+            sk0[tt][tid] = p.mixed.v[tb + h * DK];
+            sk1[tt][tid] = p.mixed.v[tb + 2u * h * DK];
+            sk2[tt][tid] = p.mixed.v[tb + 3u * h * DK];
         }
-        // Coalesced preload of v0, v1, v2 for the 32 rows of this workgroup.
+        // Coalesced preload of v0, v1, v2 for the 16 rows of this workgroup.
         if (tid < TILE_T * ROWS_WG) {
-            uint tt = tid >> 5u, rr = tid & 31u;
+            uint tt = tid >> 4u, rr = tid & 15u;
             if (tt < tlim && j0 + rr < dv) {
                 uint vb = (t0 + tt) * ch + 4u * h * DK + hd * dv + j0 + rr;
                 sv[tt][rr] = p.mixed.v[vb];
@@ -76,16 +72,39 @@ void main() {
                 float v0 = sv[tt][jr], v1 = sv[tt][ROWS_WG + jr], v2 = sv[tt][2u * ROWS_WG + jr];
                 float b0 = sb[tt][0], b1 = sb[tt][1], b2 = sb[tt][2];
                 float d = 0.0;
-                [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] *= e; d += st[m] * sk0[tt][sub + 8u * m]; }
+                [[unroll]] for (uint m = 0u; m < EPL4; m++) {
+                    uint c = (sub + 8u * m) * 4u;
+                    vec4 k0 = vec4(sk0[tt][c], sk0[tt][c+1u], sk0[tt][c+2u], sk0[tt][c+3u]);
+                    st[m] *= e;
+                    d += dot(st[m], k0);
+                }
                 float delta = (v0 - lsum(d)) * b0;
                 d = 0.0;
-                [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] += delta * sk0[tt][sub + 8u * m]; d += st[m] * sk1[tt][sub + 8u * m]; }
+                [[unroll]] for (uint m = 0u; m < EPL4; m++) {
+                    uint c = (sub + 8u * m) * 4u;
+                    vec4 k0 = vec4(sk0[tt][c], sk0[tt][c+1u], sk0[tt][c+2u], sk0[tt][c+3u]);
+                    vec4 k1 = vec4(sk1[tt][c], sk1[tt][c+1u], sk1[tt][c+2u], sk1[tt][c+3u]);
+                    st[m] += delta * k0;
+                    d += dot(st[m], k1);
+                }
                 delta = (v1 - lsum(d)) * b1;
                 d = 0.0;
-                [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] += delta * sk1[tt][sub + 8u * m]; d += st[m] * sk2[tt][sub + 8u * m]; }
+                [[unroll]] for (uint m = 0u; m < EPL4; m++) {
+                    uint c = (sub + 8u * m) * 4u;
+                    vec4 k1 = vec4(sk1[tt][c], sk1[tt][c+1u], sk1[tt][c+2u], sk1[tt][c+3u]);
+                    vec4 k2 = vec4(sk2[tt][c], sk2[tt][c+1u], sk2[tt][c+2u], sk2[tt][c+3u]);
+                    st[m] += delta * k1;
+                    d += dot(st[m], k2);
+                }
                 delta = (v2 - lsum(d)) * b2;
                 d = 0.0;
-                [[unroll]] for (uint m = 0u; m < EPL; m++) { st[m] += delta * sk2[tt][sub + 8u * m]; d += st[m] * sq[tt][sub + 8u * m]; }
+                [[unroll]] for (uint m = 0u; m < EPL4; m++) {
+                    uint c = (sub + 8u * m) * 4u;
+                    vec4 k2 = vec4(sk2[tt][c], sk2[tt][c+1u], sk2[tt][c+2u], sk2[tt][c+3u]);
+                    vec4 qv = vec4(sq[tt][c], sq[tt][c+1u], sq[tt][c+2u], sq[tt][c+3u]);
+                    st[m] += delta * k2;
+                    d += dot(st[m], qv);
+                }
                 float res = lsum(d) * p.scale;
                 if (sub == 0u) {
                     uint out_i = ((t0 + tt) * h + hd) * dv + j;
@@ -93,13 +112,13 @@ void main() {
                 }
 #ifdef SNAP_STATE
                 if (t0 + tt + 1u < p.nt) {
-                    uint snap_base = ((t0 + tt) * h * dv + row) * DK + sub;
-                    [[unroll]] for (uint m = 0u; m < EPL; m++) p.snap_st.v[snap_base + 8u * m] = st[m];
+                    uint snap_base = ((t0 + tt) * h * dv + row) * DK4 + sub;
+                    [[unroll]] for (uint m = 0u; m < EPL4; m++) p.snap_st.v[snap_base + 8u * m] = st[m];
                 }
 #endif
             }
         }
-        barrier();
+        if (t0 + TILE_T < p.nt) barrier();
     }
-    if (live) [[unroll]] for (uint m = 0u; m < EPL; m++) p.state.v[row * DK + sub + 8u * m] = st[m];
+    if (live) [[unroll]] for (uint m = 0u; m < EPL4; m++) p.state.v[row * DK4 + sub + 8u * m] = st[m];
 }

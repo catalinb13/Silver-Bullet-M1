@@ -3821,7 +3821,7 @@ pub(crate) mod dev {
             // Restrict to explicit direct verification experiments while
             // comparing the fast path against the previous host fallback.
             let inv_words = if np % 4 != 0 && direct.is_some()
-                && std::env::var_os("STRATA_NEMO_ALIGN_EXPERTS").is_some() {
+                && std::env::var_os("STRATA_NEMO_NO_ALIGN_EXPERTS").is_none() {
                 (3 * np).next_multiple_of(4) - 2 * np
             } else { np };
             let words = [nt * ne, nt * nl, nt * nu, nt * nd, np, np, inv_words, nt * nl, np * nf, np * nl, sched_words];

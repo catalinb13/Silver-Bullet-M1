@@ -1,58 +1,63 @@
 #version 460
 #pragma use_vulkan_memory_model
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 layout(local_size_x = 128) in;
 #include "common.glsl"
-// NemoChonk MoE finish for single-token decode (nt=1): weighted expert down combine + RMS norm +
-// latent_up Q8_0 SoA GEMV + shared add in one dispatch (eliminates combine_norm barrier and comb/normed round-trip).
-// Upgrades: vec4 shared sx4[256] (eliminates 32 scalar smem reads/block), drops extra inv_s barrier,
-// and precomputes block x-sum bias so 8x(-128.0) subtracts are eliminated from the inner loop!
+// Fast NemoChonk MoE finish for single-token decode (nt=1): coalesced vec4 combine + RMSNorm +
+// magic-bias FP16 latent_up Q8_0 SoA GEMV + shared add in one dispatch.
+// 1.5 KB shared memory (f16vec4 sx[192]), 2 barriers total, 16B uvec4 Q8 loads.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
 layout(push_constant) uniform P {
-    F32 down; F32 wts; F32 rnorm; F32 shp; F32 y;
+    V4 down; F32 wts; V4 rnorm; F32 shp; F32 y;
     uint64_t w;
     uint rows; uint cols; uint ys; uint nl; uint k; uint nt; float eps;
 } p;
-shared vec4 sx4[256];
-shared float s_sm[32];
+
+shared f16vec4 sx[192];
+shared float s_red[4];
+
+f16vec4 q8_m16(uint q) {
+    uint m = q ^ 0x80808080u;
+    f16vec2 a = unpackFloat2x16((m & 0x00FF00FFu) | 0x64006400u);
+    f16vec2 b = unpackFloat2x16(((m >> 8u) & 0x00FF00FFu) | 0x64006400u);
+    return f16vec4(a.x, b.x, a.y, b.y) - float16_t(1152.0);
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint nl = p.nl, k = p.k;
-    float ss = 0.0;
-    uint nl_pad = (nl + 127u) & ~127u;
-    for (uint i = tid; i < nl_pad; i += 128u) {
-        precise float acc = 0.0;
-        if (i < nl) {
-            for (uint j = 0u; j < k; j++) {
-                float w = p.wts.v[j];
-                if (w != 0.0) acc = fma(w, p.down.v[j * nl + i], acc);
-            }
-        }
-        float v0 = acc;
-        ss = fma(v0, v0, ss);
-        float v1 = subgroupShuffleXor(v0, 1u);
-        float v2 = subgroupShuffleXor(v0, 2u);
-        float v3 = subgroupShuffleXor(v0, 3u);
-        if ((tid & 3u) == 0u && i < nl) sx4[i >> 2u] = vec4(v0, v1, v2, v3);
-    }
-    // Single block_sum -> every invocation gets total (eliminates inv_s shared var + 1 full barrier!)
-    float inv = inversesqrt(block_sum(ss) / float(nl) + p.eps);
     uint nl4 = nl >> 2u;
-    for (uint i = tid; i < nl4; i += 128u) {
-        uint b = i << 2u;
-        vec4 rn = vec4(p.rnorm.v[b], p.rnorm.v[b + 1u], p.rnorm.v[b + 2u], p.rnorm.v[b + 3u]);
-        sx4[i] = sx4[i] * inv * rn;
+    vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+    float ss = 0.0;
+    if (tid < nl4) {
+        for (uint j = 0u; j < k; j++) {
+            float w0 = p.wts.v[j];
+            if (w0 != 0.0) a0 = fma(vec4(w0), p.down.v[j * nl4 + tid], a0);
+        }
+        ss = dot(a0, a0);
     }
-    barrier();
-    uint nb = nl >> 5u;
-    if (tid < nb) {
-        uint o = tid << 3u;
-        vec4 s = sx4[o] + sx4[o+1u] + sx4[o+2u] + sx4[o+3u] + sx4[o+4u] + sx4[o+5u] + sx4[o+6u] + sx4[o+7u];
-        s_sm[tid] = ((s.x + s.y) + (s.z + s.w)) * 128.0;
+    uint t2 = tid + 128u;
+    if (t2 < nl4) {
+        for (uint j = 0u; j < k; j++) {
+            float w0 = p.wts.v[j];
+            if (w0 != 0.0) a1 = fma(vec4(w0), p.down.v[j * nl4 + t2], a1);
+        }
+        ss += dot(a1, a1);
     }
+    ss = warp_sum(ss);
+    if (LANE == 0u) s_red[WARP] = ss;
     barrier();
+    float inv = inversesqrt(warp_sum(LANE < 4u ? s_red[LANE] : 0.0) / float(nl) + p.eps);
+    if (tid < nl4) sx[tid] = f16vec4(a0 * inv * p.rnorm.v[tid]);
+    if (t2 < nl4) sx[t2] = f16vec4(a1 * inv * p.rnorm.v[t2]);
+    barrier();
+
     uint r_in_wg = tid >> 2u, l_in_row = tid & 3u;
     uint row = gl_WorkGroupID.x * 32u + r_in_wg;
+    uint nb = nl >> 5u;
     uint64_t d_base = p.w + uint64_t(p.rows) * uint64_t(nb) * 32ul;
     float acc = 0.0;
     if (row < p.rows) {
@@ -62,21 +67,12 @@ void main() {
             uvec4 q1 = U4R(p.w + uint64_t(idx) * 32ul + 16ul).v[0];
             float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
             uint b = i << 3u;
-            float s = dot(sx4[b + 0u], vec4(unpack8(q0.x ^ 0x80808080u)))
-                    + dot(sx4[b + 1u], vec4(unpack8(q0.y ^ 0x80808080u)))
-                    + dot(sx4[b + 2u], vec4(unpack8(q0.z ^ 0x80808080u)))
-                    + dot(sx4[b + 3u], vec4(unpack8(q0.w ^ 0x80808080u)))
-                    + dot(sx4[b + 4u], vec4(unpack8(q1.x ^ 0x80808080u)))
-                    + dot(sx4[b + 5u], vec4(unpack8(q1.y ^ 0x80808080u)))
-                    + dot(sx4[b + 6u], vec4(unpack8(q1.z ^ 0x80808080u)))
-                    + dot(sx4[b + 7u], vec4(unpack8(q1.w ^ 0x80808080u)))
-                    - s_sm[i];
-            acc = fma(s, d, acc);
+            f16vec4 s = fma(sx[b + 0u], q8_m16(q0.x), fma(sx[b + 1u], q8_m16(q0.y), fma(sx[b + 2u], q8_m16(q0.z), sx[b + 3u] * q8_m16(q0.w))));
+            s += fma(sx[b + 4u], q8_m16(q1.x), fma(sx[b + 5u], q8_m16(q1.y), fma(sx[b + 6u], q8_m16(q1.z), sx[b + 7u] * q8_m16(q1.w))));
+            acc = fma((float(s.x) + float(s.y)) + (float(s.z) + float(s.w)), d, acc);
         }
     }
     acc += subgroupShuffleXor(acc, 2u);
     acc += subgroupShuffleXor(acc, 1u);
-    if (l_in_row == 0u && row < p.rows) {
-        p.y.v[row] = acc + p.shp.v[row];
-    }
+    if (l_in_row == 0u && row < p.rows) p.y.v[row] = acc + p.shp.v[row];
 }

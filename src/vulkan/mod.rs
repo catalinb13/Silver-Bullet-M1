@@ -3574,7 +3574,7 @@ impl Backend for Vk {
                           ys: usize, nl: usize, k: usize, eps: f32) -> anyhow::Result<bool> {
         if w.ty != GgmlType::Q8_0 || !w.soa || w.scale != 1.0 || nl != 768 || w.cols != nl
             || w.rows == 0 || !w.cols.is_multiple_of(32) || (w.ptr & 15) != 0 || (out & 3) != 0
-            || (shared & 3) != 0 || (down & 3) != 0 || (wts & 3) != 0 || (rnorm & 3) != 0 || ys < w.rows {
+            || (shared & 3) != 0 || (down & 15) != 0 || (wts & 3) != 0 || (rnorm & 15) != 0 || ys < w.rows {
             return Ok(false);
         }
         self.run("nemo_moe_lat_fused", &[], [w.rows.div_ceil(32), 1, 1],
@@ -3586,7 +3586,7 @@ impl Backend for Vk {
                              ys: usize, nl: usize, k: usize, eps: f32) -> anyhow::Result<bool> {
         if w.ty != GgmlType::Q8_0 || !w.soa || w.scale != 1.0 || nl != 768 || w.cols != nl
             || w.rows == 0 || !w.cols.is_multiple_of(32) || (w.ptr & 15) != 0 || (out & 3) != 0
-            || (shared & 3) != 0 || (down & 3) != 0 || (wts & 3) != 0 || (rnorm & 3) != 0 || ys < w.rows {
+            || (shared & 3) != 0 || (down & 15) != 0 || (wts & 3) != 0 || (rnorm & 15) != 0 || ys < w.rows {
             return Ok(false);
         }
         self.run("nemo_moe_lat_fused_m1", &[], [w.rows.div_ceil(32), 1, 1],
@@ -3876,14 +3876,14 @@ impl Backend for Vk {
                 return self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps]);
             }
         }
-        self.run("nemo_gdp_scan", &[], [h, dv.div_ceil(32), 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
+        self.run("nemo_gdp_scan", &[], [h, dv.div_ceil(16), 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o,
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
     fn nemo_gdp_scan_snap(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, snap_st: u64,
                           h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan_snap: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
-        self.run("nemo_gdp_scan_snap", &[], [h, dv.div_ceil(32), 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o, &snap_st,
+        self.run("nemo_gdp_scan_snap", &[], [h, dv.div_ceil(16), 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o, &snap_st,
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
