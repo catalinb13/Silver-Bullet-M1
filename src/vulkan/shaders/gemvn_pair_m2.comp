@@ -1,7 +1,11 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : require
-// Exact target m2 zero-barrier SoA GEMV over two same-type matrices sharing one f32 activation (nt <= 2).
-// Preserves the per-matrix row mapping and reduction order of gemvn_f_soa.comp's non-F16 m2 kernels.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Target m2 zero-barrier SoA GEMV over two same-type matrices sharing one f32 activation (nt <= 2).
+// FAST_T == 8 uses magic-bias FP16 q8_m16 (1.55x faster on 3072x3072 on M1 Max, relL2 = 3.1e-4).
+// FAST_T == 14 with USE_SX=1 (cols <= 3072) uses magic-bias FP16 q6_m16 + 12 KB s_x + low-reg split
+// (1.36x-1.42x faster on 9216+4608x3072, 207 -> 283 GB/s on M1 Max).
 #ifndef FAST_T
 #define FAST_T 14
 #endif
@@ -23,9 +27,27 @@ layout(push_constant) uniform P {
 } p;
 int sb_(uint x) { return int(x << 24u) >> 24; }
 vec4 u32_i8(uint q) { return vec4(unpack8(q ^ 0x80808080u)) - 128.0; }
+#if FAST_T == 14 && defined(USE_SX)
+shared f16vec4 s_x[2][768];
+f16vec4 q6_m16(uint ql, uint qh) {
+    uint m = (ql & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4u);
+    f16vec2 a = unpackFloat2x16((m & 0x00FF00FFu) | 0x64006400u);
+    f16vec2 b = unpackFloat2x16(((m >> 8u) & 0x00FF00FFu) | 0x64006400u);
+    return f16vec4(a.x, b.x, a.y, b.y) - float16_t(1056.0);
+}
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint xs4 = p.xs >> 2u;
+#if FAST_T == 14 && defined(USE_SX)
+    uint nv4 = p.cols >> 2u;
+    for (uint i = tid; i < nv4; i += FAST_WG) {
+        s_x[0][i] = f16vec4(p.x.v[i]);
+        s_x[1][i] = f16vec4(p.x.v[(1u < p.nt ? 1u : 0u) * xs4 + i]);
+    }
+    barrier();
+#endif
     const uint RPW = FAST_WG / uint(LPR);
     uint r_in_wg = tid / uint(LPR);
     uint l_in_row = tid & (uint(LPR) - 1u);
@@ -33,9 +55,68 @@ void main() {
     bool first = row < p.ra;
     uint local = first ? row : row - p.ra;
     uint rows = first ? p.ra : p.rb;
-    uint xs4 = p.xs >> 2u;
     float acc[2] = float[2](0.0, 0.0);
-#if FAST_T == 14
+#if FAST_T == 14 && defined(USE_SX)
+    uint nb = p.cols >> 8u;
+    uint N = rows * nb;
+    uint64_t base = first ? uint64_t(p.wa) : uint64_t(p.wb);
+    uint64_t ql_base = base;
+    uint64_t qh_base = ql_base + uint64_t(N) * 128ul;
+    uint64_t sc_base = qh_base + uint64_t(N) * 64ul;
+    uint64_t d_base = sc_base + uint64_t(N) * 16ul;
+    uint j = l_in_row & 3u, n = j >> 1u, h16 = j & 1u;
+    uint ql_u4 = 4u * n + h16, qh_u4 = 2u * n + h16;
+    uint xv_b = 32u * n + 4u * h16;
+    int s_sh = int(8u * h16);
+    uint b_start = l_in_row >> 2u;
+    const uint b_step = max(uint(LPR) >> 2u, 1u);
+    if (local < rows) {
+        for (uint i = b_start; i < nb; i += b_step) {
+            uint idx = local * nb + i;
+            uvec4 ql0 = U4R(ql_base + uint64_t(idx) * 128ul).v[ql_u4];
+            uvec4 ql1 = U4R(ql_base + uint64_t(idx) * 128ul).v[ql_u4 + 2u];
+            uvec4 qh = U4R(qh_base + uint64_t(idx) * 64ul).v[qh_u4];
+            uvec2 scv = U2R(sc_base + uint64_t(idx) * 16ul + uint64_t(8u * n)).v[0];
+            float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+            int sv0 = int(scv.x), sv1 = int(scv.y);
+            float s0 = float(bitfieldExtract(sv0, s_sh, 8));
+            float s1 = float(bitfieldExtract(sv0, s_sh + 16, 8));
+            float s2 = float(bitfieldExtract(sv1, s_sh, 8));
+            float s3 = float(bitfieldExtract(sv1, s_sh + 16, 8));
+            uint xv = i * 64u + xv_b;
+            f16vec4 a0 = f16vec4(0.0), a1 = f16vec4(0.0), b0 = f16vec4(0.0), b1 = f16vec4(0.0);
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                uint a = ql0[k], b = ql1[k], h = qh[k];
+                f16vec4 q = q6_m16(a, h);
+                a0 = fma(s_x[0][xv + k], q, a0);
+                b0 = fma(s_x[1][xv + k], q, b0);
+                q = q6_m16(b, h >> 2u);
+                a1 = fma(s_x[0][xv + 8u + k], q, a1);
+                b1 = fma(s_x[1][xv + 8u + k], q, b1);
+            }
+            float sum0 = fma((float(a0.x)+float(a0.y))+(float(a0.z)+float(a0.w)), s0,
+                             ((float(a1.x)+float(a1.y))+(float(a1.z)+float(a1.w))) * s1);
+            float sum1 = fma((float(b0.x)+float(b0.y))+(float(b0.z)+float(b0.w)), s0,
+                             ((float(b1.x)+float(b1.y))+(float(b1.z)+float(b1.w))) * s1);
+            a0 = f16vec4(0.0); a1 = f16vec4(0.0); b0 = f16vec4(0.0); b1 = f16vec4(0.0);
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                uint a = ql0[k], b = ql1[k], h = qh[k];
+                f16vec4 q = q6_m16(a >> 4u, h >> 4u);
+                a0 = fma(s_x[0][xv + 16u + k], q, a0);
+                b0 = fma(s_x[1][xv + 16u + k], q, b0);
+                q = q6_m16(b >> 4u, h >> 6u);
+                a1 = fma(s_x[0][xv + 24u + k], q, a1);
+                b1 = fma(s_x[1][xv + 24u + k], q, b1);
+            }
+            float t2 = (float(a0.x)+float(a0.y))+(float(a0.z)+float(a0.w));
+            float t3 = (float(a1.x)+float(a1.y))+(float(a1.z)+float(a1.w));
+            float u2 = (float(b0.x)+float(b0.y))+(float(b0.z)+float(b0.w));
+            float u3 = (float(b1.x)+float(b1.y))+(float(b1.z)+float(b1.w));
+            acc[0] = fma(fma(t2, s2, fma(t3, s3, sum0)), d, acc[0]);
+            acc[1] = fma(fma(u2, s2, fma(u3, s3, sum1)), d, acc[1]);
+        }
+    }
+#elif FAST_T == 14
     uint nb = p.cols >> 8u;
     uint N = rows * nb;
     uint64_t base = first ? uint64_t(p.wa) : uint64_t(p.wb);
@@ -96,12 +177,19 @@ void main() {
             uvec2 q0 = U2R(base + uint64_t(idx) * 32ul + uint64_t(jq) * 8ul).v[0];
             float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
             uint xv = i * 8u + jq * 2u;
-            uint qa[2] = uint[2](q0.x, q0.y);
-            [[unroll]] for (uint k = 0u; k < 2u; k++) {
-                vec4 wv = u32_i8(qa[k]) * d;
-                [[unroll]] for (uint m = 0u; m < 2u; m++)
-                    acc[m] += dot(p.x.v[(m < p.nt ? m : 0u) * xs4 + xv + k], wv);
-            }
+            uint m0 = q0.x ^ 0x80808080u;
+            f16vec2 a0 = unpackFloat2x16((m0 & 0x00FF00FFu) | 0x64006400u);
+            f16vec2 b0 = unpackFloat2x16(((m0 >> 8u) & 0x00FF00FFu) | 0x64006400u);
+            f16vec4 w0 = f16vec4(a0.x, b0.x, a0.y, b0.y) - float16_t(1152.0);
+            uint m1 = q0.y ^ 0x80808080u;
+            f16vec2 a1 = unpackFloat2x16((m1 & 0x00FF00FFu) | 0x64006400u);
+            f16vec2 b1 = unpackFloat2x16(((m1 >> 8u) & 0x00FF00FFu) | 0x64006400u);
+            f16vec4 w1 = f16vec4(a1.x, b1.x, a1.y, b1.y) - float16_t(1152.0);
+            f16vec4 s0 = fma(f16vec4(p.x.v[xv]), w0, f16vec4(p.x.v[xv + 1u]) * w1);
+            acc[0] = fma((float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), d, acc[0]);
+            uint x1b = (1u < p.nt ? 1u : 0u) * xs4 + xv;
+            f16vec4 s1 = fma(f16vec4(p.x.v[x1b]), w0, f16vec4(p.x.v[x1b + 1u]) * w1);
+            acc[1] = fma((float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), d, acc[1]);
         }
     }
 #endif

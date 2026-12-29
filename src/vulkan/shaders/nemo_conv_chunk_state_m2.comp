@@ -1,0 +1,36 @@
+#version 460
+// Fast 1-warp (32-thread) vec4 NemoChonk causal conv + group L2 norm + state update + snapshot for nt == 2.
+// Zero barriers, zero shared memory (1.17x faster than 128-thread scalar nemo_conv_chunk_state).
+layout(local_size_x = 32) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(push_constant) uniform P {
+    V4 qkv; V4 state; V4 w; V4 y; V4 prev_state; V4 snap_qkv;
+    uint ch; uint nt; uint nn;
+} p;
+void main() {
+    uint g = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x, c4 = g * 32u + lane, ch4 = p.ch >> 2u;
+    if (c4 >= ch4) return;
+    vec4 s0 = p.state.v[c4], s1 = p.state.v[ch4 + c4], s2 = p.state.v[2u * ch4 + c4];
+    if (uint64_t(p.prev_state) != 0ul) {
+        p.prev_state.v[c4] = s0; p.prev_state.v[ch4 + c4] = s1; p.prev_state.v[2u * ch4 + c4] = s2;
+    }
+    vec4 wa = p.w.v[c4 * 4u], wb = p.w.v[c4 * 4u + 1u], wc = p.w.v[c4 * 4u + 2u], wd = p.w.v[c4 * 4u + 3u];
+    vec4 w0 = vec4(wa.x, wb.x, wc.x, wd.x);
+    vec4 w1 = vec4(wa.y, wb.y, wc.y, wd.y);
+    vec4 w2 = vec4(wa.z, wb.z, wc.z, wd.z);
+    vec4 w3 = vec4(wa.w, wb.w, wc.w, wd.w);
+    vec4 q0 = p.qkv.v[c4], q1 = p.qkv.v[ch4 + c4];
+    if (uint64_t(p.snap_qkv) != 0ul) {
+        p.snap_qkv.v[c4] = q0; p.snap_qkv.v[ch4 + c4] = q1;
+    }
+    vec4 a0 = s0 * w0 + s1 * w1 + s2 * w2 + q0 * w3;
+    vec4 v0 = vec4(silu(a0.x), silu(a0.y), silu(a0.z), silu(a0.w));
+    if (g < p.nn) v0 *= inversesqrt(warp_sum(dot(v0, v0)) + 1e-6);
+    p.y.v[c4] = v0;
+    vec4 a1 = s1 * w0 + s2 * w1 + q0 * w2 + q1 * w3;
+    vec4 v1 = vec4(silu(a1.x), silu(a1.y), silu(a1.z), silu(a1.w));
+    if (g < p.nn) v1 *= inversesqrt(warp_sum(dot(v1, v1)) + 1e-6);
+    p.y.v[ch4 + c4] = v1;
+    p.state.v[c4] = s2; p.state.v[ch4 + c4] = q0; p.state.v[2u * ch4 + c4] = q1;
+}

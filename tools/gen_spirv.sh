@@ -174,10 +174,11 @@ for m in 2 4; do
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_q8_m${m}_soa.spv" gemvn_f_soa.comp
 done
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -o "$out/gemvn_q6k_pair_m2_soa.spv" gemvn_pair_m2.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=128 -DLPR=4 -DUSE_SX=1 -o "$out/gemvn_q6k_pair_m2_l4_sx.spv" gemvn_pair_m2.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q6k_m2_lim_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q8_m2_lim_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -DADD_EPILOGUE=1 -o "$out/gemvn_q8_m2_add_soa.spv" gemvn_f_soa.comp
-"$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -o "$out/gemvn_q8_pair_m2_soa.spv" gemvn_pair_m2.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=8 -DFAST_WG=256 -DLPR=16 -o "$out/gemvn_q8_pair_m2_soa.spv" gemvn_pair_m2.comp
 "$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_moe_lat_fused_m1.spv" nemo_moe_lat_fused_m1.comp
 for m in 4 8; do
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=0 -DFAST_WG=128 -DLPR=8 -DMAX_M=$m -o "$out/gemvn_f32_m${m}.spv" gemvn_f_soa.comp
@@ -203,6 +204,8 @@ done
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=4 -o "$out/gemvn_q6k_f16_m4_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=14 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q6k_f16_m2_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=4 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q4_f16_m2_soa.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DUSE_SX=1 -o "$out/gemvn_q4_f16_m2_l8_sx.spv" gemvn_q4_f16_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DUSE_SX=0 -o "$out/gemvn_q4_f16_m2_l8_ns.spv" gemvn_q4_f16_m2_sx.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=5 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q5_0_f16_m2_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_T=8 -DFAST_WG=128 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q8_f16_m2_soa.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=2 -o "$out/gemvn_q5k_f16_m2.spv" gemvn_f_q5k_u4.comp
@@ -229,6 +232,7 @@ done
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q6k_m2_lim_l8_sx.spv" gemvn_q6k_m2_sx.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -DTILE_NB=12 -o "$out/gemvn_q6k_m2_t12_l8_sx.spv" gemvn_q6k_m2_sx.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -DTILE_NB=16 -o "$out/gemvn_q6k_m2_t16_l8_sx.spv" gemvn_q6k_m2_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -DLOW_REG=1 -DS_V4_DEF=1024u -o "$out/gemvn_q6k_m2_dn_l8_sx.spv" gemvn_q6k_m2_sx.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DS_V4=1024 -o "$out/gemv_f_q6k_m0_dn_soa.spv" gemv_f_q6k_m0_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -DS_V4=1024 -DTILE_NB=16 -o "$out/gemv_f_q6k_m0_t16_soa.spv" gemv_f_q6k_m0_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=16 -DMAX_M=2 -DACT_LIM=1 -o "$out/gemvn_q8_m2_lim_l16_sx.spv" gemvn_q8_m2_sx.comp

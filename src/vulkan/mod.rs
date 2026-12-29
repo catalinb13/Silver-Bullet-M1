@@ -194,6 +194,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_q6k_m2_lim_l8_sx", include_bytes!("spv/gemvn_q6k_m2_lim_l8_sx.spv")),
     ("gemvn_q6k_m2_t12_l8_sx", include_bytes!("spv/gemvn_q6k_m2_t12_l8_sx.spv")),
     ("gemvn_q6k_m2_t16_l8_sx", include_bytes!("spv/gemvn_q6k_m2_t16_l8_sx.spv")),
+    ("gemvn_q6k_m2_dn_l8_sx", include_bytes!("spv/gemvn_q6k_m2_dn_l8_sx.spv")),
     ("gemvn_q8_m2_sx", include_bytes!("spv/gemvn_q8_m2_sx.spv")),
     ("gemvn_q8_m2_lim_l16_sx", include_bytes!("spv/gemvn_q8_m2_lim_l16_sx.spv")),
     ("gemvn_bf16_pair_m2", include_bytes!("spv/gemvn_bf16_pair_m2.spv")),
@@ -206,6 +207,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_q8_m2_lim_soa", include_bytes!("spv/gemvn_q8_m2_lim_soa.spv")),
     ("gemvn_q8_m2_add_soa", include_bytes!("spv/gemvn_q8_m2_add_soa.spv")),
     ("gemvn_q6k_pair_m2_soa", include_bytes!("spv/gemvn_q6k_pair_m2_soa.spv")),
+    ("gemvn_q6k_pair_m2_l4_sx", include_bytes!("spv/gemvn_q6k_pair_m2_l4_sx.spv")),
     ("gemvn_q8_pair_m2_soa", include_bytes!("spv/gemvn_q8_pair_m2_soa.spv")),
     ("gemvn_q5k_m4", include_bytes!("spv/gemvn_q5k_m4.spv")),
     ("gemvn_q5k_m8", include_bytes!("spv/gemvn_q5k_m8.spv")),
@@ -218,6 +220,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_q6k_f16_m2_ns", include_bytes!("spv/gemvn_q6k_f16_m2_ns.spv")),
     ("gemvn_q5k_f16_sx", include_bytes!("spv/gemvn_q5k_f16_sx.spv")),
     ("gemvn_q4_f16_m2_soa", include_bytes!("spv/gemvn_q4_f16_m2_soa.spv")),
+    ("gemvn_q4_f16_m2_l8_sx", include_bytes!("spv/gemvn_q4_f16_m2_l8_sx.spv")),
+    ("gemvn_q4_f16_m2_l8_ns", include_bytes!("spv/gemvn_q4_f16_m2_l8_ns.spv")),
     ("gemvn_q5_0_f16_m2_soa", include_bytes!("spv/gemvn_q5_0_f16_m2_soa.spv")),
     ("gemvn_q8_f16_m2_soa", include_bytes!("spv/gemvn_q8_f16_m2_soa.spv")),
     ("gemvn_q5k_f16_m2", include_bytes!("spv/gemvn_q5k_f16_m2.spv")),
@@ -323,6 +327,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
     ("nemo_conv_chunk_w4", include_bytes!("spv/nemo_conv_chunk_w4.spv")),
     ("nemo_conv_chunk_state", include_bytes!("spv/nemo_conv_chunk_state.spv")),
+    ("nemo_conv_chunk_state_m2", include_bytes!("spv/nemo_conv_chunk_state_m2.spv")),
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
     ("nemo_gdp_scan_snap", include_bytes!("spv/nemo_gdp_scan_snap.spv")),
 
@@ -336,6 +341,7 @@ const SPV: &[(&str, &[u8])] = &[
      ("nemo_read_batch", include_bytes!("spv/nemo_read_batch.spv")),
      ("nemo_write_read", include_bytes!("spv/nemo_write_read.spv")),
      ("nemo_write_read_pair", include_bytes!("spv/nemo_write_read_pair.spv")),
+     ("nemo_write_read_pair_v4", include_bytes!("spv/nemo_write_read_pair_v4.spv")),
      ("nemo_read_raw", include_bytes!("spv/nemo_read_raw.spv")),
     ("nemo_moe_combine_norm", include_bytes!("spv/nemo_moe_combine_norm.spv")),
     ("nemo_moe_lat_fused", include_bytes!("spv/nemo_moe_lat_fused.spv")),
@@ -2191,7 +2197,8 @@ impl Vk {
     fn try_fast_gemvn(&self, ty: GgmlType, w_ptr: u64, soa: bool, rows: usize, cols: usize, scale: f32,
                       x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize, approx_q8: bool) -> anyhow::Result<bool> {
         use GgmlType::*;
-        if nt < 2 || nt > 16 || !(self.fast_float_gemv(ty) || ((ty == Q4_0 || ty == Q5_0) && approx_q8))
+        if nt == 0 || nt > 16 || (nt == 1 && !matches!(ty, Q4_0 | Q5_0))
+            || !(self.fast_float_gemv(ty) || ((ty == Q4_0 || ty == Q5_0) && approx_q8))
             || std::env::var_os("STRATA_VK_NOFAST_GEMVN").is_some() {
             return Ok(false);
         }
@@ -2250,7 +2257,7 @@ impl Vk {
                         Q6K if cnt <= 2 => q6k_f16_m2_kernel(rows, cols),
                         Q6K => ("gemvn_q6k_f16_m4_soa", 16),
                         Q8_0 => ("gemvn_q8_f16_m2_soa", 16),
-                        Q4_0 => ("gemvn_q4_f16_m2_soa", 16),
+                        Q4_0 => q4_f16_m2_kernel(cols, self.0.wave64),
                         Q5_0 => ("gemvn_q5_0_f16_m2_soa", 16),
                         Q5K if cnt <= 2 && cols <= 3072 && (cols & 255) == 0 && std::env::var_os("STRATA_VK_NO_Q5K_M2_SX").is_none() => ("gemvn_q5k_f16_sx", 128),
                         Q5K if cnt <= 2 => ("gemvn_q5k_f16_m2", 16),
@@ -2317,6 +2324,9 @@ fn q6k_m2_kernel(rows: usize, cols: usize, aligned: bool) -> (&'static str, usiz
             return ("gemvn_q6k_m2_l8_sx", 32);
         }
         if cols <= 4096 {
+            if std::env::var_os("STRATA_VK_NO_Q6K_DN_SX").is_none() {
+                return ("gemvn_q6k_m2_dn_l8_sx", 32);
+            }
             return ("gemvn_q6k_m2_t16_l8_sx", 32);
         }
         if cols <= 6144 {
@@ -2324,6 +2334,16 @@ fn q6k_m2_kernel(rows: usize, cols: usize, aligned: bool) -> (&'static str, usiz
         }
     }
     if rows <= 4096 { ("gemvn_q6k_m2_w256_soa", 32) } else { ("gemvn_q6k_m2_soa", 16) }
+}
+
+fn q4_f16_m2_kernel(cols: usize, wave64: bool) -> (&'static str, usize) {
+    if wave64 || std::env::var_os("STRATA_VK_NO_Q4_SX").is_some() || !cols.is_multiple_of(32) {
+        ("gemvn_q4_f16_m2_soa", 16)
+    } else if cols <= 3072 {
+        ("gemvn_q4_f16_m2_l8_sx", 32)
+    } else {
+        ("gemvn_q4_f16_m2_l8_ns", 32)
+    }
 }
 
 fn q6k_f16_m2_kernel(rows: usize, cols: usize) -> (&'static str, usize) {
@@ -3006,14 +3026,19 @@ impl Backend for Vk {
         Ok(true)
     }
     fn gemvn_f16x(&self, w: &GpuTensor, x16: u64, y: u64, ys: usize, nt: usize) -> anyhow::Result<bool> {
-        if nt == 0 || nt > 4 || !w.soa || !matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0)
-            || !w.cols.is_multiple_of(256) || (x16 & 7) != 0 || (y & 3) != 0 || (w.ptr & 15) != 0 || w.scale != 1.0 {
+        if nt == 0 || nt > 4 || (!w.soa && !matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q5_0))
+            || !matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0)
+            || (matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0) && !w.cols.is_multiple_of(256))
+            || (matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q5_0) && (nt > 2 || !w.cols.is_multiple_of(32)))
+            || (x16 & 7) != 0 || (y & 3) != 0 || (w.ptr & 15) != 0 || w.scale != 1.0 {
             return Ok(false);
         }
         let (kname, rpw) = match (w.ty, nt) {
             (GgmlType::Q6K, 1..=2) => q6k_f16_m2_kernel(w.rows, w.cols),
             (GgmlType::Q6K, _) => ("gemvn_q6k_f16_m4_soa", 16),
             (GgmlType::Q8_0, 1..=2) => ("gemvn_q8_f16_m2_soa", 16),
+            (GgmlType::Q4_0, 1..=2) => q4_f16_m2_kernel(w.cols, self.0.wave64),
+            (GgmlType::Q5_0, 1..=2) => ("gemvn_q5_0_f16_m2_soa", 16),
             _ => return Ok(false),
         };
         self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1],
@@ -3063,8 +3088,16 @@ impl Backend for Vk {
             || (ya & 3) != 0 || (yb & 3) != 0 || wa.scale != wb.scale || wa.rows + wb.rows == 0 {
             return Ok(false);
         }
-        let kname = if wa.ty == GgmlType::Q6K { "gemvn_q6k_pair_m2_soa" } else { "gemvn_q8_pair_m2_soa" };
-        self.run(kname, &[], [(wa.rows + wb.rows).div_ceil(16), 1, 1],
+        let (kname, rpw) = if wa.ty == GgmlType::Q6K {
+            if wa.cols <= 3072 && !self.0.wave64 && std::env::var_os("STRATA_VK_NO_Q6K_PAIR_SX").is_none() {
+                ("gemvn_q6k_pair_m2_l4_sx", 32)
+            } else {
+                ("gemvn_q6k_pair_m2_soa", 16)
+            }
+        } else {
+            ("gemvn_q8_pair_m2_soa", 16)
+        };
+        self.run(kname, &[], [(wa.rows + wb.rows).div_ceil(rpw), 1, 1],
             &[&x, &wa.ptr, &wb.ptr, &ya, &yb, &(wa.rows as u32), &(wb.rows as u32), &(wa.cols as u32), &(xs as u32),
               &(ysa as u32), &(ysb as u32), &(nt as u32), &wa.scale])?;
         Ok(true)
@@ -3084,7 +3117,8 @@ impl Backend for Vk {
         Ok(true)
     }
     fn gemvn_approx(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
-        if nt >= 2 && self.try_fast_gemvn(w.ty, w.ptr, w.soa, w.rows, w.cols, w.scale, x, x_stride, y, y_stride, nt, true)? {
+        if (nt >= 2 || (nt == 1 && matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q5_0)))
+            && self.try_fast_gemvn(w.ty, w.ptr, w.soa, w.rows, w.cols, w.scale, x, x_stride, y, y_stride, nt, true)? {
             return Ok(());
         }
         self.gemvn(w, x, x_stride, y, y_stride, nt)
@@ -3642,7 +3676,11 @@ impl Backend for Vk {
     }
     fn nemo_write_read_pair(&self, x: u64, mix: u64, wr: u64, u: u64, reads: [[u64; 3]; 2], n: usize, eps: f32, nt: usize) -> anyhow::Result<()> {
         if n <= 4096 {
-            return self.run("nemo_write_read_pair", &[], [1, nt, 1],
+            let v4_ok = !self.0.wave64 && n.is_multiple_of(4)
+                && ((x | u | reads[0][1] | reads[0][2] | reads[1][1] | reads[1][2]) & 15) == 0
+                && std::env::var_os("STRATA_VK_NO_WR_V4").is_none();
+            let sh = if v4_ok { "nemo_write_read_pair_v4" } else { "nemo_write_read_pair" };
+            return self.run(sh, &[], [1, nt, 1],
                 &[&x, &mix, &wr, &u, &reads[0][0], &reads[0][1], &reads[0][2], &reads[1][0], &reads[1][1], &reads[1][2], &(n as u32), &eps]);
         }
         self.nemo_write_batch(x, mix, wr, u, n, nt)?;
@@ -3820,7 +3858,15 @@ impl Backend for Vk {
             || (prev_state != 0 && (prev_state & 3) != 0) || (snap_qkv != 0 && (snap_qkv & 3) != 0) {
             return Ok(false);
         }
-        self.run("nemo_conv_chunk_state", &[], [ch.div_ceil(128), 1, 1],
+        let sh = if nt == 2 && !self.0.wave64 && ch.is_multiple_of(128)
+            && ((qkv | st | w | y | prev_state | snap_qkv) & 15) == 0
+            && std::env::var_os("STRATA_VK_NO_CONV_M2").is_none()
+        {
+            "nemo_conv_chunk_state_m2"
+        } else {
+            "nemo_conv_chunk_state"
+        };
+        self.run(sh, &[], [ch.div_ceil(128), 1, 1],
             &[&qkv, &st, &w, &y, &prev_state, &snap_qkv, &(ch as u32), &(nt as u32), &(nn as u32)])?;
         Ok(true)
     }

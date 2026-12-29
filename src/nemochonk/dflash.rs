@@ -85,6 +85,7 @@ pub struct NemoDFlash<'a> {
     th: Buf,
     logits: Buf,
     h_proj: Buf,
+    h_proj_host: Option<usize>,
     tq: Buf,
     /// Dual f16 activation copies consumed directly by the draft's f16 GEMV inputs.
     f16a: Buf,
@@ -423,7 +424,14 @@ impl<'a> NemoDFlash<'a> {
         let conv_dyn = b.alloc(4 * conv_dyn_n)?;
         let th = b.alloc(4 * max_commit * n_embd)?;
         let logits = b.alloc(4 * (max_b - 1) * target_n_vocab)?;
-        let h_proj = b.alloc(4 * (max_b - 1) * sel_r)?;
+        let (h_proj, h_proj_host) = if std::env::var_os("STRATA_DFLASH_NO_HPROJ_MAILBOX").is_none() {
+            match b.host_mailbox((max_b - 1) * sel_r) {
+                Ok((buf, ptr)) => (buf, Some(ptr as usize)),
+                Err(_) => (b.alloc(4 * (max_b - 1) * sel_r)?, None),
+            }
+        } else {
+            (b.alloc(4 * (max_b - 1) * sel_r)?, None)
+        };
         let head_ids = b.alloc(4 * 16384)?;
         // fp8-E4M3 QDQ copy of the concatenated tap rows that `fc` projects.
         let tq = b.alloc(4 * max_commit * fc.cols)?;
@@ -440,7 +448,7 @@ impl<'a> NemoDFlash<'a> {
             block_size, mask_token_id, mask_proxy: None, target_layers, kv_cap, ring, pos: 0,
             n_embd, n_ff, n_head, n_head_kv, head_dim, eps, rope_theta,
             conv_k, conv_gs, swa_window, fc, hidden_norm, out_norm, layers, selector,
-            x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, tq, f16a, f16b, head_ids, head_short: Vec::new(),
+            x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, h_proj_host, tq, f16a, f16b, head_ids, head_short: Vec::new(),
             head_cache: None, head_cached: Vec::new(), max_commit,
             no_selector: std::env::var_os("STRATA_DFLASH_NO_SELECTOR").is_some(),
             qdq: std::env::var_os("STRATA_DFLASH_NO_FP8_QDQ").is_none(),
@@ -482,7 +490,15 @@ impl<'a> NemoDFlash<'a> {
     fn proj(d: &Dev, m: &Mat, x: u64, y: u64, nt: usize) -> Result<()> {
         let p = &d.parts[0];
         let (owned, ts) = d.tensors(p, &[&[*m][..]]).context("dflash: tensor lookup failed")?;
-        if nt == 1 {
+        if matches!(m.ty, GgmlType::Q4_0 | GgmlType::Q5_0) {
+            let mut off = 0usize;
+            while off < nt {
+                let cnt = (nt - off).min(16);
+                p.be.gemvn_approx(&ts[0], x + (4 * off * m.cols) as u64, m.cols,
+                    y + (4 * off * m.rows) as u64, m.rows, cnt)?;
+                off += cnt;
+            }
+        } else if nt == 1 {
             p.be.gemv(&ts[0], x, y)?;
         } else if nt <= 16 {
             p.be.gemvn_approx(&ts[0], x, m.cols, y, m.rows, nt)?;
@@ -737,7 +753,16 @@ impl<'a> NemoDFlash<'a> {
                 data: &out_w.data[..head_rows * out_w.ty.row_bytes(out_w.cols as u64)],
                 ..*out_w
             };
-            Self::proj(d, &head, self.h.addr(), self.logits.addr(), k_eff)?;
+            if let Some(sel) = use_sel {
+                b.batch(&mut || {
+                    Self::proj(d, &head, self.h.addr(), self.logits.addr(), k_eff)?;
+                    Self::proj_use(d, &sel.hidden_proj, self.h.addr(), if out16 { self.f16a.addr() } else { 0 }, self.h_proj.addr(), k_eff)?;
+                    Ok(())
+                })?;
+                hproj_enqueued = true;
+            } else {
+                Self::proj(d, &head, self.h.addr(), self.logits.addr(), k_eff)?;
+            }
         }
         if draft_prof { let _ = b.sync(); }
         let t_head = std::time::Instant::now();
@@ -777,9 +802,20 @@ impl<'a> NemoDFlash<'a> {
                     .context("dflash: GPU topk_rows returned None")?;
                 (topk, k_top)
             };
-            let h_proj = b.get::<f32>(&self.h_proj, 0, k_eff * sel.rank)?;
+            let h_proj_vec;
+            let h_proj: &[f32] = if host_k.is_none() {
+                if let Some(ptr) = self.h_proj_host {
+                    unsafe { std::slice::from_raw_parts(ptr as *const f32, k_eff * sel.rank) }
+                } else {
+                    h_proj_vec = b.get::<f32>(&self.h_proj, 0, k_eff * sel.rank)?;
+                    &h_proj_vec
+                }
+            } else {
+                h_proj_vec = b.get::<f32>(&self.h_proj, 0, k_eff * sel.rank)?;
+                &h_proj_vec
+            };
             let t_topk_get = std::time::Instant::now();
-            let (toks, qdists) = Self::select_path_topk(sel, anchor, k_eff, &topk, k_top, &h_proj, smp)?;
+            let (toks, qdists) = Self::select_path_topk(sel, anchor, k_eff, &topk, k_top, h_proj, smp)?;
             if draft_prof {
                 let t_sel = std::time::Instant::now();
                 eprintln!(

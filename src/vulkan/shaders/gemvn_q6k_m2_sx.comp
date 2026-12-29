@@ -18,6 +18,12 @@
 #ifndef TILE_NB
 #define TILE_NB 0
 #endif
+#ifndef LOW_REG
+#define LOW_REG 0
+#endif
+#ifndef S_V4_DEF
+#define S_V4_DEF 768u
+#endif
 layout(local_size_x = FAST_WG) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
@@ -32,7 +38,7 @@ layout(push_constant) uniform P { uint64_t w; V4 x; F32 y; uint rows; uint cols;
 #if TILE_NB > 0
 const uint S_V4 = TILE_NB * 64u;
 #else
-const uint S_V4 = 768u;
+const uint S_V4 = S_V4_DEF;
 #endif
 shared f16vec4 s_x[MAX_M * S_V4];
 
@@ -144,6 +150,38 @@ void main() {
             float s2 = float(bitfieldExtract(sv1, s_sh, 8));
             float s3 = float(bitfieldExtract(sv1, s_sh + 16, 8));
             uint xv = i * 64u + xv_b;
+#if LOW_REG
+            f16vec4 a0 = f16vec4(0.0), a1 = f16vec4(0.0), b0 = f16vec4(0.0), b1 = f16vec4(0.0);
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                uint a = ql0[k], b = ql1[k], h = qh[k];
+                f16vec4 q = q6_m16(a, h);
+                a0 = fma(s_x[xv + k], q, a0);
+                b0 = fma(s_x[S_V4 + xv + k], q, b0);
+                q = q6_m16(b, h >> 2u);
+                a1 = fma(s_x[xv + 8u + k], q, a1);
+                b1 = fma(s_x[S_V4 + xv + 8u + k], q, b1);
+            }
+            float sum0 = fma((float(a0.x)+float(a0.y))+(float(a0.z)+float(a0.w)), s0,
+                             ((float(a1.x)+float(a1.y))+(float(a1.z)+float(a1.w))) * s1);
+            float sum1 = fma((float(b0.x)+float(b0.y))+(float(b0.z)+float(b0.w)), s0,
+                             ((float(b1.x)+float(b1.y))+(float(b1.z)+float(b1.w))) * s1);
+            a0 = f16vec4(0.0); a1 = f16vec4(0.0); b0 = f16vec4(0.0); b1 = f16vec4(0.0);
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                uint a = ql0[k], b = ql1[k], h = qh[k];
+                f16vec4 q = q6_m16(a >> 4u, h >> 4u);
+                a0 = fma(s_x[xv + 16u + k], q, a0);
+                b0 = fma(s_x[S_V4 + xv + 16u + k], q, b0);
+                q = q6_m16(b >> 4u, h >> 6u);
+                a1 = fma(s_x[xv + 24u + k], q, a1);
+                b1 = fma(s_x[S_V4 + xv + 24u + k], q, b1);
+            }
+            float t2 = (float(a0.x)+float(a0.y))+(float(a0.z)+float(a0.w));
+            float t3 = (float(a1.x)+float(a1.y))+(float(a1.z)+float(a1.w));
+            float u2 = (float(b0.x)+float(b0.y))+(float(b0.z)+float(b0.w));
+            float u3 = (float(b1.x)+float(b1.y))+(float(b1.z)+float(b1.w));
+            acc[0] = fma(fma(t2, s2, fma(t3, s3, sum0)), d, acc[0]);
+            acc[1] = fma(fma(u2, s2, fma(u3, s3, sum1)), d, acc[1]);
+#else
             f16vec4 a0[MAX_M], a1[MAX_M], a2[MAX_M], a3[MAX_M];
             [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
                 a0[m] = f16vec4(0.0); a1[m] = f16vec4(0.0); a2[m] = f16vec4(0.0); a3[m] = f16vec4(0.0);
@@ -169,6 +207,7 @@ void main() {
                 float t3 = (float(a3[m].x) + float(a3[m].y)) + (float(a3[m].z) + float(a3[m].w));
                 acc[m] = fma(fma(t0, s0, fma(t1, s1, fma(t2, s2, t3 * s3))), d, acc[m]);
             }
+#endif
         }
     }
 #endif
