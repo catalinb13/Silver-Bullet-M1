@@ -39,9 +39,14 @@ use anyhow::{anyhow, ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const REAP_POLL_WINDOW: Duration = Duration::from_secs(2);
+/// Upper bound on joining stdout/stderr reader threads after a child has reaped/exited. A
+/// descendant that escaped the child's process group (or holds an inherited pipe) cannot block
+/// the benchmark harness indefinitely.
+const PIPE_JOIN_BOUND: Duration = Duration::from_secs(2);
 
 /// Result of waiting for a benchmark child. `TimedOut` carries the reaped status: the child has
 /// already been killed and waited on, so the timeout path never leaves a zombie.
@@ -50,46 +55,144 @@ enum WaitOutcome {
     TimedOut(ExitStatus),
 }
 
-/// Terminate a timed-out child and wait until it is reaped. `kill` is SIGKILL on Unix; poll
-/// briefly, then block in `wait` so the process cannot remain a zombie even if termination is slow.
-fn kill_and_reap(child: &mut Child, poll_window: Duration) -> std::io::Result<ExitStatus> {
-    match child.try_wait() {
-        Ok(Some(status)) => return Ok(status),
-        Ok(None) => {}
-        // A try_wait error still requires killing/waiting so the child cannot stay a zombie.
-        Err(_) => {}
-    }
-    // A kill error here means the child may have exited between try_wait and kill; `wait` still reaps it.
-    let _ = child.kill();
-    let deadline = Instant::now() + poll_window;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(_) => break,
-        }
-        if Instant::now() >= deadline { break; }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child.wait()
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn c_kill(pid: i32, sig: i32) -> i32;
+}
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+/// Spawned child wrapped in an RAII kill+reap guard. On Unix the child leads its own process
+/// group (`process_group(0)`) so timeout, early `?` error, and normal-exit cleanup can kill
+/// background descendants that inherited stdout/stderr pipes. On non-Unix platforms only the
+/// direct child is killed/reaped (Windows compile compatibility).
+struct ChildGuard {
+    child: Child,
+    pid: u32,
+    own_group: bool,
+    reaped: bool,
 }
 
-/// Wait up to `timeout` for a child; on expiry kill and fully reap it before returning, so a
-/// benchmark timeout cannot leave an unreaped child process behind. A `try_wait` error also
-/// kills/reaps before propagating the error.
-fn wait_child_with_timeout(child: &mut Child, timeout: Duration, reap_wait: Duration) -> std::io::Result<WaitOutcome> {
+impl ChildGuard {
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        Ok(Self { child, pid, own_group: cfg!(unix), reaped: false })
+    }
+
+    fn pid(&self) -> u32 { self.pid }
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> { self.child.stdout.take() }
+    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> { self.child.stderr.take() }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let res = self.child.try_wait();
+        if let Ok(Some(_)) = res { self.reaped = true; }
+        res
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.reaped = true;
+        self.child.wait()
+    }
+
+    /// Kill the child's process group (descendants holding inherited pipes) and the direct child.
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if self.own_group && self.pid > 0 && self.pid <= i32::MAX as u32 {
+            // Negative pid targets the child's process group; ESRCH is harmless when it is gone.
+            unsafe { c_kill(-(self.pid as i32), SIGKILL); }
+        }
+        let _ = self.child.kill();
+    }
+
+    /// After the direct child has exited/reaped, kill any remaining process-group descendants
+    /// so inherited pipe write ends close and reader joins cannot block on them.
+    fn kill_descendants(&mut self) {
+        #[cfg(unix)]
+        if self.own_group && self.pid > 0 && self.pid <= i32::MAX as u32 {
+            unsafe { c_kill(-(self.pid as i32), SIGKILL); }
+        }
+    }
+
+    /// Terminate a timed-out/error child and wait until it is reaped. `kill` is SIGKILL on Unix;
+    /// poll briefly, then block in `wait` so the process cannot remain a zombie even if
+    /// termination is slow. Descendants in the child's process group are killed too.
+    fn kill_and_reap(&mut self, poll_window: Duration) -> std::io::Result<ExitStatus> {
+        if self.reaped {
+            self.kill_descendants();
+            return self.wait();
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.reaped = true;
+                self.kill_descendants();
+                return Ok(status);
+            }
+            Ok(None) => {}
+            // A try_wait error still requires killing/waiting so the child cannot stay a zombie.
+            Err(_) => {}
+        }
+        // A kill error here means the child may have exited between try_wait and kill; `wait` still reaps it.
+        self.kill_group();
+        let deadline = Instant::now() + poll_window;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.reaped = true;
+                    self.kill_descendants();
+                    return Ok(status);
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            if Instant::now() >= deadline { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = self.child.wait()?;
+        self.reaped = true;
+        self.kill_descendants();
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.reaped {
+            self.kill_descendants();
+            return;
+        }
+        // Early error/`?` after spawn: kill and reap before the error propagates.
+        let _ = self.kill_and_reap(Duration::from_millis(200));
+    }
+}
+
+/// Wait up to `timeout` for a guarded child; on expiry kill and fully reap it (and its Unix
+/// process group) before returning, so a benchmark timeout cannot leave an unreaped child or a
+/// descendant holding the pipes behind. A `try_wait` error also kills/reaps before propagating.
+/// Normal exit also kills remaining descendants in the child's process group so inherited pipe
+/// write ends close.
+fn wait_child_with_timeout(guard: &mut ChildGuard, timeout: Duration, reap_wait: Duration) -> std::io::Result<WaitOutcome> {
     let t0 = Instant::now();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(WaitOutcome::Exited(status)),
+        match guard.try_wait() {
+            Ok(Some(status)) => {
+                guard.kill_descendants();
+                return Ok(WaitOutcome::Exited(status));
+            }
             Ok(None) => {
                 if t0.elapsed() > timeout {
-                    return kill_and_reap(child, reap_wait).map(WaitOutcome::TimedOut);
+                    return guard.kill_and_reap(reap_wait).map(WaitOutcome::TimedOut);
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                let _ = kill_and_reap(child, reap_wait);
+                let _ = guard.kill_and_reap(reap_wait);
                 return Err(e);
             }
         }
@@ -97,27 +200,32 @@ fn wait_child_with_timeout(child: &mut Child, timeout: Duration, reap_wait: Dura
 }
 
 /// Drain stdout/stderr of a spawned child while waiting for its bounded exit. On timeout the
-/// child is already killed and reaped; the reader threads are deliberately not joined because
-/// a descendant may still hold the pipe write ends open and reading to EOF would block forever.
-fn collect_child(child: &mut Child, timeout: Duration, reap_wait: Duration) -> Result<(WaitOutcome, Vec<u8>, String)> {
-    let mut out = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-    let mut err = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
-    let out_handle = std::thread::spawn(move || {
+/// child (and its process group) is already killed and reaped; the timeout path returns without
+/// joining the reader threads. On a normal exit the process group is killed after reaping and
+/// the reader-thread joins are bounded by `PIPE_JOIN_BOUND`, so a descendant holding inherited
+/// pipe write ends cannot hang the harness forever.
+fn collect_child(guard: &mut ChildGuard, timeout: Duration, reap_wait: Duration) -> Result<(WaitOutcome, Vec<u8>, String)> {
+    let mut out = guard.take_stdout().ok_or_else(|| anyhow!("no stdout"))?;
+    let mut err = guard.take_stderr().ok_or_else(|| anyhow!("no stderr"))?;
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut v = Vec::new();
         let _ = out.read_to_end(&mut v);
-        v
+        let _ = out_tx.send(v);
     });
-    let err_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut s = String::new();
         let _ = err.read_to_string(&mut s);
-        s
+        let _ = err_tx.send(s);
     });
-    let outcome = wait_child_with_timeout(child, timeout, reap_wait)?;
+    let outcome = wait_child_with_timeout(guard, timeout, reap_wait)?;
     if matches!(outcome, WaitOutcome::TimedOut(_)) {
         return Ok((outcome, Vec::new(), String::new()));
     }
-    let raw = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let deadline = Instant::now() + PIPE_JOIN_BOUND;
+    let raw = out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_default();
     Ok((outcome, raw, stderr))
 }
 
@@ -457,7 +565,7 @@ fn spawn_run(model: &str, cfg: &Config, rep: usize, vocab: usize, timeout: Durat
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let t0 = Instant::now();
-    let mut child = cmd.spawn().with_context(|| format!("spawn nemo_slice for {}", cfg.name))?;
+    let mut child = ChildGuard::spawn(&mut cmd).with_context(|| format!("spawn nemo_slice for {}", cfg.name))?;
     let (outcome, raw, stderr) = collect_child(&mut child, timeout, REAP_POLL_WINDOW)
         .with_context(|| format!("wait nemo_slice for {}", cfg.name))?;
     let (status, timed_out) = match outcome {
@@ -1370,26 +1478,39 @@ mod reaping_tests {
         stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next())
     }
 
+    fn spawn_guard(args: &[&str], piped: bool) -> ChildGuard {
+        let mut cmd = Command::new(&args[0]);
+        cmd.args(&args[1..]);
+        cmd.stdin(Stdio::null());
+        if piped {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        ChildGuard::spawn(&mut cmd).unwrap()
+    }
+
     #[test]
     fn timed_out_child_is_killed_and_reaped() {
-        let mut child = Command::new("sleep").arg("60").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let pid = child.id();
+        let mut guard = spawn_guard(&["sleep", "60"], false);
+        let pid = guard.pid();
         let t0 = Instant::now();
-        let outcome = wait_child_with_timeout(&mut child, Duration::from_millis(100), Duration::from_millis(500)).unwrap();
+        let outcome = wait_child_with_timeout(&mut guard, Duration::from_millis(100), Duration::from_millis(500)).unwrap();
         let elapsed = t0.elapsed();
         assert!(matches!(outcome, WaitOutcome::TimedOut(_)), "long-running child must report timeout");
         assert!(elapsed < Duration::from_secs(5), "timeout path must return promptly, took {elapsed:?}");
         // Fully reaped: no zombie entry remains and the status was already collected.
-        assert!(child.try_wait().unwrap().is_some(), "reaped child must expose its exit status");
+        assert!(guard.try_wait().unwrap().is_some(), "reaped child must expose its exit status");
+        guard.reaped = true;
         #[cfg(target_os = "linux")]
         assert!(!matches!(proc_state(pid), Some('Z')), "/proc/{pid} is still a zombie after timeout reaping");
     }
 
     #[test]
     fn naturally_exited_child_reports_status_without_waiting_for_timeout() {
-        let mut child = Command::new("sh").arg("-c").arg("exit 7").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut guard = spawn_guard(&["sh", "-c", "exit 7"], false);
         let t0 = Instant::now();
-        let outcome = wait_child_with_timeout(&mut child, Duration::from_secs(5), Duration::from_secs(1)).unwrap();
+        let outcome = wait_child_with_timeout(&mut guard, Duration::from_secs(5), Duration::from_secs(1)).unwrap();
         let WaitOutcome::Exited(status) = outcome else { panic!("child exited before the timeout") };
         assert_eq!(status.code(), Some(7));
         assert!(t0.elapsed() < Duration::from_secs(3));
@@ -1397,12 +1518,9 @@ mod reaping_tests {
 
     #[test]
     fn timed_out_child_with_descendant_holding_pipes_returns_promptly() {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg("sleep 3 & wait");
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
+        let mut guard = spawn_guard(&["sh", "-c", "sleep 3 & wait"], true);
         let t0 = Instant::now();
-        let (outcome, raw, stderr) = collect_child(&mut child, Duration::from_millis(100), Duration::from_millis(300)).unwrap();
+        let (outcome, raw, stderr) = collect_child(&mut guard, Duration::from_millis(100), Duration::from_millis(300)).unwrap();
         let elapsed = t0.elapsed();
         assert!(matches!(outcome, WaitOutcome::TimedOut(_)), "child must time out");
         assert!(elapsed < Duration::from_millis(1500), "must not join pipe readers blocked by a descendant, took {elapsed:?}");
@@ -1410,10 +1528,39 @@ mod reaping_tests {
     }
 
     #[test]
+    fn normal_exit_with_descendant_holding_pipes_returns_promptly_and_kills_group() {
+        // The shell exits immediately; its background `sleep 5` inherits the stdout/stderr pipe
+        // write ends. Process-group kill after reaping must terminate the descendant so the
+        // bounded reader joins return promptly instead of waiting for the sleep/pipe.
+        let mut guard = spawn_guard(&["sh", "-c", "sleep 5 & exit 0"], true);
+        let t0 = Instant::now();
+        let (outcome, raw, stderr) = collect_child(&mut guard, Duration::from_secs(3), Duration::from_millis(500)).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(matches!(outcome, WaitOutcome::Exited(s) if s.code() == Some(0)), "shell exits 0");
+        assert!(elapsed < Duration::from_millis(1500),
+            "normal-exit descendant kill plus bounded reader join must not hang on the inherited pipe, took {elapsed:?}");
+        assert!(raw.is_empty() && stderr.is_empty(), "no child output expected");
+    }
+
+    #[test]
+    fn early_error_after_spawn_kills_and_reaps_child() {
+        // No piped stdout configured: collect_child fails taking stdout after the child spawned.
+        // Dropping/guarding the ChildGuard on the error path must kill and reap it.
+        let mut guard = spawn_guard(&["sleep", "60"], false);
+        let pid = guard.pid();
+        let res = collect_child(&mut guard, Duration::from_secs(1), Duration::from_millis(200));
+        assert!(res.is_err(), "missing piped stdout must error after spawn");
+        drop(guard);
+        #[cfg(target_os = "linux")]
+        assert!(!matches!(proc_state(pid), Some('R' | 'S' | 'D' | 'T' | 'Z')),
+            "child {pid} must be killed and reaped on the early error path, state {:?}", proc_state(pid));
+    }
+
+    #[test]
     fn already_exited_child_is_reaped_without_kill_race() {
-        let mut child = Command::new("sh").arg("-c").arg("exit 0").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut guard = spawn_guard(&["sh", "-c", "exit 0"], false);
         std::thread::sleep(Duration::from_millis(100));
-        let outcome = wait_child_with_timeout(&mut child, Duration::from_millis(10), Duration::from_millis(200)).unwrap();
+        let outcome = wait_child_with_timeout(&mut guard, Duration::from_millis(10), Duration::from_millis(200)).unwrap();
         assert!(matches!(outcome, WaitOutcome::Exited(s) if s.code() == Some(0)));
     }
 }

@@ -512,6 +512,60 @@ fn private_tensor_map(file: &std::fs::File, file_off: u64, len: usize, align: us
     Some((map, in_map))
 }
 
+/// Owns whole-file `STRATA_MAP_EXPERTS` host imports while `NemoModel::new` builds the model.
+/// Any early `?` before the model exists unpins/unregisters every imported range through Drop;
+/// `disarm` transfers ownership to the constructed `NemoModel`, whose `Drop` cleans them.
+struct ImportedHostGuard {
+    ranges: Vec<(usize, usize)>,
+    armed: bool,
+}
+
+impl ImportedHostGuard {
+    fn new() -> Self { Self { ranges: Vec::new(), armed: true } }
+    fn push(&mut self, range: (usize, usize)) { self.ranges.push(range); }
+    fn disarm(&mut self) -> Vec<(usize, usize)> {
+        self.armed = false;
+        std::mem::take(&mut self.ranges)
+    }
+}
+
+impl Drop for ImportedHostGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.ranges.is_empty() { return; }
+        if let Some(d) = crate::deepseek::mat::dev::get() {
+            let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
+            cleanup_imported_host_ranges_with(
+                &mut *d,
+                &self.ranges,
+                |d, all| d.nemo_unregister_mapped(all),
+                |d, data| d.nemo_unpin_host(data),
+            );
+        }
+    }
+}
+
+/// Unregister mapped references first (so no stale device address resolves), then unpin each
+/// host range. Extracted so the cleanup order is unit-testable with stub ranges.
+fn cleanup_imported_host_ranges_with<C>(
+    ctx: &mut C,
+    ranges: &[(usize, usize)],
+    unregister: impl FnOnce(&mut C, &[(usize, usize)]),
+    mut unpin: impl FnMut(&mut C, &[u8]),
+) {
+    if ranges.is_empty() { return; }
+    unregister(ctx, ranges);
+    for &(start, len) in ranges {
+        let data = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+        unpin(ctx, data);
+    }
+}
+
+/// Zero-copy mapping budget after subtracting model-owned pinned/imported bytes from live
+/// `MemAvailable` (pinned file pages may still be reported reclaimable). Extracted for tests.
+fn spilled_import_budget(available: usize, pinned: usize, reserve: usize, cap_mb: Option<usize>) -> usize {
+    memory::zero_copy_budget(available.saturating_sub(pinned), reserve, cap_mb)
+}
+
 /// Shape/type invariants for a spilled expert pair that `import_spilled_experts` may map from the
 /// file. Mirrors `preload_experts` and requires `data.len()` to equal the file tensor span and
 /// `stride * n_expert`, so malformed or repacked tensors fall back to staging instead of mapping.
@@ -529,7 +583,12 @@ fn importable_expert_pair(up: &Mat, down: &Mat, n_expert: usize,
 /// Admission is adaptive: every layer re-reads `MemAvailable`, `/proc/pressure/memory` and swap
 /// state, requires `available - mapped_pinned >= reserve`, and leaves a layer staged if the check
 /// or the pin itself would cross a pressure or headroom limit.
-fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deepseek::mat::dev::Dev) {
+fn import_spilled_experts(
+    g: &Gguf,
+    model: &mut NemoModel,
+    dev: &mut crate::deepseek::mat::dev::Dev,
+    preload_swap_baseline: Option<(u64, u64)>,
+) {
     if std::env::var("STRATA_NEMO_ZERO_COPY").as_deref() == Ok("0") { return; }
     if !dev.nemo_unified() { return; }
     let align = dev.nemo_host_import_align();
@@ -538,17 +597,22 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
     let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(super::memory::DEFAULT_CHUNK).max(1);
     let breakdown = super::memory::reserve_breakdown(cfg, &super::memory::ReserveOptions::from_env(chunk));
     let reserve = breakdown.total;
+    // Model-owned pinned/imported bytes (whole-file STRATA_MAP_EXPERTS pins plus any private
+    // mappings already held) are subtracted from live available headroom and tracked as pinned
+    // in every admission observation so their reclaimable-looking pages are never double-counted.
+    let pinned = model.pinned_mapped_bytes();
     let mut tracker = super::memory::AdmissionTracker::new(super::memory::PressurePolicy::from_env());
+    tracker.seed_swap_baseline(preload_swap_baseline);
     let Some(start_snap) = crate::memory::linux_memory_pressure() else {
         crate::detail!("nemochonk: zero-copy mapping skipped: Linux memory telemetry unavailable (fail closed; reserve {} MiB)", reserve >> 20);
         return;
     };
     let cap_mb = std::env::var("STRATA_NEMO_ZERO_COPY_MB").ok().and_then(|v| v.parse::<usize>().ok());
-    let budget = super::memory::zero_copy_budget(start_snap.available, reserve, cap_mb);
+    let budget = spilled_import_budget(start_snap.available, pinned, reserve, cap_mb);
     let mut last_available = start_snap.available;
     let mut stopped: Option<String> = None;
-    if let Err(e) = tracker.observe_sample(Some(&start_snap), 0, 0, reserve, 0) {
-        crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, MemAvailable {} MiB)", reserve >> 20, start_snap.available >> 20);
+    if let Err(e) = tracker.observe_sample(Some(&start_snap), pinned, 0, reserve, 0) {
+        crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, pinned {} MiB, MemAvailable {} MiB)", reserve >> 20, pinned >> 20, start_snap.available >> 20);
         return;
     }
     crate::detail!("nemochonk: zero-copy admission reserve {} MiB (kv {}+{}+{} growth, gdn {}, verify {}, sparse {}, prefill {}, device {}, logits {}, staging {}, draft {}, padding {}, cow {}, safety {}), budget {} MiB, MemAvailable {} MiB",
@@ -592,7 +656,7 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
         // because pinned page-cache pages may still be reported reclaimable in MemAvailable.
         let pre = crate::memory::linux_memory_pressure();
         // Tracker compares this snapshot's swap counters against the previous baseline and advances it.
-        match tracker.observe_sample(pre.as_ref(), used, 0, reserve, layer_mapped) {
+        match tracker.observe_sample(pre.as_ref(), pinned.saturating_add(used), 0, reserve, layer_mapped) {
             Ok(s) => last_available = s.available,
             Err(e) => { stopped = Some(format!("before layer {il}: {e}")); break; }
         }
@@ -623,7 +687,7 @@ fn import_spilled_experts(g: &Gguf, model: &mut NemoModel, dev: &mut crate::deep
                 // layer back to staging instead of continuing with an over-budget mapping.
                 let post = crate::memory::linux_memory_pressure();
                 let mapped_after = used.saturating_add(actual_layer);
-                match tracker.observe_sample(post.as_ref(), mapped_after, 0, reserve, 0) {
+                match tracker.observe_sample(post.as_ref(), pinned.saturating_add(mapped_after), 0, reserve, 0) {
                     Ok(s) => last_available = s.available,
                     Err(e) => {
                         dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice);
@@ -742,7 +806,7 @@ impl<'a> NemoModel<'a> {
         // still deduct the full host+device reserve.
         crate::deepseek::mat::dev_set_reserve_split(reserve, breakdown.device_only);
         let mut pinned_host_bytes = 0usize;
-        let mut imported_host_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut import_guard = ImportedHostGuard::new();
         // Unified memory (Vulkan iGPU, VK_EXT_external_memory_host): import the expert page ranges once and let every
         // expert read in place. No copy into device memory, no second resident copy, and no CPU expert fallback.
         if std::env::var("STRATA_MAP_EXPERTS").ok().as_deref() == Some("1")
@@ -773,7 +837,7 @@ impl<'a> NemoModel<'a> {
                 if d.map_host_range(slice) {
                     bytes += len;
                     n += 1;
-                    imported_host_ranges.push((start, len));
+                    import_guard.push((start, len));
                 }
             }
             pinned_host_bytes = bytes;
@@ -861,7 +925,7 @@ impl<'a> NemoModel<'a> {
             pinned_host_bytes,
             host_sparse_reserved,
             reserve_cuda_hint: reserve_opts.cuda_backend,
-            imported_host_ranges,
+            imported_host_ranges: import_guard.disarm(),
             kv_dev: false,
             dev_rows: 0,
             force_host: false,
@@ -896,8 +960,11 @@ impl<'a> NemoModel<'a> {
             drop(dev);
             let stop_note = preload_stop.map_or(String::new(), |s| format!("; stopped preloading: {s} (remaining layers spill/stage)"));
             crate::say!("nemochonk: {} of {} expert pairs resident on GPU ({} MiB) in {:.1} s{}", ok, total, bytes >> 20, t0.elapsed().as_secs_f64(), stop_note);
+            // Carry the preload tracker's last accepted swap baseline into zero-copy admission so
+            // churn between expert preload and spilled-expert import is not invisible.
+            let preload_swap_baseline = preload_gate.borrow().tracker().last_swap_baseline();
             let mut dev = d.lock().unwrap();
-            import_spilled_experts(g, &mut model, &mut dev);
+            import_spilled_experts(g, &mut model, &mut dev, preload_swap_baseline);
             drop(dev);
         }
         repack_guard.keep = true;
@@ -3204,6 +3271,44 @@ mod tests {
         let mapped_pair = mapped_span_len(file_len, 16 * 1024, raw, align).unwrap()
             + mapped_span_len(file_len, 2 * 1024 * 1024 + 123, raw, align).unwrap();
         assert!(mapped_pair > 2 * raw);
+    }
+
+    #[test]
+    fn imported_host_cleanup_unregisters_before_unpinning_and_guard_disarms() {
+        let a = vec![0u8; 64];
+        let b = vec![0u8; 32];
+        let ranges = [(a.as_ptr() as usize, a.len()), (b.as_ptr() as usize, b.len())];
+        let mut order = Vec::<String>::new();
+        cleanup_imported_host_ranges_with(
+            &mut order,
+            &ranges,
+            |order, all| order.push(format!("unregister {}", all.len())),
+            |order, data| order.push(format!("unpin {}", data.len())),
+        );
+        assert_eq!(order.as_slice(), &["unregister 2".to_string(), "unpin 64".to_string(), "unpin 32".to_string()]);
+        // Empty ranges do nothing (and are safe without a device).
+        let mut untouched = 0usize;
+        cleanup_imported_host_ranges_with(&mut untouched, &[],
+            |_: &mut usize, _| panic!("must not unregister empty"),
+            |_: &mut usize, _| panic!("must not unpin empty"));
+        assert_eq!(untouched, 0);
+        // Disarming the RAII guard transfers ownership and suppresses Drop cleanup.
+        let mut guard = ImportedHostGuard::new();
+        guard.push(ranges[0]);
+        let moved = guard.disarm();
+        assert_eq!(moved, vec![ranges[0]]);
+        drop(guard);
+    }
+
+    #[test]
+    fn spilled_import_budget_subtracts_model_pinned_bytes() {
+        let gib = 1usize << 30;
+        let mib = 1usize << 20;
+        assert_eq!(spilled_import_budget(47 * gib, 0, 10 * gib, None), 37 * gib);
+        assert_eq!(spilled_import_budget(47 * gib, 2 * gib, 10 * gib, None), 35 * gib,
+            "model-owned pinned/imported bytes reduce the zero-copy budget");
+        assert_eq!(spilled_import_budget(47 * gib, 2 * gib, 10 * gib, Some(2000)), 2000 * mib);
+        assert_eq!(spilled_import_budget(9 * gib, 2 * gib, 10 * gib, None), 0, "pinned subtraction can exhaust headroom");
     }
 
     #[test]

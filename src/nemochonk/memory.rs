@@ -125,10 +125,14 @@ impl Default for ReserveOptions {
 impl ReserveOptions {
     pub fn from_env(chunk: usize) -> Self {
         let stage_mb = std::env::var("STRATA_NEMO_STAGE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_STAGE_MB);
-        // `STRATA_DS_BACKEND=cuda` opts into the CUDA host GPU sparse allowance; unset is
-        // treated as Vulkan/non-CUDA for reserve purposes (the host GPU sparse gate also
-        // disables CUDA host sparse when the reserve did not use the CUDA allowance).
-        let cuda_backend = std::env::var("STRATA_DS_BACKEND").ok().as_deref() == Some("cuda");
+        // `STRATA_DS_BACKEND=cuda` opts into the CUDA host GPU sparse allowance; any other
+        // explicit backend is Vulkan/HIP. Unset matches `backend::open(None)` (CUDA if the
+        // driver/device is available, else Vulkan), so a default CUDA run still reserves its
+        // capped 640 MiB host-sparse allowance while a Vulkan default charges 0 at chunk <= 1024.
+        let cuda_backend = match std::env::var("STRATA_DS_BACKEND").ok().as_deref() {
+            Some(b) => b == "cuda",
+            None => !crate::cuda::device_uuids().is_empty(),
+        };
         Self { chunk: chunk.max(1), stage_mb, cuda_backend, ..Self::default() }
     }
 }
@@ -626,6 +630,14 @@ impl AdmissionTracker {
     pub fn recoveries(&self) -> u32 { self.recoveries }
     pub fn recovering(&self) -> bool { self.refusals > 0 }
     pub fn last_sample(&self) -> Option<MemoryPressure> { self.last_sample }
+    /// Last accepted swap baseline, for seeding a later admission stage (for example spilled
+    /// zero-copy import after expert preload) so churn between stages is observed.
+    pub fn last_swap_baseline(&self) -> Option<(u64, u64)> { self.last_swap }
+    /// Seed an accepted swap baseline if this tracker has none yet (never overwrites a baseline
+    /// this tracker already accepted).
+    pub fn seed_swap_baseline(&mut self, baseline: Option<(u64, u64)>) {
+        if self.last_swap.is_none() { self.last_swap = baseline; }
+    }
 
     /// Evaluate one telemetry snapshot against the retained swap baseline at the current time.
     pub fn observe_sample(
