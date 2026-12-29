@@ -180,6 +180,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_q6k_m2_l8_sx", include_bytes!("spv/gemvn_q6k_m2_l8_sx.spv")),
     ("gemvn_q6k_m2_lim_l4_sx", include_bytes!("spv/gemvn_q6k_m2_lim_l4_sx.spv")),
     ("gemvn_q6k_m2_lim_l8_sx", include_bytes!("spv/gemvn_q6k_m2_lim_l8_sx.spv")),
+    ("gemvn_q6k_m2_t12_l8_sx", include_bytes!("spv/gemvn_q6k_m2_t12_l8_sx.spv")),
+    ("gemvn_q8_m2_sx", include_bytes!("spv/gemvn_q8_m2_sx.spv")),
+    ("gemvn_q8_m2_lim_l16_sx", include_bytes!("spv/gemvn_q8_m2_lim_l16_sx.spv")),
     ("gemvn_bf16_pair_m2", include_bytes!("spv/gemvn_bf16_pair_m2.spv")),
     ("gemvn_bf16_pair_m4", include_bytes!("spv/gemvn_bf16_pair_m4.spv")),
     ("gemvn_bf16_m4", include_bytes!("spv/gemvn_bf16_m4.spv")),
@@ -2202,13 +2205,7 @@ impl Vk {
                     if ty == Q6K && cnt <= 2 && !approx_q8 && std::env::var_os("STRATA_VK_Q6_F16_ONLY").is_none() {
                         let xa = x + (4 * off * xs) as u64;
                         let ya = y + (4 * off * ys) as u64;
-                        let (kname, rpw) = if rows <= 4096 && cols <= 3072 && (cols & 255) == 0 && (xa & 15) == 0 && (xs & 3) == 0
-                            && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none()
-                        {
-                            if rows >= 3584 { ("gemvn_q6k_m2_l4_sx", 64) } else { ("gemvn_q6k_m2_l8_sx", 32) }
-                        } else if rows <= 4096 {
-                            ("gemvn_q6k_m2_w256_soa", 32)
-                        } else { ("gemvn_q6k_m2_soa", 16) };
+                        let (kname, rpw) = q6k_m2_kernel(rows, cols, (xa & 15) == 0 && (xs & 3) == 0);
                         self.run(kname, &[], [rows.div_ceil(rpw), 1, 1],
                                  &[&w_ptr, &xa, &ya, &(rows as u32), &(cols as u32), &(xs as u32), &(ys as u32), &(cnt as u32), &scale])?;
                         off += cnt;
@@ -2250,12 +2247,15 @@ impl Vk {
         while off < nt {
             let cnt = (nt - off).min(max_chunk);
             let (kname, rpw) = match (ty, cnt) {
-                (Q6K, 1..=2) => ("gemvn_q6k_m2_soa", 16),
+                (Q6K, 1..=2) => q6k_m2_kernel(rows, cols, (x + (4 * off * xs) as u64) & 15 == 0 && (xs & 3) == 0),
                 (Q6K, _) => ("gemvn_q6k_m4_soa", 16),
                 // One subgroup per row fills the GPU on NemoChonk's small K/V and latent-down
                 // projections. Keep the 8-lane reduction for larger grids and other widths.
                 (Q8_0, 2) if cols == 3072 && rows <= 768 && std::env::var_os("STRATA_VK_Q8_NARROW").is_none()
                     => ("gemvn_q8_l32_m2_soa", 4),
+                (Q8_0, 1..=2) if cols <= 3072 && rows >= 3584 && (cols & 255) == 0 && ((x + (4 * off * xs) as u64) & 15) == 0 && (xs & 3) == 0
+                    && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none()
+                    => ("gemvn_q8_m2_sx", 16),
                 (Q8_0, 1..=2) => ("gemvn_q8_m2_soa", 16),
                 // Few-row Q8_0 matrices (attn_k/v 256 rows, ffn_latent_down 768, attn_gate 1536) leave the
                 // LPR=8 kernel with too few threads: 4 lanes per 32-element block, 32 of them per row, fills it.
@@ -2283,6 +2283,22 @@ impl Vk {
         }
         Ok(true)
     }
+}
+
+fn q6k_m2_kernel(rows: usize, cols: usize, aligned: bool) -> (&'static str, usize) {
+    if aligned && cols.is_multiple_of(256) && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none() {
+        if cols <= 3072 {
+            // Shape-tuned on Apple M1 Max: l4 wins at 12288/6144/4096 rows; l8 wins at 9216/4608/3072/2048/1536.
+            if rows >= 10240 || (5120..=8192).contains(&rows) || (3584..=4096).contains(&rows) {
+                return ("gemvn_q6k_m2_l4_sx", 64);
+            }
+            return ("gemvn_q6k_m2_l8_sx", 32);
+        }
+        if cols <= 6144 {
+            return ("gemvn_q6k_m2_t12_l8_sx", 32);
+        }
+    }
+    if rows <= 4096 { ("gemvn_q6k_m2_w256_soa", 32) } else { ("gemvn_q6k_m2_soa", 16) }
 }
 
 fn q6k_f16_m2_kernel(rows: usize, cols: usize) -> (&'static str, usize) {
@@ -2981,11 +2997,18 @@ impl Backend for Vk {
             return Ok(false);
         }
         let (kname, rpw) = match w.ty {
-            GgmlType::Q6K if w.rows <= 4096 && w.cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none() => {
-                if w.rows >= 3584 { ("gemvn_q6k_m2_lim_l4_sx", 64) } else { ("gemvn_q6k_m2_lim_l8_sx", 32) }
+            GgmlType::Q6K if w.cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none() => {
+                if w.rows >= 10240 || (5120..=8192).contains(&w.rows) || (3584..=4096).contains(&w.rows) {
+                    ("gemvn_q6k_m2_lim_l4_sx", 64)
+                } else {
+                    ("gemvn_q6k_m2_lim_l8_sx", 32)
+                }
             }
             GgmlType::Q6K if w.rows <= 4096 => ("gemvn_q6k_m2_lim_w256_soa", 32),
             GgmlType::Q6K => ("gemvn_q6k_m2_lim_soa", 16),
+            GgmlType::Q8_0 if w.cols <= 3072 && w.rows >= 3584 && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none() => {
+                ("gemvn_q8_m2_lim_l16_sx", 16)
+            }
             _ => ("gemvn_q8_m2_lim_soa", 16),
         };
         self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1],
