@@ -3,6 +3,8 @@
 use rusting_strata::{gguf::Gguf, nemochonk::forward::NemoModel, tokenizer::Tokenizer};
 
 fn main() -> anyhow::Result<()> {
+    // SAFETY: first operation in main, before starting any worker threads.
+    unsafe { rusting_strata::vulkan::configure_apple_host_imports_at_startup(); }
     let a: Vec<String> = std::env::args().collect();
     anyhow::ensure!(a.len() >= 4, "usage: nemochonk_run GGUF OUT_DIR ID,ID,... [N_GEN]");
     let g = Gguf::open(std::path::Path::new(&a[1]))?;

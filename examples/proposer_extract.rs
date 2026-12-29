@@ -58,6 +58,8 @@ fn set_default_env() {
 }
 
 fn main() -> anyhow::Result<()> {
+    // SAFETY: first operation in main, before starting any worker threads.
+    unsafe { rusting_strata::vulkan::configure_apple_host_imports_at_startup(); }
     let a: Vec<String> = std::env::args().collect();
     ensure!(a.len() == 4, "usage: proposer_extract MODEL MANIFEST OUT");
     set_default_env();

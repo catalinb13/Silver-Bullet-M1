@@ -3,6 +3,8 @@ use rusting_strata::{gguf::{Gguf, Value}, nemochonk::{forward::NemoModel, NemoCo
 use std::{sync::atomic::Ordering, time::Instant};
 
 fn main() -> anyhow::Result<()> {
+    // SAFETY: first operation in main, before starting any worker threads.
+    unsafe { rusting_strata::vulkan::configure_apple_host_imports_at_startup(); }
     let path = std::env::args().nth(1).expect("usage: nemo_slice GGUF");
     anyhow::ensure!(std::env::var("STRATA_DS_GPU").as_deref() == Ok("1"), "set STRATA_DS_GPU=1");
     anyhow::ensure!(std::env::var("STRATA_MAP_EXPERTS").as_deref() != Ok("1"), "disable whole-file expert import");

@@ -300,6 +300,7 @@ struct Regime {
     resident: Option<(usize, usize, usize)>,
     /// (imported tensors, mapped layers, MiB) from the zero-copy line.
     mapped: Option<(usize, usize, usize)>,
+    read_only_layers: Option<usize>,
     /// (budget MiB, skipped layers) when the mapping line says it was skipped.
     skipped: Option<(usize, usize)>,
     staged_mats: Option<usize>,
@@ -399,6 +400,8 @@ fn parse_regime(stderr: &str) -> Regime {
                 .and_then(|w| w.parse::<usize>().ok());
             if let (Some(t), Some(l), Some(m)) = (tensors, layers, mib) {
                 r.mapped = Some((t, l, m));
+                r.read_only_layers = rest.split_once(" read-only file-backed")
+                    .and_then(|(before, _)| before.split_whitespace().next_back()?.parse().ok());
             }
         } else if let Some(i) = line.find("zero-copy expert mapping skipped (") {
             let rest = &line[i + "zero-copy expert mapping skipped (".len()..];
@@ -436,6 +439,25 @@ fn parse_regime(stderr: &str) -> Regime {
     r
 }
 
+fn require_read_only(r: &Regime) -> Result<()> {
+    if let Some((_, layers, _)) = r.mapped {
+        ensure!(r.read_only_layers == Some(layers),
+            "expected all {layers} mapped layers read-only, got {:?}", r.read_only_layers);
+    }
+    Ok(())
+}
+
+#[test]
+fn read_only_gate_rejects_private_or_missing_evidence() {
+    let line = "zero-copy mapped 6 spilled expert tensors (3 layers, 4428 MiB mapped, 4428 MiB raw";
+    let ro = parse_regime(&format!("{line}, 3 read-only file-backed)"));
+    assert_eq!(ro.mapped, Some((6, 3, 4428)));
+    assert!(require_read_only(&ro).is_ok());
+    for tail in [")", ", 2 read-only file-backed)", ", 0 read-only file-backed)"] {
+        assert!(require_read_only(&parse_regime(&format!("{line}{tail}"))).is_err());
+    }
+}
+
 fn regime_summary(r: &Regime) -> String {
     let resident = r
         .resident
@@ -443,7 +465,7 @@ fn regime_summary(r: &Regime) -> String {
         .unwrap_or_else(|| "resident n/a".into());
     let mapped = r
         .mapped
-        .map(|(t, l, m)| format!("zc mapped {l} layers/{t} tensors ({m} MiB)"))
+        .map(|(t, l, m)| format!("zc mapped {l} layers/{t} tensors ({m} MiB, read-only {:?})", r.read_only_layers))
         .unwrap_or_else(|| "zc mapped 0 layers".into());
     let skipped = r
         .skipped
@@ -1219,6 +1241,7 @@ fn main() -> Result<()> {
     let mut only: Option<String> = None;
     let mut reps_override: Option<usize> = None;
     let mut route_diag = false;
+    let mut strict_ro = false;
     let mut allow_argmax_mismatch = false;
     let mut allow_error_budget = false;
     let mut allow_repeat_variation = false;
@@ -1249,6 +1272,7 @@ fn main() -> Result<()> {
             "--allow-error-budget" => allow_error_budget = true,
             "--allow-repeat-variation" => allow_repeat_variation = true,
             "--allow-route-mismatch" => allow_route_mismatch = true,
+            "--require-read-only" => strict_ro = true,
             "--allow-control-mismatch" => allow_control_mismatch = true,
             x if x.starts_with("--") => return Err(anyhow!("unknown flag {x}")),
             x => {
@@ -1257,7 +1281,7 @@ fn main() -> Result<()> {
             }
         }
     }
-    let usage = "usage: nemo_diff MODEL [--suite core|controls|all] [--only NAME] [--reps N] [--route-diag] [--vocab 262144] [--timeout SECS] [--max-row-rel-l2 F] [--max-max-abs F] [--allow-argmax-mismatch] [--allow-error-budget] [--allow-repeat-variation] [--allow-route-mismatch] [--allow-control-mismatch]";
+    let usage = "usage: nemo_diff MODEL [--suite core|controls|all] [--only NAME] [--reps N] [--route-diag] [--require-read-only] [--vocab 262144] [--timeout SECS] [--max-row-rel-l2 F] [--max-max-abs F] [--allow-argmax-mismatch] [--allow-error-budget] [--allow-repeat-variation] [--allow-route-mismatch] [--allow-control-mismatch]";
     let model = model.ok_or_else(|| anyhow!("{usage}"))?;
     ensure!(std::path::Path::new(&model).is_file(), "model not readable: {model}");
     ensure!(
@@ -1338,6 +1362,13 @@ fn main() -> Result<()> {
             ensure!(run.exit == Some(0), "{} rep {} exit {:?}; stderr tail:\n{}", cfg.name, rep + 1, run.exit, run.stderr);
             ensure!(rows == EXPECTED_ROWS, "{} rep {} produced {} logit rows, expected {EXPECTED_ROWS} (check --vocab)", cfg.name, rep + 1, rows);
             validate_regime(cfg, &run)?;
+            if strict_ro {
+                require_read_only(&run.regime).with_context(|| format!("{} rep {}", cfg.name, rep + 1))?;
+                if cfg.name == "C_zc_on_4500" {
+                    ensure!(run.regime.mapped == Some((6, 3, 4428)) && run.regime.resident.is_some_and(|r| r.0 == 0),
+                        "expected all three Nano Q3_K_XL prefix layers mapped with no resident uploads");
+                }
+            }
             runs.push(run);
         }
     }

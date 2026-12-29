@@ -777,7 +777,6 @@ impl Vk {
         // it the GPU caches the CPU expert mailbox: MoE combines miss the worker's answer and wait until they give up.
         // Mesa reads the option from the environment when the device is created; other drivers ignore it.
         if std::env::var_os("radv_device_coherent_memory").is_none() { unsafe { std::env::set_var("radv_device_coherent_memory", "true") } }
-        enable_ro_host_import_env();
         let entry = unsafe { ash::Entry::load() }.context("Vulkan init")?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
@@ -1108,74 +1107,24 @@ fn check_readback(graph: bool, batch: bool, beside: bool, pending: bool) -> anyh
     Ok(())
 }
 
-/// Process-private drirc directory created to enable Mesa's `hk_host_memory_read_only` option.
-static RO_HOST_DRIRC_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-#[cfg(target_os = "linux")]
-extern "C" fn cleanup_ro_host_drirc() {
-    if let Some(p) = RO_HOST_DRIRC_DIR.get() { let _ = std::fs::remove_dir_all(p); }
-}
-
-/// Materialize a process-local drirc directory enabling `hk_host_memory_read_only=true`
-/// (Mesa/Aurora `AGX_HOST_PTR_ANY`: accepts read-only mappings without forcing FOLL_WRITE
-/// copy-on-write while keeping writable imports working). A read-only `MAP_SHARED` mapping then
-/// imports via `VK_EXT_external_memory_host` as clean file-backed pages (one physical copy,
-/// no anonymous COW). Existing system drirc `.conf` files are copied into the private directory
-/// (Mesa treats `DRIRC_CONFIGDIR` as the directory itself), our file sorts last; a user-set
-/// `DRIRC_CONFIGDIR` is left untouched. `STRATA_NEMO_RO_DRIRC=0` disables this. On non-Linux or
-/// any write failure the helper is a no-op and read-only imports fall back to writable/private
-/// mappings. Never modifies persistent OS or driver configuration.
-fn enable_ro_host_import_env() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        #[cfg(target_os = "linux")]
-        {
-            if std::env::var("STRATA_NEMO_RO_DRIRC").as_deref() == Ok("0") { return; }
-            if std::env::var_os("DRIRC_CONFIGDIR").is_some() { return; }
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("strata-ro-host-{}-{nonce}", std::process::id()));
-            if std::fs::create_dir_all(&dir).is_err() { return; }
-            let mut n = 0usize;
-            let copy_file = |src: &std::path::Path, n: &mut usize| {
-                let Some(name) = src.file_name().and_then(|s| s.to_str()) else { return; };
-                let dst = dir.join(format!("{:02}-{name}", *n));
-                let _ = std::fs::copy(src, dst);
-                *n += 1;
-            };
-            for d in ["/usr/share/drirc.d", "/etc/drirc.d"] {
-                if let Ok(rd) = std::fs::read_dir(d) {
-                    let mut files: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path())
-                        .filter(|p| p.extension().is_some_and(|e| e == "conf")).collect();
-                    files.sort();
-                    for p in files { copy_file(&p, &mut n); }
-                }
-            }
-            for p in [std::path::PathBuf::from("/etc/drirc")]
-                .into_iter()
-                .chain(std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".drirc")))
-            {
-                if p.is_file() { copy_file(&p, &mut n); }
-            }
-            let conf = r#"<?xml version="1.0"?>
-<driconf>
-  <device driver="hk">
-    <option name="hk_host_memory_read_only" value="true"/>
-  </device>
-</driconf>
-"#;
-            if std::fs::write(dir.join("99-strata-ro-host.conf"), conf).is_err() {
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
-            unsafe { std::env::set_var("DRIRC_CONFIGDIR", &dir); }
-            let _ = RO_HOST_DRIRC_DIR.set(dir);
-            unsafe extern "C" { fn atexit(cb: extern "C" fn()) -> i32; }
-            unsafe { atexit(cleanup_ro_host_drirc); }
-        }
-    });
+/// Enable file-backed host imports on Apple Linux via Mesa's per-option override.
+/// Embedders can set hk_host_memory_read_only=true in the launching environment.
+/// Respect explicit driver configuration and the original opt-out. No temporary
+/// drirc files, process exit handlers or environment changes during Vulkan init.
+///
+/// # Safety
+/// Call only at single-threaded process startup, before other threads or libraries
+/// can access the environment.
+pub unsafe fn configure_apple_host_imports_at_startup() {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if std::env::var_os("hk_host_memory_read_only").is_none()
+        && std::env::var_os("DRIRC_CONFIGDIR").is_none()
+        && std::env::var("STRATA_NEMO_RO_DRIRC").as_deref() != Ok("0")
+        && std::fs::read("/proc/device-tree/compatible").is_ok_and(|v| v.starts_with(b"apple,"))
+    {
+        // SAFETY: required by the caller contract above.
+        unsafe { std::env::set_var("hk_host_memory_read_only", "true"); }
+    }
 }
 
 impl Inner {

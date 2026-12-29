@@ -2662,6 +2662,8 @@ fn print_bench_build() {
 const BENCH_GPU_LOST: i32 = 73;
 
 fn main() {
+    // SAFETY: first operation in main, before starting any worker threads.
+    unsafe { rusting_strata::vulkan::configure_apple_host_imports_at_startup(); }
     no_power_throttling();
     let r = start();
     // The shared device lives in a static. Join its Vulkan driver workers before process
