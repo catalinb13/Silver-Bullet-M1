@@ -72,6 +72,9 @@ struct ChildGuard {
     pid: u32,
     own_group: bool,
     reaped: bool,
+    /// Whether the process-group kill (`kill(-pid)`) has been issued once for this child. Guards
+    /// against a second signal after reaping (PID/process-group reuse window).
+    descendants_killed: bool,
 }
 
 impl ChildGuard {
@@ -83,7 +86,7 @@ impl ChildGuard {
         }
         let child = cmd.spawn()?;
         let pid = child.id();
-        Ok(Self { child, pid, own_group: cfg!(unix), reaped: false })
+        Ok(Self { child, pid, own_group: cfg!(unix), reaped: false, descendants_killed: false })
     }
 
     fn pid(&self) -> u32 { self.pid }
@@ -97,27 +100,27 @@ impl ChildGuard {
     }
 
     fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        self.reaped = true;
-        self.child.wait()
+        let res = self.child.wait();
+        if res.is_ok() { self.reaped = true; }
+        res
     }
 
     /// Kill the child's process group (descendants holding inherited pipes) and the direct child.
     fn kill_group(&mut self) {
-        #[cfg(unix)]
-        if self.own_group && self.pid > 0 && self.pid <= i32::MAX as u32 {
-            // Negative pid targets the child's process group; ESRCH is harmless when it is gone.
-            unsafe { c_kill(-(self.pid as i32), SIGKILL); }
-        }
+        self.kill_descendants();
         let _ = self.child.kill();
     }
 
     /// After the direct child has exited/reaped, kill any remaining process-group descendants
-    /// so inherited pipe write ends close and reader joins cannot block on them.
+    /// so inherited pipe write ends close and reader joins cannot block on them. The group kill
+    /// is issued at most once per child so dropping/cleanup cannot signal a reused PID/group.
     fn kill_descendants(&mut self) {
+        if self.descendants_killed { return; }
         #[cfg(unix)]
         if self.own_group && self.pid > 0 && self.pid <= i32::MAX as u32 {
             unsafe { c_kill(-(self.pid as i32), SIGKILL); }
         }
+        self.descendants_killed = true;
     }
 
     /// Terminate a timed-out/error child and wait until it is reaped. `kill` is SIGKILL on Unix;
@@ -125,7 +128,6 @@ impl ChildGuard {
     /// termination is slow. Descendants in the child's process group are killed too.
     fn kill_and_reap(&mut self, poll_window: Duration) -> std::io::Result<ExitStatus> {
         if self.reaped {
-            self.kill_descendants();
             return self.wait();
         }
         match self.child.try_wait() {
@@ -163,10 +165,11 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if self.reaped {
-            self.kill_descendants();
-            return;
-        }
+        // Already reaped: wait_child_with_timeout killed descendants at reap time, and the PID
+        // may now be reused, so Drop must not send another group kill. If the process group was
+        // already killed, kill_and_reap's idempotent group guard still reaps a live direct child
+        // without a second group signal.
+        if self.reaped { return; }
         // Early error/`?` after spawn: kill and reap before the error propagates.
         let _ = self.kill_and_reap(Duration::from_millis(200));
     }
@@ -1562,5 +1565,9 @@ mod reaping_tests {
         std::thread::sleep(Duration::from_millis(100));
         let outcome = wait_child_with_timeout(&mut guard, Duration::from_millis(10), Duration::from_millis(200)).unwrap();
         assert!(matches!(outcome, WaitOutcome::Exited(s) if s.code() == Some(0)));
+        assert!(guard.reaped && guard.descendants_killed);
+        // A second kill_descendants / drop after reaping must be a no-op (no second kill(-pid)).
+        guard.kill_descendants();
+        assert!(guard.descendants_killed);
     }
 }
