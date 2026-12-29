@@ -796,6 +796,26 @@ impl AdmissionTracker {
         self.observe_sample_at(sample, pinned, pending, reserve, need, Instant::now())
     }
 
+    /// Read-only file-backed mapping admission: identical headroom, swap-churn and telemetry
+    /// checks, but PSI stall thresholds are relaxed up to `max_psi` (default ceiling 10). Faulting
+    /// a clean compressed-file mapping can stall briefly on decompression/reclaim even with tens
+    /// of GiB available; clean mappings add no anonymous dirty memory and are one physical copy.
+    pub fn observe_ro_mapping(
+        &mut self,
+        sample: Option<&MemoryPressure>,
+        pinned: usize,
+        pending: usize,
+        reserve: usize,
+        need: usize,
+    ) -> Result<MemoryPressure, AdmissionFailure> {
+        let saved = self.policy;
+        self.policy.some_avg10_max = self.policy.some_avg10_max.max(10.0);
+        self.policy.full_avg10_max = self.policy.full_avg10_max.max(10.0);
+        let r = self.observe_normal_policy(sample, pinned, pending, reserve, need);
+        self.policy = saved;
+        r
+    }
+
     /// `observe_sample` with an explicit timestamp (tests / callers that measure elapsed quiet
     /// time themselves). On refusal the accepted baseline is not advanced; a later sample with
     /// the same swap counters after `RECOVERY_POLL_MS` is treated as quiet and may recover under
@@ -811,8 +831,35 @@ impl AdmissionTracker {
         need: usize,
         now: Instant,
     ) -> Result<MemoryPressure, AdmissionFailure> {
-        let policy = if self.refusals == 0 { self.policy } else { self.policy.hysteresis() };
-        let extra = if self.refusals == 0 { 0 } else { RECOVERY_HEADROOM };
+        self.observe_sample_inner(sample, pinned, pending, reserve, need, now, false)
+    }
+
+    /// Like `observe_sample` but uses the normal pressure policy even during a refusal episode.
+    /// Swap-churn refusal state and quiet recovery are preserved, so a one-off swap burst can
+    /// clear after the quiet window while sustained churn keeps failing closed.
+    pub fn observe_normal_policy(
+        &mut self,
+        sample: Option<&MemoryPressure>,
+        pinned: usize,
+        pending: usize,
+        reserve: usize,
+        need: usize,
+    ) -> Result<MemoryPressure, AdmissionFailure> {
+        self.observe_sample_inner(sample, pinned, pending, reserve, need, Instant::now(), true)
+    }
+
+    fn observe_sample_inner(
+        &mut self,
+        sample: Option<&MemoryPressure>,
+        pinned: usize,
+        pending: usize,
+        reserve: usize,
+        need: usize,
+        now: Instant,
+        normal_policy: bool,
+    ) -> Result<MemoryPressure, AdmissionFailure> {
+        let policy = if self.refusals == 0 || normal_policy { self.policy } else { self.policy.hysteresis() };
+        let extra = if self.refusals == 0 || normal_policy { 0 } else { RECOVERY_HEADROOM };
         let effective_pinned = pinned.saturating_add(pending);
         let current_swap = sample.and_then(|s| s.swap_in_pages.zip(s.swap_out_pages));
         let quiet_window = Duration::from_millis(RECOVERY_POLL_MS);
@@ -869,6 +916,43 @@ impl AdmissionTracker {
             Ok(None)
         }
     }
+
+    /// Optional preload admission: same telemetry, swap-churn and headroom checks with a
+    /// caller-supplied additional headroom floor; PSI thresholds may be raised up to `max_psi`
+    /// because self-induced upload/read bursts can stall avg10 while memory stays comfortably
+    /// above the reserve. Sustained swap churn still refuses.
+    pub fn check_optional_headroom(
+        &mut self, pinned: usize, pending: usize, reserve: usize, need: usize, floor: usize, max_psi: f32,
+    ) -> Result<Option<MemoryPressure>, AdmissionFailure> {
+        #[cfg(target_os = "linux")]
+        {
+            let sample = crate::memory::linux_memory_pressure();
+            let saved = self.policy;
+            self.policy.some_avg10_max = self.policy.some_avg10_max.max(max_psi);
+            self.policy.full_avg10_max = self.policy.full_avg10_max.max(max_psi);
+            let r = self.observe_sample_inner(sample.as_ref(), pinned, pending, reserve.saturating_add(floor), need, Instant::now(), true);
+            self.policy = saved;
+            r.map(Some)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pinned, pending, reserve, need, floor, max_psi);
+            Ok(None)
+        }
+    }
+
+    pub fn check_normal(&mut self, pinned: usize, pending: usize, reserve: usize, need: usize) -> Result<Option<MemoryPressure>, AdmissionFailure> {
+        #[cfg(target_os = "linux")]
+        {
+            let sample = crate::memory::linux_memory_pressure();
+            self.observe_normal_policy(sample.as_ref(), pinned, pending, reserve, need).map(Some)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pinned, pending, reserve, need);
+            Ok(None)
+        }
+    }
 }
 
 /// Bounded retry for a transient admission refusal: at most `max_wait / interval` attempts (and
@@ -917,8 +1001,10 @@ impl PinAccounting {
     pub(super) fn observe(&mut self, ro: bool, pre: usize, post: usize, bytes: usize) {
         let evidence = &mut self.classes[usize::from(ro)];
         let drop = pre.saturating_sub(post);
-        // Ignore small samples and large unrelated changes in either direction.
-        if bytes < 64 * MIB || drop.abs_diff(bytes) > bytes / 8 {
+        // Ignore tiny samples, unrelated increases, and drops far below the pin size (cold
+        // compressed-file faults can under-report slightly; only observed drop is credited, so
+        // a smaller credit stays conservative). A drop over the pin size is uncorrelated noise.
+        if bytes < 64 * MIB || drop < bytes / 2 || drop > bytes + bytes / 8 {
             *evidence = PinEvidence::default();
             return;
         }
@@ -1000,11 +1086,14 @@ pub struct PreloadGate {
     /// Maximum pressure-aware pacing wait after an admitted chunk (zero disables; tests keep
     /// zero so they never depend on host PSI).
     pace_max: Duration,
+    /// Optional-preload headroom floor and relaxed PSI ceiling (zero = strict policy).
+    optional_headroom_floor: usize,
+    optional_psi_max: f32,
 }
 
 impl PreloadGate {
     pub fn new(policy: PressurePolicy, reserve: usize, pinned: usize, retry_wait: Duration) -> Self {
-        Self { tracker: AdmissionTracker::new(policy), reserve, pinned, retry_wait, stopped: None, pace_max: Duration::ZERO }
+        Self { tracker: AdmissionTracker::new(policy), reserve, pinned, retry_wait, stopped: None, pace_max: Duration::ZERO, optional_headroom_floor: 0, optional_psi_max: 0.0 }
     }
 
     /// Optional-preload retry wait (bounded) from the environment.
@@ -1029,6 +1118,12 @@ impl PreloadGate {
     }
 
     pub fn set_pace_max(&mut self, pace_max: Duration) { self.pace_max = pace_max; }
+    /// Allow optional expert preload to tolerate self-induced PSI bursts when available memory
+    /// still exceeds pinned+reserve+need+`floor`, under the normal telemetry/swap guards.
+    pub fn set_optional_headroom(&mut self, floor: usize, psi_max: f32) {
+        self.optional_headroom_floor = floor;
+        self.optional_psi_max = psi_max;
+    }
     pub fn set_retry_wait(&mut self, retry_wait: Duration) { self.retry_wait = retry_wait; }
 
     pub fn reserve(&self) -> usize { self.reserve }
@@ -1049,7 +1144,7 @@ impl PreloadGate {
         let tracker = &mut self.tracker;
         let (pinned, reserve, retry_wait) = (self.pinned, self.reserve, self.retry_wait);
         let result = retry_bounded(
-            || { tracker.clear_recovery(); tracker.check(pinned, pending, reserve, need).map(|_| ()) },
+            || tracker.check_normal(pinned, pending, reserve, need).map(|_| ()),
             retry_wait,
             Duration::from_millis(RECOVERY_POLL_MS),
             std::thread::sleep,
@@ -1064,8 +1159,13 @@ impl PreloadGate {
         if let Some(e) = &self.stopped { return Err(e.clone()); }
         let tracker = &mut self.tracker;
         let (pinned, reserve, retry_wait) = (self.pinned, self.reserve, self.retry_wait);
+        let (floor, psi_max) = (self.optional_headroom_floor, self.optional_psi_max);
         let result = retry_bounded(
-            || tracker.check(pinned, pending, reserve, need).map(|_| ()),
+            || if floor > 0 {
+                tracker.check_optional_headroom(pinned, pending, reserve, need, floor, psi_max).map(|_| ())
+            } else {
+                tracker.check(pinned, pending, reserve, need).map(|_| ())
+            },
             retry_wait,
             Duration::from_millis(RECOVERY_POLL_MS),
             std::thread::sleep,

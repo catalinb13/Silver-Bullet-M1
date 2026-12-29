@@ -376,6 +376,10 @@ pub(crate) mod dev {
         nemo_shared: Mutex<Option<Buf>>,
         /// Bulk expert tensors uploaded by `preload_experts`: data pointer -> (owner, base device address, stride, soa).
         nemo_bulk: std::collections::HashMap<usize, (Buf, u64, usize, bool)>,
+        /// When bulk/mapped coverage is incomplete, refuse individual on-demand expert uploads:
+        /// they bypass admission, grow the same memory as a full layer, and still take the slow
+        /// per-expert fallback. Missing experts use bounded staging/CPU paths instead.
+        deny_expert_fill: bool,
         /// Merged host pointer ranges registered through `pin_host` for zero-copy access
         /// (whole-file `STRATA_MAP_EXPERTS` and private spilled-expert mappings). Kept sorted so
         /// `resident` recognizes imported host data before a `mapped_tensor` id exists in O(log n).
@@ -2247,6 +2251,7 @@ pub(crate) mod dev {
             self.nemo_host_ranges.get(idx).is_some_and(|&(s, e)| s <= ptr && end <= e)
         }
         /// Register an imported host tensor as a normal bulk-resident pair (no allocation, no eviction).
+        pub(crate) fn set_deny_expert_fill(&mut self, deny: bool) { self.deny_expert_fill = deny; }
         pub(crate) fn nemo_register_mapped(&mut self, data_ptr: usize, base: u64, len: usize, stride: usize, soa: bool) {
             self.add_host_range(data_ptr, len);
             self.nemo_bulk.insert(data_ptr, (Buf::new(base, len, ()), base, stride, soa));
@@ -2525,6 +2530,7 @@ pub(crate) mod dev {
             // Local patch: all experts of one stacked tensor (a layer's gate_up or down) go to the same GPU, so a
             // layer's matvecs hit `batch_mats`' single-GPU path instead of two sequential batches with two readbacks.
             // The GPU with the most free budget used to win per expert, which spread every layer over both cards.
+            if self.deny_expert_fill { return None; }
             let pref = group.and_then(|(base, len)| self.affinity(base, len));
             let room = |s: &Self, d: usize| s.expert_fits(d, data.len()).then(|| s.parts[d].budget.saturating_sub(s.parts[d].bytes));
             let pick = match card {

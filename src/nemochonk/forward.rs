@@ -749,14 +749,22 @@ fn import_spilled_experts(
         // no BO upload/swap), so wait out a transient PSI spike before giving up on a layer.
         let new_used_before = used.saturating_sub(existing_mapped);
         let ro_retry_ms = std::env::var("STRATA_NEMO_RO_RETRY_MS").ok()
-            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(2_000).min(15_000);
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(5_000).min(20_000);
         let charge = model.pin_accounting.charge(model_pinned.saturating_add(new_used_before));
+        let try_ro_first = mode == ImportMode::ReadOnlyOnly || !ro_dead;
         let mut admitted = None;
         let mut last_err = None;
         let mut pre = None;
         for attempt in 0..=(ro_retry_ms / 100) as u32 {
             let snap = crate::memory::linux_memory_pressure();
-            match tracker.observe_sample(snap.as_ref(), charge, 0, reserve, layer_mapped) {
+            // Read-only mapping admission uses relaxed PSI while preserving swap-churn refusal
+            // state and quiet recovery; real churn still keeps this refused.
+            let r = if try_ro_first {
+                tracker.observe_ro_mapping(snap.as_ref(), charge, 0, reserve, layer_mapped)
+            } else {
+                tracker.observe_sample(snap.as_ref(), charge, 0, reserve, layer_mapped)
+            };
+            match r {
                 Ok(s) => { admitted = Some(s); pre = snap; break; }
                 Err(e) => {
                     last_err = Some(e.to_string());
@@ -838,7 +846,13 @@ fn import_spilled_experts(
                 if let (Some(pre_s), Some(post_s)) = (pre.as_ref(), post.as_ref()) {
                     trial.observe(up_map.is_read_only(), pre_s.available, post_s.available, actual_layer);
                 }
-                match tracker.observe_sample(post.as_ref(), trial.charge(model_pinned.saturating_add(new_used)), 0, reserve, 0) {
+                let charge = trial.charge(model_pinned.saturating_add(new_used));
+                let r = if up_map.is_read_only() {
+                    tracker.observe_ro_mapping(post.as_ref(), charge, 0, reserve, 0)
+                } else {
+                    tracker.observe_sample(post.as_ref(), charge, 0, reserve, 0)
+                };
+                match r {
                     Ok(s) => { post_admitted = Some(s); accepted_trial = Some(trial); break; }
                     Err(e) => {
                         post_err = Some(e.to_string());
@@ -1062,7 +1076,10 @@ impl<'a> NemoModel<'a> {
         let out_w = load(g, "output.weight", &packs, &preload_gate)?;
         // Dense load is complete; optional expert preload uses the short bounded retry so a
         // pressure refusal transitions promptly to staging/RO mapping instead of waiting out avg10.
+        // Resident expert preloads may tolerate self-induced upload/read PSI while preserving a
+        // 3 GiB floor above the active reserve; telemetry and swap-churn guards stay enforced.
         preload_gate.borrow_mut().set_retry_wait(memory::PreloadGate::env_retry_wait());
+        preload_gate.borrow_mut().set_optional_headroom(3 << 30, 10.0);
         let packs = packs.into_inner();
         // All routed experts as ordinary device allocations: on UMA this is llama.cpp's path (one copy, no CPU
         // experts). Host-importing the file pages is capped by the kernel at half of RAM per client (userptr pins),
@@ -1186,6 +1203,23 @@ impl<'a> NemoModel<'a> {
             let mut dev = d.lock().unwrap();
             import_spilled_experts(g, &mut model, &mut dev, preload_swap_baseline, ImportMode::Any,
                 active_reserve, &active_breakdown);
+            // If some MoE layers are neither read-only mapped nor bulk-preloaded, do not let
+            // individual expert lookups fill an unbudgeted per-expert cache during inference:
+            // those uploads bypass admission, consume full-layer memory, and still take the slow
+            // non-bulk fallback. Let missing experts use bounded host/device staging or CPU.
+            let missing_bulk = model.layers.iter().filter_map(|l| match &l.ffn {
+                Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) => {
+                    (!dev.nemo_bulk_has(up_exps.data.as_ptr() as usize)
+                        || !dev.nemo_bulk_has(down_exps.data.as_ptr() as usize)).then_some(1usize)
+                }
+                _ => None,
+            }).count();
+            let runtime_cache = std::env::var("STRATA_NEMO_RUNTIME_CACHE").as_deref() != Ok("0")
+                && (missing_bulk == 0 || std::env::var("STRATA_NEMO_RUNTIME_CACHE").as_deref() == Ok("1"));
+            dev.set_deny_expert_fill(missing_bulk > 0 && !runtime_cache);
+            if missing_bulk > 0 && !runtime_cache {
+                crate::say!("nemochonk: {} MoE layers lack mapped/bulk coverage; runtime per-expert cache fill disabled (bounded staging/CPU for missing layers)", missing_bulk);
+            }
             drop(dev);
         }
         repack_guard.keep = true;
@@ -1602,8 +1636,7 @@ impl<'a> NemoModel<'a> {
         let mut admitted = false;
         for attempt in 0..=(verify_retry_ms / 100) as u32 {
             let mut tr = self.admission.borrow_mut();
-            tr.clear_recovery();
-            match tr.check(pinned, need, reserve, 0).map(|_| ()) {
+            match tr.check_normal(pinned, need, reserve, 0).map(|_| ()) {
                 Ok(()) => { admitted = true; break; }
                 Err(e) => {
                     verify_err = Some(e.to_string());
