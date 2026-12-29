@@ -247,15 +247,28 @@ pub fn too_long(prompt: usize, limit: usize) -> String {
     format!("prompt is too long: {prompt} tokens, the limit is {limit} (the request exceeds the available context size; raise --ctx)")
 }
 
-/// One untimed 512-token prefill at load (`STRATA_WARMUP=0` skips it); `prefill` feeds the tokens and resets the
+/// Warm-up probe tokens: at most 512, capped to the model's supported host K/V context.
+pub(crate) fn warm_up_tokens(max_ctx: usize) -> usize { max_ctx.min(512) }
+
+/// One untimed up-to-512-token prefill at load (`STRATA_WARMUP=0` skips it); `prefill` feeds the tokens and resets the
 /// model. A MoE model larger than free RAM otherwise reads its CPU experts off the drive one page fault at a time
 /// during the first request (GigaChat 4: 33 tok/s instead of ~400); this fills the VRAM expert cache and the page
 /// cache before a request waits on them.
 pub fn warm_up(tok: &crate::tokenizer::Tokenizer, prefill: impl FnOnce(&[u32])) -> anyhow::Result<()> {
+    warm_up_with_limit(tok, 512, prefill)
+}
+
+/// `warm_up` capped to a model's supported context (`max_ctx` host K/V rows), so a small
+/// `--ctx` cannot make the 512-token probe exceed the infallible prefill context boundary.
+/// Skips when the warm-up probe budget is zero.
+pub fn warm_up_with_limit(tok: &crate::tokenizer::Tokenizer, max_ctx: usize, prefill: impl FnOnce(&[u32])) -> anyhow::Result<()> {
     if std::env::var("STRATA_WARMUP").as_deref() == Ok("0") { return Ok(()); }
+    let limit = warm_up_tokens(max_ctx);
+    if limit == 0 { return Ok(()); }
     let t = std::time::Instant::now();
     let text = "The river town woke before dawn. Fishermen checked their nets, bakers lit ovens, and a clockmaker argued with his apprentice about gears, tides and the price of brass. ";
-    let ids: Vec<u32> = tok.encode(&text.repeat(16))?.into_iter().take(512).collect();
+    let ids: Vec<u32> = tok.encode(&text.repeat(16))?.into_iter().take(limit).collect();
+    if ids.is_empty() { return Ok(()); }
     prefill(&ids);
     crate::say!("warm-up: {} tokens in {:.1} s", ids.len(), t.elapsed().as_secs_f32());
     Ok(())
@@ -2101,5 +2114,17 @@ mod call_id_tests {
         // A restart: the counter starts again from 0, the start time is new.
         assert_ne!(super::call_id_at(100, 1, 0), super::call_id_at(101, 1, 0));
         assert_ne!(super::call_id_at(100, 1, 0), super::call_id_at(100, 2, 0));
+    }
+}
+
+#[cfg(test)]
+mod warm_up_tests {
+    #[test]
+    fn warm_up_probe_caps_at_supported_context() {
+        assert_eq!(super::warm_up_tokens(262_144), 512);
+        assert_eq!(super::warm_up_tokens(512), 512);
+        assert_eq!(super::warm_up_tokens(256), 256, "small --ctx must cap the 512-token warm-up");
+        assert_eq!(super::warm_up_tokens(1), 1);
+        assert_eq!(super::warm_up_tokens(0), 0, "zero context skips the probe");
     }
 }

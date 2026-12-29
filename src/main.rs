@@ -3342,9 +3342,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut nemo = if arch == rusting_strata::nemochonk::ARCH {
                 rusting_strata::nemochonk::chat::gpu_defaults();
                 engine.ds_env()?;
+                // Validate --ctx-len against the parsed model config and supported host K/V limit
+                // before own_reserve/GPU open and model construction (no device allocations on error).
+                let cfg = rusting_strata::nemochonk::NemoConfig::from_gguf(&g)?;
+                let limit = rusting_strata::nemochonk::memory::host_kv_rows(&cfg);
+                anyhow::ensure!(n <= limit, "--ctx-len {n} is past the supported context of {limit} tokens (--ctx)");
                 engine.own_reserve(&g);
                 let nm = rusting_strata::nemochonk::forward::NemoModel::new(&g)?;
-                anyhow::ensure!(n <= nm.ctx_limit(), "--ctx-len {n} is past the supported context of {} tokens (--ctx)", nm.ctx_limit());
                 Some(nm)
             } else {
                 None
@@ -4574,7 +4578,65 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
 bench_tokenwise!(bench_hy4, rusting_strata::hy4::forward::Hy4Model);
 bench_tokenwise!(bench_cascade, rusting_strata::cascade::Cascade);
 bench_tokenwise!(bench_kolibri, rusting_strata::kolibri::forward::KolibriModel);
-bench_tokenwise!(bench_nemochonk, rusting_strata::nemochonk::forward::NemoModel);
+
+/// Supported-context validation for `bench_nemochonk`: each `--pp` prefill plus its following
+/// `--tg` greedy decode steps (at most `tg - 1` token forwards) must stay within the host K/V
+/// row limit (`NemoModel::ctx_limit`, capped at 262,144), so `--pp`/`--tg` past the limit return
+/// an error before the first prefill/step instead of hitting the infallible prefill panic.
+fn nemochonk_bench_bounds(pp: &[usize], tg: usize, max_ctx: usize) -> anyhow::Result<()> {
+    for &n in pp {
+        anyhow::ensure!(n <= max_ctx, "--pp {n} is past the supported context of {max_ctx} tokens (--ctx)");
+        let used = n.saturating_add(tg.saturating_sub(1));
+        anyhow::ensure!(used <= max_ctx,
+            "--pp {n} + --tg {tg} is past the supported context of {max_ctx} tokens (--ctx)");
+    }
+    Ok(())
+}
+
+/// `strata bench` for NemoChonk: bounded like `bench_tokenwise!` but validates `--pp`/`--tg`
+/// against `NemoModel::ctx_limit()` before any prefill or decode step.
+fn bench_nemochonk(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
+    rusting_strata::deepseek::chat::gpu_defaults();
+    let tok = Tokenizer::from_gguf(g)?;
+    let mut m = rusting_strata::nemochonk::forward::NemoModel::new(g)?;
+    nemochonk_bench_bounds(pp, tg, m.ctx_limit())?;
+    let eos = tok.eos_ids();
+    let mut results = Vec::with_capacity(pp.len());
+    // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
+    // which is load time, not prefill speed.
+    if let Some(&n) = pp.first() { m.reset(); m.prefill(&prose(&tok, n)?); }
+    for &n in pp {
+        let ids = prose(&tok, n)?;
+        let (mut p, mut d) = (Vec::new(), Vec::new());
+        for _ in 0..reps {
+            m.reset();
+            let t = Instant::now();
+            let logits = m.prefill(&ids);
+            p.push(n as f64 / t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            let k = decode_greedy_big(&mut |t| m.step(t), logits, &eos, tg);
+            d.push(k as f64 / t.elapsed().as_secs_f64());
+        }
+        let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
+        println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());
+        results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: 0, decode_median: 0.0 });
+    }
+    let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
+    let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let meta = BenchMeta {
+        backend,
+        backend_arg: engine.backend.as_deref(),
+        device: if backend == "cpu" { &[] } else { &engine.device },
+        model,
+        ctx: engine.ctx,
+        chunk: 1,
+        kv: &engine.kv,
+        mtp: 0,
+        tg,
+        reps,
+    };
+    write_bench_json(json_out, &meta, &results, expert.as_ref())
+}
 bench_tokenwise!(bench_gigachat4, rusting_strata::gigachat4::forward::GigaChat4Model, |m: &mut rusting_strata::gigachat4::forward::GigaChat4Model, logits: Vec<f32>, eos: &[u32], tg: usize| {
     let mut k = 0;
     m.drafts = (0, 0);
@@ -9367,6 +9429,24 @@ mod calibrate_cli_tests {
         let with_both = format_done_line("open", &last, ", expert hit rate 92.5%", &mtp_suffix);
         assert!(with_both.contains(", expert hit rate 92.5%, MTP drafts accepted 210/300 (70.0%), finish=stop"), "{with_both}");
         assert_eq!(parse_drafts(&serde_json::Value::Null, &with_both), (300, 210));
+    }
+}
+
+#[cfg(test)]
+mod nemochonk_bench_bound_tests {
+    use super::nemochonk_bench_bounds;
+
+    #[test]
+    fn bench_pp_and_tg_are_bounded_by_supported_context() {
+        let limit = 262_144;
+        assert!(nemochonk_bench_bounds(&[512, 4096], 64, limit).is_ok());
+        assert!(nemochonk_bench_bounds(&[limit], 1, limit).is_ok(), "full prompt with no decode forward fits");
+        assert!(nemochonk_bench_bounds(&[limit], 2, limit).is_err(), "one decode forward past the limit errors");
+        assert!(nemochonk_bench_bounds(&[limit + 1], 1, limit).is_err(), "pp past the limit errors");
+        assert!(nemochonk_bench_bounds(&[512], limit, limit).is_err(), "tg past the limit errors");
+        // Small --ctx: the error triggers before prefill/step rather than panicking later.
+        assert!(nemochonk_bench_bounds(&[256], 16, 256).is_err(), "256 + 15 decode tokens exceeds 256");
+        assert!(nemochonk_bench_bounds(&[256], 1, 256).is_ok());
     }
 }
 

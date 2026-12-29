@@ -958,9 +958,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::new(g)?;
-    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
-    m.hold_experts();
+    // Compute the supported host K/V bound before the warm-up probe and cap/skip it, so a small
+    // `--ctx` (for example 256 with the 512-token probe) cannot hit the prefill panic boundary.
     let max_ctx = supported_context(&m.cfg);
+    crate::serve::warm_up_with_limit(tok, max_ctx, |ids| { m.prefill(ids); m.reset(); })?;
+    m.hold_experts();
     // The drafter is loaded here with the target and lives as long as it: the target keeps advancing its context.
     let mut df = match draft {
         Some(dg) => {
