@@ -695,7 +695,9 @@ fn import_spilled_experts(
     let budget = cap_bytes.map_or(head_budget, |c| c.min(head_budget));
     let mut last_available = start_snap.available;
     let mut stopped: Option<String> = None;
-    if let Err(e) = tracker.observe_sample(Some(&start_snap), model.pin_accounting.charge(model_pinned), 0, reserve, 0) {
+    // Clean read-only mappings use relaxed PSI admission (headroom, swap-churn and telemetry
+    // checks unchanged), and preserve swap-churn refusal state for quiet recovery.
+    if let Err(e) = tracker.observe_ro_mapping(Some(&start_snap), model.pin_accounting.charge(model_pinned), 0, reserve, 0) {
         crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, pinned {} MiB, MemAvailable {} MiB)", reserve >> 20, model_pinned >> 20, start_snap.available >> 20);
         return;
     }
@@ -1403,11 +1405,12 @@ impl<'a> NemoModel<'a> {
         let plan = match memory::plan_device_path(cfg, &breakdown, long_requested, low_precision_kv, |reserve| {
             path_checks += 1;
             let mut tracker = self.admission.borrow_mut();
-            // The dense fallback is an independent decision from the refused long path: clear
-            // inherited hysteresis/+256 MiB recovery state while retaining the accepted swap
-            // baseline so the fresh dense check still observes churn since the last accepted sample.
-            if path_checks == 2 { tracker.clear_recovery(); }
-            tracker.check(pinned, 0, reserve, 0).map(|_| ())
+            // Device K/V admission is mandatory for the device path. Dense loading can leave a
+            // self-induced PSI burst (avg10 3-6) with tens of GiB available; check against the
+            // planned reserve with the normal policy and relaxed PSI ceiling while preserving
+            // Linux telemetry and swap-churn fail-closed checks and quiet recovery.
+            let _ = path_checks;
+            tracker.check_optional_headroom(pinned, 0, reserve, 0, 0, 10.0).map(|_| ())
         }) {
             Ok(plan) => plan,
             Err(e) => {
