@@ -12,13 +12,19 @@
 #ifndef LPR
 #define LPR 8
 #endif
+#ifndef S_V4
+#define S_V4 768
+#endif
+#ifndef TILE_NB
+#define TILE_NB 0
+#endif
 layout(local_size_x = FAST_WG) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U2R { uvec2 v[]; };
 layout(push_constant) uniform P { uint64_t w; V4 x; F32 y; uint rows; uint cols; float sc; float lim; } p;
-shared f16vec4 s_x[768];
+shared f16vec4 s_x[S_V4];
 
 f16vec4 q6_m16(uint ql, uint qh) {
     uint m = (ql & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4u);
@@ -30,9 +36,6 @@ f16vec4 q6_m16(uint ql, uint qh) {
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint nb = p.cols >> 8u;
-    uint nv4 = p.cols >> 2u;
-    for (uint i = tid; i < nv4; i += FAST_WG) s_x[i] = f16vec4(p.x.v[i]);
-    barrier();
 
     const uint RPW = FAST_WG / uint(LPR);
     uint row = gl_WorkGroupID.x * RPW + (tid / uint(LPR));
@@ -51,6 +54,53 @@ void main() {
     const uint b_step = uint(LPR) >> 2u;
 
     float acc = 0.0;
+#if TILE_NB > 0
+    for (uint tb = 0u; tb < nb; tb += TILE_NB) {
+        uint t_nb = min(uint(TILE_NB), nb - tb);
+        uint t_v4 = t_nb * 64u;
+        uint xb0 = tb * 64u;
+        for (uint i = tid; i < t_v4; i += FAST_WG) s_x[i] = f16vec4(p.x.v[xb0 + i]);
+        barrier();
+        if (row < p.rows) {
+            for (uint ib = b_start; ib < t_nb; ib += b_step) {
+                uint i = tb + ib;
+                uint idx = row * nb + i;
+                uvec4 ql0 = U4R(ql_base + uint64_t(idx) * 128ul).v[ql_u4];
+                uvec4 ql1 = U4R(ql_base + uint64_t(idx) * 128ul).v[ql_u4 + 2u];
+                uvec4 qh  = U4R(qh_base + uint64_t(idx) * 64ul).v[qh_u4];
+                uvec2 scv = U2R(sc_base + uint64_t(idx) * 16ul + uint64_t(8u * n)).v[0];
+                float d = float(uint16BitsToFloat16(U16(d_base).v[idx]));
+                int sv0 = int(scv.x), sv1 = int(scv.y);
+                float s0 = float(bitfieldExtract(sv0, s_sh, 8));
+                float s1 = float(bitfieldExtract(sv0, s_sh + 16, 8));
+                float s2 = float(bitfieldExtract(sv1, s_sh, 8));
+                float s3 = float(bitfieldExtract(sv1, s_sh + 16, 8));
+                uint xv = ib * 64u + xv_b;
+                f16vec4 a0 = f16vec4(0.0), a1 = f16vec4(0.0), a2 = f16vec4(0.0), a3 = f16vec4(0.0);
+                uint qla[4] = uint[4](ql0.x, ql0.y, ql0.z, ql0.w);
+                uint qlb[4] = uint[4](ql1.x, ql1.y, ql1.z, ql1.w);
+                uint qha[4] = uint[4](qh.x,  qh.y,  qh.z,  qh.w);
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    uint a = qla[k], b = qlb[k], h = qha[k];
+                    a0 = fma(s_x[xv + k],       q6_m16(a, h), a0);
+                    a1 = fma(s_x[xv + 8u + k],  q6_m16(b, h >> 2u), a1);
+                    a2 = fma(s_x[xv + 16u + k], q6_m16(a >> 4u, h >> 4u), a2);
+                    a3 = fma(s_x[xv + 24u + k], q6_m16(b >> 4u, h >> 6u), a3);
+                }
+                float t0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w));
+                float t1 = (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w));
+                float t2 = (float(a2.x) + float(a2.y)) + (float(a2.z) + float(a2.w));
+                float t3 = (float(a3.x) + float(a3.y)) + (float(a3.z) + float(a3.w));
+                float sum = fma(t0, s0, fma(t1, s1, fma(t2, s2, t3 * s3)));
+                acc = fma(sum, d, acc);
+            }
+        }
+        if (tb + TILE_NB < nb) barrier();
+    }
+#else
+    uint nv4 = p.cols >> 2u;
+    for (uint i = tid; i < nv4; i += FAST_WG) s_x[i] = f16vec4(p.x.v[i]);
+    barrier();
     if (row < p.rows) {
         for (uint i = b_start; i < nb; i += b_step) {
             uint idx = row * nb + i;
@@ -84,6 +134,7 @@ void main() {
             acc = fma(sum, d, acc);
         }
     }
+#endif
     if (uint(LPR) >= 8u) acc += subgroupShuffleXor(acc, 4u);
     acc += subgroupShuffleXor(acc, 2u);
     acc += subgroupShuffleXor(acc, 1u);

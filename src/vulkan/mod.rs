@@ -119,6 +119,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("repack_soa", include_bytes!("spv/repack_soa.spv")),
     ("gemv_f_q6k_soa", include_bytes!("spv/gemv_f_q6k_soa.spv")),
     ("gemv_f_q6k_m0_soa", include_bytes!("spv/gemv_f_q6k_m0_soa.spv")),
+    ("gemv_f_q6k_m0_dn_soa", include_bytes!("spv/gemv_f_q6k_m0_dn_soa.spv")),
+    ("gemv_f_q6k_m0_t16_soa", include_bytes!("spv/gemv_f_q6k_m0_t16_soa.spv")),
     ("gemv_f_q6k_dn_soa", include_bytes!("spv/gemv_f_q6k_dn_soa.spv")),
     ("gemv_f_q8_soa", include_bytes!("spv/gemv_f_q8_soa.spv")),
     ("gemv_f_q8_sm_soa", include_bytes!("spv/gemv_f_q8_sm_soa.spv")),
@@ -191,6 +193,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_q6k_m2_lim_l4_sx", include_bytes!("spv/gemvn_q6k_m2_lim_l4_sx.spv")),
     ("gemvn_q6k_m2_lim_l8_sx", include_bytes!("spv/gemvn_q6k_m2_lim_l8_sx.spv")),
     ("gemvn_q6k_m2_t12_l8_sx", include_bytes!("spv/gemvn_q6k_m2_t12_l8_sx.spv")),
+    ("gemvn_q6k_m2_t16_l8_sx", include_bytes!("spv/gemvn_q6k_m2_t16_l8_sx.spv")),
     ("gemvn_q8_m2_sx", include_bytes!("spv/gemvn_q8_m2_sx.spv")),
     ("gemvn_q8_m2_lim_l16_sx", include_bytes!("spv/gemvn_q8_m2_lim_l16_sx.spv")),
     ("gemvn_bf16_pair_m2", include_bytes!("spv/gemvn_bf16_pair_m2.spv")),
@@ -2161,9 +2164,11 @@ fn fixed_gemm_soa_kernel(name: &'static str) -> &'static str {
 
 fn fast_gemv_soa_kernel(ty: GgmlType, rows: usize, cols: usize) -> Option<(&'static str, usize)> {
     use GgmlType::*;
+    let q6_m0 = std::env::var_os("STRATA_VK_NO_Q6K_M0").is_none();
     match ty {
-        Q6K if cols <= 3072 && cols.is_multiple_of(256) && rows >= 2048
-            && std::env::var_os("STRATA_VK_NO_Q6K_M0").is_none() => Some(("gemv_f_q6k_m0_soa", 32)),
+        Q6K if cols <= 3072 && cols.is_multiple_of(256) && rows >= 2048 && q6_m0 => Some(("gemv_f_q6k_m0_soa", 32)),
+        Q6K if cols <= 4096 && cols.is_multiple_of(256) && rows >= 2048 && q6_m0 => Some(("gemv_f_q6k_m0_dn_soa", 32)),
+        Q6K if cols > 4096 && cols.is_multiple_of(256) && rows >= 2048 && q6_m0 => Some(("gemv_f_q6k_m0_t16_soa", 32)),
         Q6K if rows <= 4096 && cols <= 3072 => Some(("gemv_f_q6k_dn_soa", 64)),
         Q6K => Some(("gemv_f_q6k_soa", 32)),
         Q8_0 if rows >= 3072 && cols >= 1536 => Some(("gemv_f_q8_soa", 32)),
@@ -2271,7 +2276,7 @@ impl Vk {
                 (Q8_0, 2) if cols == 3072 && rows <= 768 && std::env::var_os("STRATA_VK_Q8_NARROW").is_none()
                     => ("gemvn_q8_l32_m2_soa", 4),
                 (Q8_0, 1..=2) if cols <= 3072 && rows >= 3584 && (cols & 255) == 0 && ((x + (4 * off * xs) as u64) & 15) == 0 && (xs & 3) == 0
-                    && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none()
+                    && std::env::var_os("STRATA_VK_NO_Q8_M2_SX").is_none()
                     => ("gemvn_q8_m2_sx", 16),
                 (Q8_0, 1..=2) => ("gemvn_q8_m2_soa", 16),
                 // Few-row Q8_0 matrices (attn_k/v 256 rows, ffn_latent_down 768, attn_gate 1536) leave the
@@ -2311,6 +2316,9 @@ fn q6k_m2_kernel(rows: usize, cols: usize, aligned: bool) -> (&'static str, usiz
             }
             return ("gemvn_q6k_m2_l8_sx", 32);
         }
+        if cols <= 4096 {
+            return ("gemvn_q6k_m2_t16_l8_sx", 32);
+        }
         if cols <= 6144 {
             return ("gemvn_q6k_m2_t12_l8_sx", 32);
         }
@@ -2337,7 +2345,7 @@ fn fast_moe_gemv_soa_kernel(ty: GgmlType, cols: usize) -> Option<(&'static str, 
     let no_iq3_h = std::env::var_os("STRATA_VK_NO_IQ3_H").is_some();
     match ty {
         MXFP4 if (2048..=4096).contains(&cols) && std::env::var_os("STRATA_VK_NO_MX_H").is_none() => Some(("moe_gemv_f_mxfp4_dn_h_soa", 32)),
-        MXFP4 if cols <= 4096 && std::env::var_os("STRATA_VK_NO_MX_H").is_none() => Some(("moe_gemv_f_mxfp4_h_soa", 32)),
+        MXFP4 if cols <= 768 && std::env::var_os("STRATA_VK_NO_MX_H").is_none() => Some(("moe_gemv_f_mxfp4_h_soa", 32)),
         MXFP4 if cols >= 2048 => Some(("moe_gemv_f_mxfp4_dn_soa", 32)),
         MXFP4 => Some(("moe_gemv_f_mxfp4_soa", 8)),
         IQ3S if cols <= 768 && !no_iq3_h => Some(("moe_gemv_f_iq3s_h_soa", 128)),

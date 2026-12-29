@@ -13,6 +13,9 @@
 #ifndef LPR
 #define LPR 4
 #endif
+#ifndef S_COLS_V4
+#define S_COLS_V4 1024
+#endif
 layout(local_size_x = FAST_WG) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
@@ -20,7 +23,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4
 layout(push_constant) uniform P { uint64_t w; I32 ids; V4 x; F32 y; uint64_t stride; uint rows; uint cols; uint xg; float lim; } p;
 
 uint e2m1_pair_f16(uint x) { return ((x & 0x00070007u) << 9u) | ((x & 0x00080008u) << 12u); }
-shared f16vec4 s_x[1024];
+shared f16vec4 s_x[S_COLS_V4];
 
 void main() {
     uint k = gl_WorkGroupID.y;
