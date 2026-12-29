@@ -124,10 +124,17 @@ pub(crate) mod dev {
 
     /// Admission request passed to a guarded expert preload before each layer allocation and
     /// each capped upload chunk. Returning `Err` stops before that transfer and leaves the
-    /// layer unregistered so it can spill/stage. `need_bytes` is the full layer size at the
-    /// layer check and the remaining unuploaded layer bytes at each chunk check, so an external
-    /// memory drop between chunks cannot let the layer overcommit the reserve. `transient_bytes`
-    /// only counts bytes not yet reflected in live `MemAvailable` (new scratch allocation).
+    /// layer unregistered so it can spill/stage.
+    ///
+    /// Accounting rule: the layer check requests `need_bytes = layer_bytes` (plus unreflected
+    /// scratch in `transient_bytes`) before allocating the layer device buffers. After those
+    /// buffers are allocated the backend is synced so they are reflected in live `MemAvailable`;
+    /// each per-chunk check then requests `need_bytes = 0` (preserve the reserve only) and puts
+    /// the unreflected asynchronous htod bytes queued since the last sync in `transient_bytes`
+    /// (pending). An external drop that takes available below reserve (+ pending) still stops
+    /// and rolls back the layer, while a drop merely reflecting the already-admitted layer
+    /// allocation does not double-charge it. `max_chunk_bytes` is the effective limit and is at
+    /// least one expert stride (one expert is the atomic minimum transfer).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PreloadRequest {
         pub layer_bytes: usize,
@@ -148,12 +155,17 @@ pub(crate) mod dev {
 
     /// Stream one stacked expert tensor in bounded, admission-checked chunks. Returns whether the
     /// SoA repack path was used. `chunk_limit` and `inflight` are carried across up/down tensors.
-    /// `remaining` is the number of bytes of the current layer not yet committed to the device:
-    /// each admission request uses it as `need_bytes` so an external memory drop between chunks
-    /// stops the layer before it can overcommit the reserve. A single expert larger than the
-    /// current chunk limit is uploaded as its own `stride`-byte chunk (at least one expert per
-    /// chunk). Every copied source chunk is `cold`ed immediately, so an error/rollback leaves no
-    /// touched page-cache pages warm.
+    ///
+    /// Coherent accounting rule across backends: the caller allocated the layer device buffers
+    /// and synced them (committed) before entering this loop, so per-chunk admission uses
+    /// `need_bytes = 0` and only preserves the reserve overhead; bytes from asynchronous htod
+    /// chunks queued since the last sync are passed as pending (`transient_bytes`) until a sync
+    /// (every `inflight_max` bytes, and at layer end) makes them reflected. Because one expert
+    /// is the atomic minimum transfer, the effective chunk limit is `max(chunk_limit, stride)`:
+    /// `max_chunk_bytes` advertises that effective limit to admission/PSI and the stored
+    /// `chunk_limit` never drops below `stride`, so a stride above a caller-returned adaptive
+    /// limit is accounted rather than silently exceeded. Every copied source chunk is `cold`ed
+    /// immediately, so an error/rollback leaves no touched page-cache pages warm.
     #[allow(clippy::too_many_arguments)]
     fn preload_upload_tensor<F>(
         be: &dyn Backend,
@@ -165,10 +177,10 @@ pub(crate) mod dev {
         scratch: Option<&Buf>,
         n_expert: usize,
         layer_bytes: usize,
-        remaining: &mut usize,
         admit: &mut F,
         chunk_limit: &mut usize,
         inflight: &mut usize,
+        inflight_max: usize,
     ) -> Result<bool, String>
     where F: FnMut(PreloadRequest) -> Result<usize, String> {
         let scratch_len = scratch.filter(|s| s.len() >= stride).map_or(0, |s| s.len());
@@ -176,18 +188,21 @@ pub(crate) mod dev {
         let mut e0 = 0usize;
         while e0 < n_expert {
             let left = n_expert - e0;
-            // One expert per chunk minimum, even when `stride` exceeds the current limit.
-            let by_limit = (*chunk_limit / stride).max(1);
+            // One expert per chunk minimum, even when `stride` exceeds the current limit. Treat
+            // the atomic expert bytes as the effective limit so admission/PSI sees the real size.
+            let effective_limit = (*chunk_limit).max(stride);
+            let by_limit = (effective_limit / stride).max(1);
             let by_scratch = if soa { (scratch_len / stride).max(1) } else { n_expert };
             let cnt = left.min(by_limit).min(by_scratch);
             let bytes = cnt.saturating_mul(stride);
-            // `need_bytes` covers the rest of the layer (current chunk + later chunks + other
-            // tensor); scratch/in-flight already allocated is reflected in MemAvailable, so it
-            // is not added again here.
-            let need_bytes = (*remaining).max(bytes);
-            let req = PreloadRequest { layer_bytes, need_bytes, transient_bytes: 0, max_chunk_bytes: *chunk_limit };
+            // Per-chunk check: reserve preservation only (`need_bytes = 0`; layer buffers were
+            // reflected by the pre-chunk sync) plus in-flight async htod bytes as pending.
+            let req = PreloadRequest {
+                layer_bytes, need_bytes: 0, transient_bytes: *inflight, max_chunk_bytes: effective_limit,
+            };
             let next_limit = admit(req)?;
-            *chunk_limit = next_limit.clamp(1, PRELOAD_CHUNK_MAX);
+            let returned = next_limit.clamp(1, PRELOAD_CHUNK_MAX);
+            *chunk_limit = returned.max(stride);
             let slice = &m.data[e0 * stride..e0 * stride + bytes];
             if soa {
                 let scratch = scratch.unwrap();
@@ -198,10 +213,9 @@ pub(crate) mod dev {
                 be.htod(slice, dst, e0 * stride).map_err(|e| { crate::weights::cold(slice); format!("htod chunk at expert {e0}: {e}") })?;
             }
             crate::weights::cold(slice);
-            *remaining = remaining.saturating_sub(bytes);
             *inflight = inflight.saturating_add(bytes);
             e0 += cnt;
-            if *inflight >= PRELOAD_INFLIGHT_MAX {
+            if *inflight >= inflight_max.max(1) {
                 be.sync().map_err(|e| { crate::weights::cold(&m.data[..e0 * stride]); format!("preload sync: {e}") })?;
                 *inflight = 0;
             }
@@ -929,11 +943,14 @@ pub(crate) mod dev {
         // No new scratch allocation for F32: transient accounting is zero (allocated scratch and
         // the staging ring are already reflected in MemAvailable, not double-counted).
         assert_eq!(requests[0].transient_bytes, 0);
-        // Each chunk requires the remaining unuploaded layer bytes (current + later chunks + down tensor).
+        // Layer buffers were allocated and synced before the chunks: chunk checks only preserve
+        // the reserve (`need_bytes = 0`) and pass queued async htod bytes as pending until sync.
         let needs: Vec<_> = requests[1..].iter().map(|r| r.need_bytes).collect();
-        assert_eq!(needs, vec![192, 144, 96, 48]);
+        assert_eq!(needs, vec![0, 0, 0, 0], "already-reflected layer bytes are not re-charged");
+        let pending: Vec<_> = requests[1..].iter().map(|r| r.transient_bytes).collect();
+        assert_eq!(pending, vec![0, 48, 96, 144], "in-flight htod bytes are pending until sync");
         for r in &requests[1..] {
-            assert_eq!((r.layer_bytes, r.max_chunk_bytes, r.transient_bytes), (192, 48, 0));
+            assert_eq!((r.layer_bytes, r.max_chunk_bytes), (192, 48));
         }
         let htod = events.lock().unwrap().clone();
         assert_eq!(htod.iter().map(|x| x.0).collect::<Vec<_>>(), vec![48, 48, 48, 48]);
@@ -990,17 +1007,16 @@ pub(crate) mod dev {
         let mut calls = 0usize;
         let mut requests = Vec::new();
         // 1000 MiB-equivalent headroom at the layer check; after the first chunk the simulated
-        // external drop leaves 200, which covers chunk-only need (48 + reserve 100) but not the
-        // remaining layer need (144 + 100).
+        // external drop leaves 90, below the reserve threshold (100) even with need = 0.
         let outcome = d.preload_experts_guarded(&up, &down, 2, |req| {
             calls += 1;
             requests.push(req);
-            let available = if calls >= 3 { 200 } else { 1000 };
-            if available < 100 + req.need_bytes { return Err("availability dropped between chunks".into()); }
+            let available = if calls >= 3 { 90 } else { 1000 };
+            if available < 100 + req.need_bytes + req.transient_bytes { return Err("availability dropped between chunks".into()); }
             Ok(48)
         });
         assert_eq!(calls, 3, "layer check, first chunk, then refusal on the second chunk");
-        assert_eq!(requests[2].need_bytes, 144, "remaining layer bytes, not just the chunk");
+        assert_eq!((requests[2].need_bytes, requests[2].transient_bytes), (0, 48), "reserve check with pending in-flight bytes");
         assert_eq!(outcome, PreloadOutcome { experts: 0, uploaded_bytes: 0, stopped: Some("availability dropped between chunks".into()) });
         assert_eq!(events.lock().unwrap().len(), 1, "only the first chunk was uploaded before the drop");
         assert_eq!(d.parts[0].bytes, 0, "failed layer must not consume budget");
@@ -1010,6 +1026,102 @@ pub(crate) mod dev {
         crate::weights::NO_FIT.set(false);
         crate::weights::COLD_SKIP.set(false);
         crate::weights::COLD_BYTES.set(0);
+    }
+
+    #[test]
+    fn guarded_preload_does_not_recharge_layer_bytes_already_reflected_in_available() {
+        let up_data = vec![0u8; 96];
+        let dn_data = vec![0u8; 96];
+        let up = Mat { data: &up_data, ty: GgmlType::F32, rows: 8, cols: 3, cpu: true, gpu: None, scale: 1.0 };
+        let down = Mat { data: &dn_data, ty: GgmlType::F32, rows: 6, cols: 4, cpu: true, gpu: None, scale: 1.0 };
+        let empty = || Buf::new(0, 0, ());
+        let events = std::sync::Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let e = events.clone();
+        let mut d = Dev::default();
+        d.parts.push(Part {
+            index: 0, be: crate::expert_cache::tests::copy_stub(move |src, dst| { e.lock().unwrap().push((src.len(), dst as usize)); Ok(()) }),
+            ts: vec![], x: empty(), y: empty(), stage: empty(), bytes: 0, budget: 1 << 20, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
+        });
+        // Layer check sees 1000 available and admits the 192-byte layer against reserve 100.
+        // The layer buffer allocation then reflects in MemAvailable: 250 remains, below
+        // reserve + full layer (292) but above reserve + in-flight pending at every chunk
+        // (100 + 144 = 244), so the admitted layer must not spuriously roll back.
+        let mut calls = 0usize;
+        let mut requests = Vec::new();
+        let outcome = d.preload_experts_guarded(&up, &down, 2, |req| {
+            calls += 1;
+            requests.push(req);
+            let available = if calls == 1 { 1000 } else { 250 };
+            if available < 100 + req.need_bytes + req.transient_bytes {
+                return Err("spurious refusal from reflected allocation".into());
+            }
+            Ok(48)
+        });
+        assert_eq!(outcome, PreloadOutcome { experts: 2, uploaded_bytes: 192, stopped: None });
+        assert_eq!(calls, 5, "layer check + 4 chunks");
+        assert!(requests[1..].iter().all(|r| r.need_bytes == 0), "already-reflected layer bytes are not re-charged");
+        assert_eq!(requests[1..].iter().map(|r| r.transient_bytes).collect::<Vec<_>>(), vec![0, 48, 96, 144]);
+        assert_eq!(d.parts[0].bytes, 192);
+        assert_eq!(events.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn guarded_preload_pending_inflight_bytes_stop_layer_when_headroom_shrinks() {
+        let up_data = vec![0u8; 96];
+        let dn_data = vec![0u8; 96];
+        let up = Mat { data: &up_data, ty: GgmlType::F32, rows: 8, cols: 3, cpu: true, gpu: None, scale: 1.0 };
+        let down = Mat { data: &dn_data, ty: GgmlType::F32, rows: 6, cols: 4, cpu: true, gpu: None, scale: 1.0 };
+        let empty = || Buf::new(0, 0, ());
+        let events = std::sync::Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let e = events.clone();
+        let mut d = Dev::default();
+        d.parts.push(Part {
+            index: 0, be: crate::expert_cache::tests::copy_stub(move |src, dst| { e.lock().unwrap().push((src.len(), dst as usize)); Ok(()) }),
+            ts: vec![], x: empty(), y: empty(), stage: empty(), bytes: 0, budget: 1 << 20, room: 0, device: 0, hits: 0, fills: 0,
+            scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
+        });
+        // After the first chunk, available is 130: enough for reserve alone (100), but the 48-byte
+        // in-flight chunk is pending (unreflected until sync), leaving 82 < 100, so the second
+        // chunk is refused and the layer rolls back.
+        let mut calls = 0usize;
+        let mut requests = Vec::new();
+        let outcome = d.preload_experts_guarded(&up, &down, 2, |req| {
+            calls += 1;
+            requests.push(req);
+            let available = if calls == 1 { 1000 } else { 130 };
+            if available < 100 + req.need_bytes + req.transient_bytes { return Err("pending inflight headroom".into()); }
+            Ok(48)
+        });
+        assert_eq!(calls, 3, "layer check, first chunk, refused second chunk");
+        assert_eq!((requests[2].need_bytes, requests[2].transient_bytes), (0, 48));
+        assert_eq!(outcome, PreloadOutcome { experts: 0, uploaded_bytes: 0, stopped: Some("pending inflight headroom".into()) });
+        assert_eq!(events.lock().unwrap().len(), 1, "only the first chunk was queued before refusal");
+        assert_eq!(d.parts[0].bytes, 0);
+        assert!(d.nemo_bulk.is_empty() && d.ex.is_empty() && d.exs.is_empty() && d.parts[0].ts.is_empty());
+    }
+
+    #[test]
+    fn preload_inflight_pending_resets_after_bounded_sync() {
+        let up_data = vec![0u8; 192];
+        let up = Mat { data: &up_data, ty: GgmlType::F32, rows: 4, cols: 12, cpu: true, gpu: None, scale: 1.0 };
+        let events = std::sync::Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let e = events.clone();
+        let be = crate::expert_cache::tests::copy_stub(move |src, dst| { e.lock().unwrap().push((src.len(), dst as usize)); Ok(()) });
+        let dst = Buf::new(0x2000, 192, ());
+        let mut requests = Vec::new();
+        let mut chunk_limit = 48usize;
+        let mut inflight = 0usize;
+        let mut admit = |req: PreloadRequest| { requests.push(req); Ok(48) };
+        // A 100-byte sync window: the third 48-byte chunk crosses it, syncs, and clears pending.
+        let soa = preload_upload_tensor(&*be, &up, 4, 48, &dst, false, None, 4, 192, &mut admit, &mut chunk_limit, &mut inflight, 100).unwrap();
+        assert!(!soa);
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|r| r.need_bytes == 0));
+        let pending: Vec<_> = requests.iter().map(|r| r.transient_bytes).collect();
+        assert_eq!(pending, vec![0, 48, 96, 0], "pending resets only when the bounded sync runs");
+        assert_eq!(inflight, 48, "the final chunk stays pending until layer-end sync");
+        assert_eq!(events.lock().unwrap().len(), 4);
     }
 
     #[test]
@@ -1027,12 +1139,17 @@ pub(crate) mod dev {
             ts: vec![], x: empty(), y: empty(), stage: empty(), bytes: 0, budget: 1 << 20, room: 0, device: 0, hits: 0, fills: 0,
             scr: Mutex::new(empty()), slots: Mutex::new(empty()), host_stage: Mutex::new(None), free_ts: Default::default(), arena: vec![], dense: None,
         });
-        // Chunk limit 16 is below the 48-byte per-expert stride: still at least one expert per chunk.
+        // Caller/PSI returns 16, below the 48-byte per-expert stride: one expert stays the atomic
+        // minimum and the effective limit/request advertises 48 bytes (accounted, not silently
+        // exceeded).
         let mut requests = Vec::new();
         let outcome = d.preload_experts_guarded(&up, &down, 2, |req| { requests.push(req); Ok(16) });
         assert_eq!(outcome, PreloadOutcome { experts: 2, uploaded_bytes: 192, stopped: None });
         assert_eq!(events.lock().unwrap().iter().map(|x| x.0).collect::<Vec<_>>(), vec![48, 48, 48, 48]);
-        assert_eq!(requests[1..].iter().map(|r| r.need_bytes).collect::<Vec<_>>(), vec![192, 144, 96, 48]);
+        assert_eq!(requests[1..].iter().map(|r| r.need_bytes).collect::<Vec<_>>(), vec![0, 0, 0, 0]);
+        assert_eq!(requests[1..].iter().map(|r| r.max_chunk_bytes).collect::<Vec<_>>(), vec![48, 48, 48, 48],
+            "effective chunk limit is at least one atomic expert even when the caller returns 16");
+        assert_eq!(requests[1..].iter().map(|r| r.transient_bytes).collect::<Vec<_>>(), vec![0, 48, 96, 144]);
         assert_eq!(d.parts[0].bytes, 192);
     }
 
@@ -2119,7 +2236,10 @@ pub(crate) mod dev {
         /// layer allocation and before every bounded upload chunk. Returning `Err` stops the
         /// preload before that transfer, rolls back any partial buffers and leaves the layer
         /// unregistered (no budget, `nemo_bulk` or expert entries), so the caller can transition
-        /// the remaining layers to staging or zero-copy. Returns the experts registered by this
+        /// the remaining layers to staging or zero-copy. The layer check requires the full layer
+        /// bytes; after allocating and syncing the layer buffers (so they are reflected in
+        /// `MemAvailable`), chunk checks use `need_bytes = 0` and pass in-flight async htod bytes
+        /// as pending (`transient_bytes`) until each sync. Returns the experts registered by this
         /// call and bytes uploaded; `stopped` reports why preloading stopped, if it did.
         pub fn preload_experts_guarded<F>(&mut self, up: &Mat, down: &Mat, n_expert: usize, mut admit: F) -> PreloadOutcome
         where F: FnMut(PreloadRequest) -> Result<usize, String> {
@@ -2177,15 +2297,22 @@ pub(crate) mod dev {
                 let need = (64 << 20).max(us.max(ds));
                 self.repack_tmp = self.parts[d].be.alloc(need).ok();
             }
+            // Commit/sync the layer buffers (up/down and any new repack scratch) before
+            // per-chunk admission so their allocation is reflected in live MemAvailable and is
+            // not re-charged as `need_bytes` on every chunk. The sync is bounded by the backend
+            // allocation, not a transfer; per-chunk admission then only preserves the reserve
+            // and accounts in-flight async htod bytes as pending until the next sync.
+            if let Err(e) = self.parts[d].be.sync() {
+                return zero(Some(format!("preload buffer sync: {e}")));
+            }
             let p = &mut self.parts[d];
             let tmp = self.repack_tmp.as_ref();
             let mut inflight = 0usize;
-            let mut remaining = total;
-            let up_soa = match preload_upload_tensor(&*p.be, up, upr, us, &upbuf, up_want, tmp, n_expert, total, &mut remaining, &mut admit, &mut chunk_limit, &mut inflight) {
+            let up_soa = match preload_upload_tensor(&*p.be, up, upr, us, &upbuf, up_want, tmp, n_expert, total, &mut admit, &mut chunk_limit, &mut inflight, PRELOAD_INFLIGHT_MAX) {
                 Ok(v) => v,
                 Err(e) => { let _ = p.be.sync(); return zero(Some(e)); }
             };
-            let dn_soa = match preload_upload_tensor(&*p.be, down, dnr, ds, &downbuf, dn_want, tmp, n_expert, total, &mut remaining, &mut admit, &mut chunk_limit, &mut inflight) {
+            let dn_soa = match preload_upload_tensor(&*p.be, down, dnr, ds, &downbuf, dn_want, tmp, n_expert, total, &mut admit, &mut chunk_limit, &mut inflight, PRELOAD_INFLIGHT_MAX) {
                 Ok(v) => v,
                 Err(e) => { let _ = p.be.sync(); return zero(Some(e)); }
             };

@@ -590,15 +590,25 @@ pub fn admit(
 /// subtracts bytes already committed or in flight (`pending`) from headroom, and applies mild
 /// hysteresis while recovering from a refusal so one transient bad sample does not oscillate
 /// admission. The swap baseline is only advanced on an accepted sample or after a genuinely
-/// quiet interval (unchanged swap counters for at least `RECOVERY_POLL_MS` after a refusal), so
-/// sustained churn keeps failing instead of being absorbed by advancing the baseline.
+/// quiet interval (unchanged swap counters for at least `RECOVERY_POLL_MS` after a churn
+/// refusal), so sustained churn keeps failing instead of being absorbed by advancing the
+/// baseline. Quiet recovery is only allowed when the refusal episode included a SwapChurn
+/// refusal: a non-churn refusal (pressure/headroom) followed by quiet counters is still
+/// compared against the accepted `last_swap` baseline so it cannot forgive earlier churn.
+/// `refused_at`/`refused_swap` are recorded only on the first refusal of an episode or when the
+/// refused swap counters change, so frequent sub-window polling with unchanged counters still
+/// reaches the quiet window instead of resetting the clock on every refusal.
 pub struct AdmissionTracker {
     policy: PressurePolicy,
     /// Last accepted swap counter baseline used to measure new churn.
     last_swap: Option<(u64, u64)>,
-    /// Swap counters of the most recent refused sample, and when that refusal happened.
+    /// Swap counters of the most recent refused sample, and when that refusal happened
+    /// (first refusal of the episode or last counter change).
     refused_swap: Option<(u64, u64)>,
     refused_at: Option<Instant>,
+    /// Whether any refusal in the current episode was a SwapChurn refusal; quiet recovery is
+    /// only allowed for churn episodes.
+    refused_churn: bool,
     last_sample: Option<MemoryPressure>,
     refusals: u32,
     recoveries: u32,
@@ -606,7 +616,7 @@ pub struct AdmissionTracker {
 
 impl AdmissionTracker {
     pub fn new(policy: PressurePolicy) -> Self {
-        Self { policy, last_swap: None, refused_swap: None, refused_at: None, last_sample: None, refusals: 0, recoveries: 0 }
+        Self { policy, last_swap: None, refused_swap: None, refused_at: None, refused_churn: false, last_sample: None, refusals: 0, recoveries: 0 }
     }
 
     pub fn from_env() -> Self { Self::new(PressurePolicy::from_env()) }
@@ -632,7 +642,9 @@ impl AdmissionTracker {
     /// `observe_sample` with an explicit timestamp (tests / callers that measure elapsed quiet
     /// time themselves). On refusal the accepted baseline is not advanced; a later sample with
     /// the same swap counters after `RECOVERY_POLL_MS` is treated as quiet and may recover under
-    /// the hysteresis policy. A sample whose counters advanced since the refusal keeps failing.
+    /// the hysteresis policy only when the refusal episode included SwapChurn. A sample whose
+    /// counters advanced since the refusal keeps failing, and the refusal clock is not reset by
+    /// repeated refusals with unchanged counters.
     pub fn observe_sample_at(
         &mut self,
         sample: Option<&MemoryPressure>,
@@ -647,7 +659,7 @@ impl AdmissionTracker {
         let effective_pinned = pinned.saturating_add(pending);
         let current_swap = sample.and_then(|s| s.swap_in_pages.zip(s.swap_out_pages));
         let quiet_window = Duration::from_millis(RECOVERY_POLL_MS);
-        let quiet_recovery = self.refusals > 0
+        let quiet_recovery = self.refusals > 0 && self.refused_churn
             && matches!((current_swap, self.refused_swap, self.refused_at),
                 (Some(cur), Some(refused), Some(at)) if cur == refused && now.saturating_duration_since(at) >= quiet_window);
         let prev_swap = if quiet_recovery { self.refused_swap } else { self.last_swap };
@@ -663,12 +675,21 @@ impl AdmissionTracker {
                 self.refusals = 0;
                 self.refused_swap = None;
                 self.refused_at = None;
+                self.refused_churn = false;
                 sample.copied().ok_or(AdmissionFailure::NoTelemetry)
             }
             Err(e) => {
+                let churn = matches!(e, AdmissionFailure::SwapChurn(_));
+                let first = self.refusals == 0;
                 self.refusals = self.refusals.saturating_add(1);
-                if let Some(swap) = current_swap { self.refused_swap = Some(swap); }
-                self.refused_at = Some(now);
+                // Record the refused baseline/time on the first refusal of the episode or when
+                // the refused counters change; repeated sub-window polls with unchanged counters
+                // must not keep resetting the quiet-window clock.
+                if first || current_swap != self.refused_swap {
+                    self.refused_swap = current_swap;
+                    self.refused_at = Some(now);
+                }
+                self.refused_churn = if first { churn } else { self.refused_churn || churn };
                 Err(e)
             }
         }
@@ -1266,6 +1287,80 @@ mod tests {
         let mut again = later;
         again.swap_out_pages = Some(100 + bump / 2 + bump);
         assert!(matches!(tracker.observe_sample_at(Some(&again), 0, 0, reserve, 0, quiet_at + Duration::from_millis(2)), Err(AdmissionFailure::SwapChurn(_))));
+    }
+
+    #[test]
+    fn admission_tracker_high_frequency_unchanged_counters_recover_after_quiet_window() {
+        let policy = PressurePolicy::default();
+        let reserve = GIB;
+        let mut tracker = AdmissionTracker::new(policy);
+        let t0 = Instant::now();
+        let first = sample(64 * 1024);
+        assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
+        let bump = (32 * MIB / 4096) as u64 + 1;
+        let mut churn = sample(64 * 1024);
+        churn.swap_in_pages = Some(100 + bump);
+        let refused_at = t0 + Duration::from_millis(1);
+        assert!(matches!(tracker.observe_sample_at(Some(&churn), 0, 0, reserve, 0, refused_at), Err(AdmissionFailure::SwapChurn(_))));
+        // Poll far faster than the 25 ms quiet window with unchanged counters: each refusal must
+        // keep the original refused_at, so the quiet window still elapses.
+        for ms in [2u64, 4, 8, 12, 16, 20, 25] {
+            let at = t0 + Duration::from_millis(ms);
+            assert!(matches!(tracker.observe_sample_at(Some(&churn), 0, 0, reserve, 0, at), Err(AdmissionFailure::SwapChurn(_))),
+                "still inside quiet window at +{ms}ms");
+        }
+        let recover_at = refused_at + Duration::from_millis(RECOVERY_POLL_MS);
+        assert!(tracker.observe_sample_at(Some(&churn), 0, 0, reserve, 0, recover_at).is_ok(),
+            "unchanged counters for RECOVERY_POLL_MS from the first refusal must recover despite frequent polling");
+        assert_eq!(tracker.recoveries(), 1);
+        assert_eq!(tracker.last_swap, churn.swap_in_pages.zip(churn.swap_out_pages));
+    }
+
+    #[test]
+    fn admission_tracker_sustained_changed_churn_keeps_failing_after_quiet_window() {
+        let policy = PressurePolicy::default();
+        let reserve = GIB;
+        let mut tracker = AdmissionTracker::new(policy);
+        let t0 = Instant::now();
+        let first = sample(64 * 1024);
+        assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
+        let bump = (32 * MIB / 4096) as u64 + 1;
+        for step in 1..=4u64 {
+            let mut s = sample(64 * 1024);
+            s.swap_in_pages = Some(100 + step * bump);
+            let at = t0 + Duration::from_millis(step * (RECOVERY_POLL_MS + 10));
+            assert!(matches!(tracker.observe_sample_at(Some(&s), 0, 0, reserve, 0, at), Err(AdmissionFailure::SwapChurn(_))),
+                "changing churn counters at step {step} must keep failing even past the window");
+            assert_eq!(tracker.last_swap, Some((100, 100)), "accepted baseline must not advance on churn refusals");
+        }
+        assert_eq!(tracker.recoveries(), 0);
+    }
+
+    #[test]
+    fn admission_tracker_non_churn_refusal_does_not_forgive_swap_churn() {
+        let policy = PressurePolicy::default();
+        let reserve = GIB;
+        let mut tracker = AdmissionTracker::new(policy);
+        let t0 = Instant::now();
+        let first = sample(64 * 1024);
+        assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
+        let bump = (32 * MIB / 4096) as u64 + 1;
+        // A pressure refusal arrives first while swap counters also advanced past the threshold
+        // (admission checks pressure before churn, so the refusal reason is PressureSome).
+        let mut pressure = sample(64 * 1024);
+        pressure.psi_some_avg10 = Some(5.5);
+        pressure.swap_in_pages = Some(100 + bump);
+        let t1 = t0 + Duration::from_millis(1);
+        assert!(matches!(tracker.observe_sample_at(Some(&pressure), 0, 0, reserve, 0, t1), Err(AdmissionFailure::PressureSome(_))));
+        // Once pressure clears, the same swap counters held for longer than the quiet window
+        // must still be measured against the accepted baseline, not forgiven by quiet_recovery.
+        let mut quiet = sample(64 * 1024);
+        quiet.swap_in_pages = Some(100 + bump);
+        let after = t1 + Duration::from_millis(RECOVERY_POLL_MS + 10);
+        assert!(matches!(tracker.observe_sample_at(Some(&quiet), 0, 0, reserve, 0, after), Err(AdmissionFailure::SwapChurn(_))),
+            "non-churn refusal followed by quiet counters must still compare against last_swap");
+        assert_eq!(tracker.last_swap, Some((100, 100)));
+        assert_eq!(tracker.recoveries(), 0);
     }
 
     #[test]
