@@ -399,7 +399,8 @@ pub(crate) mod dev {
     /// (K/V, state, prompt scratch; in bytes). One value for every device; 0 until the architecture's entry sets one.
     static RESERVE: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
     /// Optional device-only split for `RESERVE`: used for non-unified (discrete) budgets so host-only reserve terms
-    /// (host K/V/growth, host sparse caches, page-table safety headroom) do not shrink VRAM. `None` keeps the legacy
+    /// (host K/V/growth, host GDN state, page-table safety headroom) do not shrink VRAM. `host_sparse` is a device
+    /// allocation (per-layer `NemoSparse` caches) and is included in the device-only part. `None` keeps the legacy
     /// single-reserve behavior of other architectures; unified budgets always use the full `RESERVE`.
     static RESERVE_DEVICE: LazyLock<Mutex<Option<usize>>> = LazyLock::new(|| Mutex::new(None));
     /// Whether `DEV` is open: None before the first `get` and after `free`.
@@ -445,8 +446,8 @@ pub(crate) mod dev {
         *RESERVE_DEVICE.lock().unwrap() = None;
     }
     /// Like `set_reserve`, with a separate device-only reserve for non-unified (discrete) budgets. Unified budgets
-    /// still deduct the full `bytes`; discrete budgets deduct `device_only` (host K/V, host sparse caches and host
-    /// safety headroom are not VRAM allocations).
+    /// still deduct the full `bytes`; discrete budgets deduct `device_only` (host K/V, host GDN state and host
+    /// safety headroom are not VRAM allocations; device allocations including `host_sparse` are kept).
     pub fn set_reserve_split(bytes: usize, device_only: usize) {
         *RESERVE.lock().unwrap() = bytes;
         *RESERVE_DEVICE.lock().unwrap() = Some(device_only);

@@ -231,28 +231,34 @@ fn host_kv_growth_bytes(cfg: &NemoConfig, host_rows: usize) -> usize {
 /// Vulkan, `CUDA_HOST_SPARSE_MAX_CTX` 32,768 for CUDA).
 ///
 /// Reachability conditions (aligned with `Dev::nemo_sparse` and `host_attention_gpu_sparse_ready`):
-/// - short contexts (`n_ctx <= DENSE_KV_ROWS=2048`) or contexts past the sparse window
-///   (`n_ctx > 262,144`) never charge host sparse (the former never selects keys, the latter
-///   runs dense device attention or CPU fallback);
+/// - short contexts (`n_ctx <= DENSE_KV_ROWS=2048` or `host_kv_rows <= idx_top_k`) never charge
+///   host sparse (the indexer never selects keys);
 /// - only backends for which `opts.host_sparse_backend` says the branch is reachable charge it:
 ///   `nemo_sparse` returns `None` for HIP/unknown backends, and the gate requires GPU path
 ///   enabled (`STRATA_DS_GPU != "0"`) and `STRATA_NEMO_FAST=1` (see `ReserveOptions`);
-/// - CUDA (`HostSparseBackend::Cuda`) charges its capped 32,768-row allowance (no `ndev` is
-///   built, so host attention can run CUDA `nemo_sparse` up to 32,768 keys);
+/// - CUDA (`HostSparseBackend::Cuda`) charges its capped 32,768-row allowance for any context
+///   above `idx_top_k` (no `ndev` is built, so host attention can run CUDA `nemo_sparse` up to
+///   32,768 keys, and the CUDA branch has no configured-`n_ctx` upper gate — including the
+///   trained 1M omitted-`--ctx` case);
 /// - Vulkan (`HostSparseBackend::Vulkan`) charges the worst-case 262,144-row allowance for every
-///   chunk in the long window as a defensive reserve. `nemo_sparse` rejects `nt > 1024` before
-///   allocating, so full prompt chunks > 1024 do not allocate; tail chunks <= 1024 normally run
-///   device attention, but host `attention()` can still reach its GPU sparse branch when device
-///   attention is disabled (`STRATA_NEMO_NO_DEV_ATTN`) or bypassed, and requiring an admitted
-///   `ndev.sparse_work` at runtime does not allow shrinking the pre-allocation reserve by chunk.
+///   chunk in the long window (`2048 < n_ctx <= 262,144`) as a defensive reserve. `nemo_sparse`
+///   rejects `nt > 1024` before allocating, so full prompt chunks > 1024 do not allocate; tail
+///   chunks <= 1024 normally run device attention, but host `attention()` can still reach its
+///   GPU sparse branch when device attention is bypassed (for example a host prefill path after
+///   `build_ndev` admitted the long path), and requiring an admitted `ndev.sparse_work` at
+///   runtime does not allow shrinking the pre-allocation reserve by chunk. Past the Vulkan
+///   sparse window (`n_ctx > 262,144`) Vulkan charges 0 (dense device attention or CPU fallback).
 fn host_sparse_bytes(cfg: &NemoConfig, opts: &ReserveOptions) -> usize {
     let rows = host_kv_rows(cfg);
-    if cfg.n_ctx <= DENSE_KV_ROWS || cfg.n_ctx > DEVICE_SPARSE_MAX_CTX || rows <= cfg.idx_top_k {
+    if cfg.n_ctx <= DENSE_KV_ROWS || rows <= cfg.idx_top_k {
         return 0;
     }
     let limit = match opts.host_sparse_backend {
         HostSparseBackend::None => return 0,
-        HostSparseBackend::Vulkan => DEVICE_SPARSE_MAX_CTX,
+        HostSparseBackend::Vulkan => {
+            if cfg.n_ctx > DEVICE_SPARSE_MAX_CTX { return 0; }
+            DEVICE_SPARSE_MAX_CTX
+        }
         HostSparseBackend::Cuda => CUDA_HOST_SPARSE_MAX_CTX,
     };
     let n = rows.saturating_add(128);
@@ -910,7 +916,7 @@ mod tests {
         ] {
             assert!(term > 0, "{name} must be a positive reserve term");
         }
-        assert_eq!(a.host_sparse, 0, "chunk <= 1024 Vulkan does not charge host sparse");
+        assert_eq!(a.host_sparse, 0, "default options have no reachable host-sparse backend");
         assert_eq!(a.total, a.device_kv + a.host_kv + a.host_kv_growth + a.gdn_state + a.verify_snap + a.sparse_work + a.host_sparse + a.prefill_scratch
             + a.prefill_buffers + a.device_scratch + a.logits_head + a.staging + a.draft + a.mapping_padding + a.cow_pages + a.safety_headroom);
         assert!(a.device_only > 0 && a.device_only < a.total, "device split excludes host-only terms");
@@ -987,9 +993,9 @@ mod tests {
         let capped = reserve_breakdown(&target_config(DEVICE_SPARSE_MAX_CTX), &ReserveOptions::default());
         assert_eq!(full.host_kv, capped.host_kv);
         assert_eq!(full.host_kv_growth, capped.host_kv_growth);
-        // Beyond the sparse window the device cache is dense, host sparse and sparse workspace are
-        // gated off; at the 262,144 boundary the long sparse window still charges the (default
-        // chunk <= 1024) device sparse workspace but not host sparse.
+        // With default options (host-sparse backend None), host sparse is not charged; beyond
+        // the Vulkan sparse window the device cache is dense and sparse workspace is gated off,
+        // while at the 262,144 boundary the long window still charges the device sparse workspace.
         assert_eq!(capped.host_sparse, 0);
         assert_eq!(full.host_sparse, 0);
         assert_eq!(capped.sparse_work, SPARSE_WORK);
@@ -1171,12 +1177,19 @@ mod tests {
         // HIP/unknown/unreachable backends charge 0 (nemo_sparse returns None on HIP and the gate
         // requires GPU+fast).
         assert_eq!(breakdown_backend(&cfg, 2048, HostSparseBackend::None).host_sparse, 0);
-        // n_ctx past the sparse window: neither device sparse workspace nor host sparse is admitted.
+        // n_ctx past the Vulkan sparse window: no device sparse workspace for any backend, no
+        // Vulkan/None host sparse. CUDA's host `nemo_sparse` branch has no configured-n_ctx upper
+        // gate (capped at 32,768 keys), so CUDA still reserves its 640 MiB allowance at 1M.
         for chunk in [512, 1024, 2048] {
             for backend in [HostSparseBackend::None, HostSparseBackend::Vulkan, HostSparseBackend::Cuda] {
                 let b = breakdown_backend(&target_config(1_048_576), chunk, backend);
                 assert_eq!(b.sparse_work, 0, "n_ctx 1M/chunk {chunk}/backend {backend:?} sparse_work must be 0");
-                assert_eq!(b.host_sparse, 0, "n_ctx 1M/chunk {chunk}/backend {backend:?} host_sparse must be 0");
+                let expected = if backend == HostSparseBackend::Cuda { cuda_sparse } else { 0 };
+                assert_eq!(b.host_sparse, expected, "n_ctx 1M/chunk {chunk}/backend {backend:?} host_sparse");
+                if backend == HostSparseBackend::Cuda {
+                    let base = breakdown_backend(&target_config(1_048_576), chunk, HostSparseBackend::None);
+                    assert_eq!(b.device_only, base.device_only + cuda_sparse, "CUDA 1M device_only includes host_sparse");
+                }
             }
         }
     }

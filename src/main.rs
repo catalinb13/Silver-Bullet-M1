@@ -4597,9 +4597,11 @@ fn nemochonk_bench_bounds(pp: &[usize], tg: usize, max_ctx: usize) -> anyhow::Re
 /// against `NemoModel::ctx_limit()` before any prefill or decode step.
 fn bench_nemochonk(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out: Option<PathBuf>, engine: &mut Engine) -> anyhow::Result<()> {
     rusting_strata::deepseek::chat::gpu_defaults();
+    // Validate --pp/--tg against the parsed model config before opening the GPU/loading weights.
+    let cfg = rusting_strata::nemochonk::NemoConfig::from_gguf(g)?;
+    nemochonk_bench_bounds(pp, tg, rusting_strata::nemochonk::memory::host_kv_rows(&cfg))?;
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = rusting_strata::nemochonk::forward::NemoModel::new(g)?;
-    nemochonk_bench_bounds(pp, tg, m.ctx_limit())?;
     let eos = tok.eos_ids();
     let mut results = Vec::with_capacity(pp.len());
     // One untimed prefill first, as llama-bench does: the first run reads the experts off disk (page cache cold),
