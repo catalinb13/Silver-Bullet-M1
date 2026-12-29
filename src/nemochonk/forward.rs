@@ -180,6 +180,13 @@ pub struct NemoModel<'a> {
     /// Off-budget reserve remaining after the device K/V path allocated by `build_ndev`, used by
     /// later device-buffer admissions (verify snapshots). Initialized to the full model reserve.
     reserved_left: usize,
+    /// Reserve options this model was sized with (draft/verify width and device K/V format must
+    /// stay consistent between open, path planning, preload and imports).
+    reserve_opts: memory::ReserveOptions,
+    /// Whether the host-fallback K/V reserve is still charged. When the device path is admitted
+    /// and runtime guards prohibit a host fallback, the reserve (and budget) is released; host
+    /// `attention()` allocation is then a hard invariant violation rather than an unaccounted OOM.
+    host_kv_reserved: bool,
     /// Live admission tracker shared across device-path allocations (`build_ndev` K/V/sparse and
     /// `init_verify_snap`) so swap churn is measured between consecutive checks, not from a fresh
     /// baseline each time.
@@ -645,6 +652,8 @@ fn import_spilled_experts(
     dev: &mut crate::deepseek::mat::dev::Dev,
     preload_swap_baseline: Option<(u64, u64)>,
     mode: ImportMode,
+    reserve: usize,
+    breakdown: &super::memory::ReserveBreakdown,
 ) {
     if std::env::var("STRATA_NEMO_ZERO_COPY").as_deref() == Ok("0") { return; }
     if !dev.nemo_unified() { return; }
@@ -653,9 +662,13 @@ fn import_spilled_experts(
     let ro_enabled = std::env::var("STRATA_NEMO_RO_ZERO_COPY").as_deref() != Ok("0");
     if mode == ImportMode::ReadOnlyOnly && !ro_enabled { return; }
     let cfg = &model.cfg;
-    let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(super::memory::DEFAULT_CHUNK).max(1);
-    let breakdown = super::memory::reserve_breakdown(cfg, &super::memory::ReserveOptions::from_env(chunk));
-    let reserve = breakdown.total;
+    let mut shown = *breakdown;
+    let consumed = shown.total.saturating_sub(reserve);
+    let from_kv = consumed.min(shown.device_kv);
+    shown.device_kv -= from_kv;
+    let from_sparse = consumed.saturating_sub(from_kv).min(shown.sparse_work);
+    shown.sparse_work -= from_sparse;
+    shown.total = reserve;
     let model_pinned = model.pinned_mapped_bytes();
     // Mapped bytes/layers already imported by an earlier pass (RO-first pre-pass) count toward
     // the total `STRATA_NEMO_ZERO_COPY_MB` cap and logs so repeated passes cannot exceed it.
@@ -686,11 +699,11 @@ fn import_spilled_experts(
         crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, pinned {} MiB, MemAvailable {} MiB)", reserve >> 20, model_pinned >> 20, start_snap.available >> 20);
         return;
     }
-    crate::detail!("nemochonk: zero-copy admission reserve {} MiB (kv {}+{}+{} growth, gdn {}, verify {}, sparse {}, prefill {}, device {}, logits {}, staging {}, draft {}, padding {}, cow {}, safety {}), budget {} MiB, MemAvailable {} MiB",
-        reserve >> 20, breakdown.device_kv >> 20, breakdown.host_kv >> 20, breakdown.host_kv_growth >> 20, breakdown.gdn_state >> 20, breakdown.verify_snap >> 20,
-        (breakdown.sparse_work + breakdown.host_sparse) >> 20, (breakdown.prefill_scratch + breakdown.prefill_buffers) >> 20,
-        breakdown.device_scratch >> 20, breakdown.logits_head >> 20, breakdown.staging >> 20, breakdown.draft >> 20,
-        breakdown.mapping_padding >> 20, breakdown.cow_pages >> 20, breakdown.safety_headroom >> 20,
+    crate::detail!("nemochonk: zero-copy admission reserve {} MiB (remaining kv {}+{}+{} growth, gdn {}, verify {}, sparse {}, prefill {}, device {}, logits {}, staging {}, draft {}, padding {}, cow {}, safety {}), budget {} MiB, MemAvailable {} MiB",
+        reserve >> 20, shown.device_kv >> 20, shown.host_kv >> 20, shown.host_kv_growth >> 20, shown.gdn_state >> 20, shown.verify_snap >> 20,
+        (shown.sparse_work + shown.host_sparse) >> 20, (shown.prefill_scratch + shown.prefill_buffers) >> 20,
+        shown.device_scratch >> 20, shown.logits_head >> 20, shown.staging >> 20, shown.draft >> 20,
+        shown.mapping_padding >> 20, shown.cow_pages >> 20, shown.safety_headroom >> 20,
         budget >> 20, start_snap.available >> 20);
     let t0 = std::time::Instant::now();
     let mut ro_dead = !ro_enabled;
@@ -909,15 +922,21 @@ fn open_cuda_backend() -> bool {
 }
 
 impl<'a> NemoModel<'a> {
-    pub fn new(g: &'a Gguf) -> Result<Self> {
+    /// Load without reserving DFlash/verify buffers; callers that will attach a draft must use
+    /// `new_with_draft(g, true)` before opening the model (the CLI generate/serve paths do).
+    pub fn new(g: &'a Gguf) -> Result<Self> { Self::new_with_runtime(g, false) }
+
+    /// Load a target model sized for a DFlash draft (draft + verify snapshot reserves included).
+    pub fn new_with_draft(g: &'a Gguf, draft: bool) -> Result<Self> { Self::new_with_runtime(g, draft) }
+
+    fn new_with_runtime(g: &'a Gguf, draft: bool) -> Result<Self> {
         let cfg = NemoConfig::from_gguf(g)?;
         // Size the off-budget reserve from this model's config before the first `dev::get()` opens
-        // the weight budget. Production CLI paths call `own_reserve` with the same formula; direct
-        // callers and examples otherwise kept reserve 0 and let explicit unified budgets ignore
-        // K/V/state/scratch/draft room.
+        // the weight budget. Production CLI paths call `own_reserve` with the same runtime options;
+        // direct callers get unused draft/verify terms excluded unless they pass `draft = true`.
         let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
             .filter(|n| (1..=(1 << 20)).contains(n)).unwrap_or(memory::DEFAULT_CHUNK);
-        let reserve_opts = memory::ReserveOptions::from_env(chunk);
+        let reserve_opts = memory::ReserveOptions::from_env_runtime(chunk, draft);
         let breakdown = memory::reserve_breakdown(&cfg, &reserve_opts);
         let reserve = breakdown.total;
         // Non-unified (discrete) budgets leave only the device-side reserve free; unified budgets
@@ -1039,6 +1058,8 @@ impl<'a> NemoModel<'a> {
             on_device: false,
             ndev: None,
             reserved_left: reserve,
+            reserve_opts: reserve_opts.clone(),
+            host_kv_reserved: true,
             admission: std::cell::RefCell::new(memory::AdmissionTracker::from_env()),
             pinned_host_bytes,
             pin_accounting: memory::PinAccounting::default(),
@@ -1053,16 +1074,24 @@ impl<'a> NemoModel<'a> {
             _host_imports: Vec::new(),
             _host_maps: Vec::new(),
         };
+        // Admit the device K/V/sparse path before any expert preload or zero-copy pin burst:
+        // the admission sample for the long device cache must reflect the quiet load-time
+        // headroom, not a pin/preload pressure spike.
+        model.open_gdev();
         if let Some(d) = crate::deepseek::mat::dev::get() {
             let t0 = std::time::Instant::now();
+            {
+                let mut gate = preload_gate.borrow_mut();
+                gate.set_reserve(model.reserved_left);
+                gate.seed_swap_baseline(model.admission.borrow().last_swap_baseline());
+            }
             let mut dev = d.lock().unwrap();
             let total = model.layers.iter().filter(|l| matches!(l.ffn, Some((_, _, Ffn::Moe { .. })))).count() * n_expert_pre;
-            // RO-first hybrid: when the routed experts do not all fit the resident weight
-            // budget, first import as many layers as admission/driver headroom allows as
-            // read-only file-backed mappings (no upload, no second physical copy, no preload
-            // pressure burst), then preload the remaining layers into device memory. When all
-            // experts fit (e.g. the 8 GB reference slice), skip this so the resident reference
-            // stays fully resident; `STRATA_NEMO_RO_FIRST=1/0` forces or disables the pre-pass.
+            // RO-first hybrid: when routed experts do not fit the resident weight budget, map as
+            // many layers as driver/admission headroom allows read-only first (fast on cached file
+            // pages, one physical copy), then preload the remainder. The device K/V admission ran
+            // before this pass so later decisions do not inherit the pin burst. `STRATA_NEMO_RO_FIRST`
+            // forces or disables the pre-pass.
             let total_expert_bytes: usize = model.layers.iter().filter_map(|l| match &l.ffn {
                 Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) =>
                     Some(up_exps.data.len().saturating_add(down_exps.data.len())),
@@ -1076,7 +1105,11 @@ impl<'a> NemoModel<'a> {
             };
             if ro_first {
                 let baseline = preload_gate.borrow().tracker().last_swap_baseline();
-                import_spilled_experts(g, &mut model, &mut dev, baseline, ImportMode::ReadOnlyOnly);
+                let active_reserve = model.reserved_left;
+                let mut active_breakdown = memory::reserve_breakdown(&model.cfg, &model.reserve_opts);
+                if !model.host_kv_reserved { active_breakdown.release_host_kv(); }
+                import_spilled_experts(g, &mut model, &mut dev, baseline, ImportMode::ReadOnlyOnly,
+                    active_reserve, &active_breakdown);
                 preload_gate.borrow_mut().set_pinned(model.pin_charge());
             }
             let (mut ok, mut bytes, mut preload_stop) = (0usize, 0usize, None);
@@ -1105,8 +1138,12 @@ impl<'a> NemoModel<'a> {
             // Carry the preload tracker's last accepted swap baseline into zero-copy admission so
             // churn between expert preload and spilled-expert import is not invisible.
             let preload_swap_baseline = preload_gate.borrow().tracker().last_swap_baseline();
+            let active_reserve = model.reserved_left;
+            let mut active_breakdown = memory::reserve_breakdown(&model.cfg, &model.reserve_opts);
+            if !model.host_kv_reserved { active_breakdown.release_host_kv(); }
             let mut dev = d.lock().unwrap();
-            import_spilled_experts(g, &mut model, &mut dev, preload_swap_baseline, ImportMode::Any);
+            import_spilled_experts(g, &mut model, &mut dev, preload_swap_baseline, ImportMode::Any,
+                active_reserve, &active_breakdown);
             drop(dev);
         }
         repack_guard.keep = true;
@@ -1180,12 +1217,36 @@ impl<'a> NemoModel<'a> {
         xs.chunks_exact(3 * n).flat_map(|x| (0..n).flat_map(move |e| (0..3).map(move |s| x[s * n + e]))).collect()
     }
 
+    /// Whether the host-fallback K/V reserve can be released after the device path is admitted.
+    /// This requires that no runtime path can fall back to host attention: the long sparse
+    /// device cache covers the configured context (or a short configured context fits the dense
+    /// device cache), and diagnostic/override switches that force the CPU or host-attention path
+    /// are absent. `STRATA_NEMO_HOST_KV_RESERVE=1` opts out for callers that want the old
+    /// conservative reserve.
+    fn host_kv_release_allowed(&self, nd: &super::dev::NemoDev) -> bool {
+        if std::env::var("STRATA_NEMO_HOST_KV_RESERVE").as_deref() == Ok("1") { return false; }
+        let long_dev = nd.sparse_work.is_some();
+        let dense_covers = self.cfg.n_ctx <= memory::DENSE_KV_ROWS;
+        if !(long_dev || dense_covers) { return false; }
+        if self.dumping() || std::env::var_os("STRATA_NEMO_CHECK_DEV").is_some() { return false; }
+        for flag in ["STRATA_NEMO_NO_DEV_ATTN", "STRATA_NEMO_NOGDPCHUNK", "STRATA_NEMO_NODEV_PREFILL"] {
+            if std::env::var_os(flag).is_some() { return false; }
+        }
+        if !long_dev && std::env::var_os("STRATA_NEMO_FORCE_SPARSE").is_some() { return false; }
+        if long_dev {
+            let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(memory::DEFAULT_CHUNK).max(1);
+            if chunk > 1024 { return false; }
+        }
+        true
+    }
+
     /// Open the device copies of the recurrent layers on the first call. Empty (and the CPU path for good) without a
     /// GPU, with `STRATA_NEMO_NOGDP` set, or when a recurrent layer's matrices are not all in VRAM.
     fn open_gdev(&mut self) {
         if !self.gdev.is_empty() || std::env::var_os("STRATA_NEMO_NOGDP").is_some() { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
-        let d = d.lock().unwrap();
+        let mut d = d.lock().unwrap();
         let cuda = d.info().0 == "cuda";
         if cuda {
             if !fast()
@@ -1206,7 +1267,18 @@ impl<'a> NemoModel<'a> {
         }
         self.gdev = out;
         // The attention and residual stream kernels are still Vulkan-only.
-        if !cuda && let Some((nd, reserve_left)) = self.build_ndev(&d) {
+        if !cuda && let Some((nd, mut reserve_left)) = self.build_ndev(&d) {
+            let mut breakdown = memory::reserve_breakdown(&self.cfg, &self.reserve_opts);
+            if self.host_kv_release_allowed(&nd) {
+                let released = breakdown.host_kv.saturating_add(breakdown.host_kv_growth);
+                breakdown.release_host_kv();
+                reserve_left = reserve_left.saturating_sub(released);
+                self.host_kv_reserved = false;
+                // The weight budget was capped by the full reserve before this path was known;
+                // release the unreachable host K/V headroom so resident preload can use it while
+                // live admission continues to enforce `reserve_left`.
+                d.add_budget(released);
+            }
             self.ndev = Some(nd);
             self.reserved_left = reserve_left;
         }
@@ -1234,8 +1306,7 @@ impl<'a> NemoModel<'a> {
         // Decide and admit the device K/V path from live memory/pressure/swap telemetry. If the
         // long sparse cache is refused, try the supported dense 2048-row fallback; if even that
         // is refused, return None so the caller uses the host path instead of overcommitting.
-        let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(memory::DEFAULT_CHUNK).max(1);
-        let breakdown = memory::reserve_breakdown(cfg, &memory::ReserveOptions::from_env(chunk));
+        let breakdown = memory::reserve_breakdown(cfg, &self.reserve_opts);
         let pinned = self.pin_charge();
         // Allocate only one copy of the long cache. No zero fill is needed:
         // every causal row is written before it can be selected.
@@ -1248,8 +1319,11 @@ impl<'a> NemoModel<'a> {
                 Mixer::Attn { idx_q, idx_w, .. } => [idx_q, idx_w].iter().all(|m| ok(m) && d.part_of(m) == Some(0)),
                 _ => true,
             });
+        let low_precision_kv = long_requested
+            && std::env::var("STRATA_NEMO_F16_KV").as_deref() != Ok("0")
+            && d.parts[0].be.nemo_f16_kv();
         let mut path_checks = 0usize;
-        let plan = match memory::plan_device_path(cfg, &breakdown, long_requested, |reserve| {
+        let plan = match memory::plan_device_path(cfg, &breakdown, long_requested, low_precision_kv, |reserve| {
             path_checks += 1;
             let mut tracker = self.admission.borrow_mut();
             // The dense fallback is an independent decision from the refused long path: clear
@@ -1270,7 +1344,7 @@ impl<'a> NemoModel<'a> {
         let long = plan.device_sparse;
         let rows = plan.rows;
         let reserve_left = plan.reserve.saturating_sub(plan.consumed);
-        let f16_kv = long && std::env::var("STRATA_NEMO_F16_KV").as_deref() != Ok("0") && d.parts[0].be.nemo_f16_kv();
+        let f16_kv = long && low_precision_kv;
         if f16_kv {
             let attn = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
             crate::detail!("nemochonk: f16 target K/V/index caches: {} layers x {} positions, {} MiB instead of {} MiB",
@@ -1455,7 +1529,28 @@ impl<'a> NemoModel<'a> {
         // to stay available and fail explicitly rather than allocating verify buffers under pressure.
         let reserve = self.reserved_left;
         let pinned = self.pin_charge();
-        if let Err(e) = self.admission.borrow_mut().check(pinned, 0, reserve, 0).map(|_| ()) {
+        // Models loaded without draft/verify reserve (direct `NemoModel::new` callers) must fit the
+        // snapshot on top of the remaining reserve; draft models already charged it in the reserve.
+        let need = if self.reserve_opts.max_verify_nt > 0 {
+            0
+        } else {
+            let rec = (0..cfg.n_layer).filter(|&il| cfg.recurrent(il)).count();
+            let tiles = cfg.n_vocab.div_ceil(16);
+            rec.saturating_mul(
+                4usize.saturating_mul(3 * ch)
+                    .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(ch))
+                    .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(state_len)))
+                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd))
+                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(cfg.n_vocab))
+                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(n_taps).saturating_mul(cfg.n_embd))
+                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd))
+                .saturating_add(4usize.saturating_mul(cfg.n_embd))
+                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(3 * cfg.n_embd))
+                .saturating_add(4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd).saturating_mul(3))
+                .saturating_add(4usize.saturating_mul(2).saturating_mul(max_nt).saturating_mul(tiles))
+                .saturating_add(4usize.saturating_mul(2).saturating_mul(max_nt))
+        };
+        if let Err(e) = self.admission.borrow_mut().check(pinned, need, reserve, 0).map(|_| ()) {
             anyhow::bail!("nemochonk: verify snapshot allocation refused by memory admission: {e} (remaining reserve {} MiB, pin charge {} MiB)", reserve >> 20, pinned >> 20);
         }
         let d_arc = dev::get().unwrap();
@@ -1699,7 +1794,12 @@ impl<'a> NemoModel<'a> {
     /// untrusted lengths should use `prefill_with_taps`/`verify_block`, which return an error
     /// before allocating, or pre-check `host_kv_rows`.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.dumping() { usize::MAX } else { 1024 });
+        let mut chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.dumping() { usize::MAX } else { 1024 });
+        if !self.host_kv_reserved && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()) {
+            // The long sparse device attention path accepts at most the 1024-token `nemo_sparse`
+            // row bound; host attention (whose fallback is no longer reserved) must never be used.
+            chunk = chunk.min(1024);
+        }
         let mut done = 0;
         while done < toks.len() {
             let n = (toks.len() - done).min(chunk.max(1));
@@ -1891,8 +1991,13 @@ impl<'a> NemoModel<'a> {
         let cfg = &self.cfg;
         let (n, eps, h, dk, dv, r) = (cfg.n_embd, cfg.eps, cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
         let dev_moe = std::env::var_os("STRATA_NEMO_NODEV_MOE").is_none();
-        let direct_moe = snap.is_some() && std::env::var_os("STRATA_NEMO_GROUP_VERIFY").is_none()
-            && (nt <= 4 || (nt <= 16 && std::env::var_os("STRATA_NEMO_DIRECT_WIDE").is_some()));
+        // Direct expert GEMVs need no host route readback. Verification uses them for narrow widths;
+        // single-token decode (including the device-sparse path past the dense window) uses the same
+        // fused route when every selected expert is bulk-resident/mapped.
+        let direct_moe = (snap.is_some()
+            && std::env::var_os("STRATA_NEMO_GROUP_VERIFY").is_none()
+            && (nt <= 4 || (nt <= 16 && std::env::var_os("STRATA_NEMO_DIRECT_WIDE").is_some())))
+            || (snap.is_none() && nt == 1 && std::env::var_os("STRATA_NEMO_NO_DIRECT_DECODE").is_none());
         let reuse_scratch = snap.filter(|_| std::env::var_os("STRATA_NEMO_NO_VERIFY_SCRATCH").is_none());
         let (xs_dev, curs_dev, routed_dev, upd_dev) = if let Some(s) = reuse_scratch {
             let bufs = (s.xs_dev.clone(), s.curs_dev.clone(), s.routed_dev.clone(), s.upd_dev.clone());
@@ -2310,7 +2415,10 @@ impl<'a> NemoModel<'a> {
         let gpu_chunk = nt > 1 && !dump && !self.force_host && !self.gdev.is_empty() && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none();
         // Past the dense KV window only attention needs the sparse indexer.
         // Keep the recurrent layers, experts and residual streams on device.
-        if gpu_gdp && (p0 >= super::dev::CTX || self.ndev.as_ref().is_some_and(|nd| nd.f16_kv)
+        // Only the sparse window (or an explicit sparse-forcing diagnostic) needs the chunk
+        // pipeline. Below the dense window the fused single-token path handles f16 caches too
+        // (`mix_attn` has f16 KV/index kernels), avoiding an unnecessary full chunk-style pass.
+        if gpu_gdp && (p0 >= super::dev::CTX
             || std::env::var_os("STRATA_NEMO_FORCE_SPARSE").is_some())
             && p0 < self.cfg.n_ctx && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()) {
             self.rec_to_device();

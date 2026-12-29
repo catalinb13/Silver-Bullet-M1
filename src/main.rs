@@ -900,7 +900,8 @@ impl Engine {
             let ctx = rusting_strata::ctx_limit(trained);
             let (reserve, device_reserve) = match rusting_strata::nemochonk::NemoConfig::from_gguf(g) {
                 Ok(cfg) => {
-                    let b = rusting_strata::nemochonk::memory::reserve_breakdown(&cfg, &rusting_strata::nemochonk::memory::ReserveOptions::from_env(chunk));
+                    let opts = rusting_strata::nemochonk::memory::ReserveOptions::from_env_runtime(chunk, self.draft_model.is_some());
+                    let b = rusting_strata::nemochonk::memory::reserve_breakdown(&cfg, &opts);
                     (b.total, b.device_only)
                 }
                 Err(_) => (

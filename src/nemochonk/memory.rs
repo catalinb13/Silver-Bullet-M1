@@ -17,8 +17,10 @@ pub const GIB: usize = 1 << 30;
 pub const MAX_VERIFY_NT: usize = 16;
 /// DFlash target tap layers in the reference draft (0,10,19,29,39); reserve a little more.
 const TARGET_TAP_LAYERS: usize = 8;
-/// DFlash draft model allowance: weights (0.98 GB Q6/Q8) plus caches, selector codebook and scratch.
-pub const DRAFT_ALLOWANCE: usize = 2 * GIB;
+/// DFlash draft model allowance: measured persistent footprint for the Nano draft is ~848 MiB
+/// (Q6-repacked GPU weights ~516 MB, 5-layer f16 KV ring ~169 MB, scratch ~62 MB, host selector
+/// codebooks ~143 MB) plus a small headroom over the transient Q6 repack buffer.
+pub const DRAFT_ALLOWANCE: usize = 1024 * MIB;
 /// Desktop/OS/allocator/transient headroom kept free beyond reserved model-owned buffers.
 pub const SAFETY_HEADROOM: usize = 4 * GIB;
 /// Anonymous copy-on-write/page-table headroom and pinned-page-cache reclaim error allowance.
@@ -86,6 +88,15 @@ pub struct ReserveBreakdown {
 impl ReserveBreakdown {
     pub fn total(&self) -> usize { self.total }
     pub fn device_total(&self) -> usize { self.device_only }
+    /// Drop the host-fallback K/V reserve (and its reallocation transient) once the device path
+    /// is admitted and runtime guards prohibit a host fallback. Host K/V is excluded from
+    /// `device_only`, so only `host_kv`, `host_kv_growth` and `total` change.
+    pub fn release_host_kv(&mut self) {
+        let released = self.host_kv.saturating_add(self.host_kv_growth);
+        self.host_kv = 0;
+        self.host_kv_growth = 0;
+        self.total = self.total.saturating_sub(released);
+    }
 }
 
 /// Backend whose host-attention GPU sparse (`nemo_sparse`) branch can actually allocate: only
@@ -115,6 +126,11 @@ pub struct ReserveOptions {
     /// charged for every chunk in the long sparse window because device attention can be
     /// disabled or bypassed; CUDA charges its 32,768-row cap (`CUDA_HOST_SPARSE_MAX_CTX`).
     pub host_sparse_backend: HostSparseBackend,
+    /// Vulkan uses the f16 target K/V/index cache layout on the long sparse device path
+    /// (`nemo_f16_kv` is true and `STRATA_NEMO_F16_KV != "0"`), halving `device_kv` from the
+    /// f32 worst case. Dense-fallback/no-long plans remain f32 and `planned_device_path`
+    /// recomputes the exact path allocation.
+    pub f16_device_kv: bool,
 }
 
 impl Default for ReserveOptions {
@@ -128,6 +144,7 @@ impl Default for ReserveOptions {
             cow_page_headroom: COW_PAGE_HEADROOM,
             mapping_padding: MAPPING_PADDING,
             host_sparse_backend: HostSparseBackend::None,
+            f16_device_kv: false,
         }
     }
 }
@@ -144,7 +161,50 @@ impl ReserveOptions {
     pub fn from_env_with(chunk: usize, var: impl Fn(&str) -> Option<String>, cuda_present: bool) -> Self {
         let stage_mb = var("STRATA_NEMO_STAGE_MB").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_STAGE_MB);
         let host_sparse_backend = host_sparse_backend_with(&var, cuda_present);
-        Self { chunk: chunk.max(1), stage_mb, host_sparse_backend, ..Self::default() }
+        let f16_device_kv = host_sparse_backend == HostSparseBackend::Vulkan
+            && var("STRATA_NEMO_F16_KV").as_deref() != Some("0");
+        Self { chunk: chunk.max(1), stage_mb, host_sparse_backend, f16_device_kv, ..Self::default() }
+    }
+
+    /// Runtime options for a real NemoChonk run. Unused allocations are not charged:
+    /// - without a DFlash draft (`draft == false`), neither the draft allowance nor the verify
+    ///   snapshot buffers (only created by `init_verify_snap` for speculative verification) are
+    ///   reserved;
+    /// - with a draft, verify snapshots are sized for the actual configured block width
+    ///   (`STRATA_DFLASH_BLOCK`, default 4; `STRATA_DFLASH_COPY_MIN` forces at least 4) instead of
+    ///   the worst-case 16-row allocation;
+    /// - Vulkan's defensive host-sparse cache is charged only when that diagnostic host path is
+    ///   explicitly reserved (`STRATA_NEMO_HOST_SPARSE=1`); normal long-context attention stays
+    ///   on the admitted device sparse path and host attention falls back to CPU without
+    ///   allocating unaccounted `NemoSparse` caches (the runtime gate uses the same option).
+    pub fn from_env_runtime(chunk: usize, draft: bool) -> Self {
+        let cuda_present = !crate::cuda::device_uuids().is_empty();
+        Self::from_env_runtime_with(chunk, draft, |k| std::env::var(k).ok(), cuda_present)
+    }
+
+    pub fn from_env_runtime_with(
+        chunk: usize,
+        draft: bool,
+        var: impl Fn(&str) -> Option<String>,
+        cuda_present: bool,
+    ) -> Self {
+        let mut opts = Self::from_env_with(chunk, &var, cuda_present);
+        if opts.host_sparse_backend == HostSparseBackend::Vulkan
+            && var("STRATA_NEMO_HOST_SPARSE").as_deref() != Some("1")
+        {
+            opts.host_sparse_backend = HostSparseBackend::None;
+        }
+        if draft {
+            opts.draft_bytes = DRAFT_ALLOWANCE;
+            let blk = var("STRATA_DFLASH_BLOCK")
+                .and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(2, 16);
+            let copy_min = var("STRATA_DFLASH_COPY_MIN").and_then(|v| v.parse::<usize>().ok());
+            opts.max_verify_nt = if copy_min.is_some() { blk.max(4) } else { blk };
+        } else {
+            opts.draft_bytes = 0;
+            opts.max_verify_nt = 0;
+        }
+        opts
     }
 }
 
@@ -211,11 +271,16 @@ pub fn reserve_host_kv_rows(v: &mut Vec<f32>, rows: usize, width: usize, max_row
 fn attn_layers(cfg: &NemoConfig) -> usize { cfg.n_head_kv.iter().filter(|&&h| h > 0).count() }
 fn rec_layers(cfg: &NemoConfig) -> usize { cfg.n_head_kv.iter().filter(|&&h| h == 0).count() }
 
-/// Bytes of the target K/V/index device cache for `rows` in the worst-case f32 format.
-fn kv_cache_bytes(cfg: &NemoConfig, rows: usize) -> usize {
+/// Bytes of the target K/V/index cache for `rows` at `elem` bytes per component (4 = f32,
+/// 2 = f16). F16 applies only to the long device sparse cache (`build_ndev`); dense fallback and
+/// the host fallback cache are always f32.
+fn kv_cache_bytes_elem(cfg: &NemoConfig, rows: usize, elem: usize) -> usize {
     let width = 2usize.saturating_mul(cfg.head_dim).saturating_add(cfg.idx_dim);
-    attn_layers(cfg).saturating_mul(rows).saturating_mul(width).saturating_mul(4)
+    attn_layers(cfg).saturating_mul(rows).saturating_mul(width).saturating_mul(elem)
 }
+
+/// Bytes of the target K/V/index device cache for `rows` in the worst-case f32 format.
+fn kv_cache_bytes(cfg: &NemoConfig, rows: usize) -> usize { kv_cache_bytes_elem(cfg, rows, 4) }
 
 /// Peak transient old-copy bytes during one host K/V vector reallocation at full context. Only
 /// one layer's vector reallocates at a time, and K/V rows are `head_dim` wide (`idx_dim` <= it
@@ -271,7 +336,12 @@ fn host_sparse_bytes(cfg: &NemoConfig, opts: &ReserveOptions) -> usize {
 pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBreakdown {
     let device_rows = device_kv_rows(cfg);
     let host_rows = host_kv_rows(cfg);
-    let device_kv = kv_cache_bytes(cfg, device_rows);
+    let long_window = cfg.n_ctx > DENSE_KV_ROWS && cfg.n_ctx <= DEVICE_SPARSE_MAX_CTX;
+    let device_kv = if long_window && opts.f16_device_kv {
+        kv_cache_bytes_elem(cfg, device_rows, 2)
+    } else {
+        kv_cache_bytes(cfg, device_rows)
+    };
     let host_kv = kv_cache_bytes(cfg, host_rows);
     let host_kv_growth = host_kv_growth_bytes(cfg, host_rows);
 
@@ -294,7 +364,8 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
     let gdn_device = rec.saturating_mul(per_rec_dev);
     let gdn_state = gdn_host.saturating_add(gdn_device);
 
-    let verify_snap = reserve_verify_snap(cfg, opts.max_verify_nt, ch, state_len, rec);
+    let verify_snap = if opts.max_verify_nt == 0 { 0 }
+        else { reserve_verify_snap(cfg, opts.max_verify_nt, ch, state_len, rec) };
 
     // The device sparse workspace (~72 MiB) is allocated only by `build_ndev`'s long sparse
     // path (`2048 < n_ctx <= 262,144`); past the sparse window the device path is dense and no
@@ -398,8 +469,8 @@ pub struct DevicePathPlan {
 /// admitted device sparse workspace and dense/None plans run attention on the CPU. Only the bytes
 /// a device path actually allocates are reported as `consumed`: the K/V caches, plus the device
 /// sparse workspace for the long sparse path.
-fn planned_device_path(cfg: &NemoConfig, breakdown: &ReserveBreakdown, rows: usize, device_sparse: bool) -> (usize, usize) {
-    let kv = kv_cache_bytes(cfg, rows);
+fn planned_device_path(cfg: &NemoConfig, breakdown: &ReserveBreakdown, rows: usize, device_sparse: bool, f16_device_kv: bool) -> (usize, usize) {
+    let kv = if device_sparse && f16_device_kv { kv_cache_bytes_elem(cfg, rows, 2) } else { kv_cache_bytes(cfg, rows) };
     let mut reserve = breakdown.total.saturating_sub(breakdown.device_kv).saturating_add(kv);
     let consumed = kv.saturating_add(if device_sparse { breakdown.sparse_work } else { 0 });
     if !device_sparse {
@@ -418,10 +489,11 @@ pub fn plan_device_path(
     cfg: &NemoConfig,
     breakdown: &ReserveBreakdown,
     long_requested: bool,
+    f16_device_kv: bool,
     mut admit: impl FnMut(usize) -> Result<(), AdmissionFailure>,
 ) -> Result<DevicePathPlan, AdmissionFailure> {
     let plan = |rows: usize, sparse: bool, dense_fallback: bool| {
-        let (reserve, consumed) = planned_device_path(cfg, breakdown, rows, sparse);
+        let (reserve, consumed) = planned_device_path(cfg, breakdown, rows, sparse, f16_device_kv);
         (DevicePathPlan { rows, device_sparse: sparse, reserve, consumed, dense_fallback }, reserve)
     };
     if long_requested {
@@ -945,7 +1017,9 @@ impl PreloadGate {
 
     pub fn reserve(&self) -> usize { self.reserve }
     pub fn pinned(&self) -> usize { self.pinned }
+    pub fn set_reserve(&mut self, reserve: usize) { self.reserve = reserve; }
     pub fn set_pinned(&mut self, pinned: usize) { self.pinned = pinned; }
+    pub fn seed_swap_baseline(&mut self, baseline: Option<(u64, u64)>) { self.tracker.seed_swap_baseline(baseline); }
     pub fn tracker(&self) -> &AdmissionTracker { &self.tracker }
     pub fn stopped(&self) -> Option<&AdmissionFailure> { self.stopped.as_ref() }
 
@@ -1141,9 +1215,10 @@ mod tests {
         assert!(!host_kv_append_fits(&cfg, DEVICE_SPARSE_MAX_CTX, 1));
         let mut v: Vec<f32> = Vec::new();
         assert!(reserve_host_kv_rows(&mut v, DEVICE_SPARSE_MAX_CTX + 1, 256, host_kv_rows(&cfg)).is_err());
-        // Omitted --ctx must not charge the trained 1M capacity: total stays near the bounded ~14 GiB
-        // working reserve instead of ~29.5 GiB (which hard-failed dense load / zeroed GPU budgets).
-        assert!(full.total >= 13 * GIB && full.total <= 15 * GIB, "reserve {} MiB", full.total >> 20);
+        // Omitted --ctx must not charge the trained 1M capacity: total stays near the bounded
+        // ~12 GiB working reserve instead of ~29.5 GiB (which hard-failed dense load / zeroed GPU
+        // budgets).
+        assert!(full.total >= 12 * GIB && full.total <= 14 * GIB, "reserve {} MiB", full.total >> 20);
         assert!(full.total > full.device_kv + full.host_kv + full.host_kv_growth + 5 * GIB);
         // The old under-reserved 1M accounting would have been 20 GiB host K/V + 1 GiB growth; with
         // the cap those terms are 5 GiB + 256 MiB, so the 1M and 262,144 reserves differ only by growth.
@@ -1352,6 +1427,81 @@ mod tests {
     }
 
     #[test]
+    fn runtime_reserve_excludes_unused_allocations_and_sizes_verify_for_block_width() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
+            pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_string())
+        };
+        let base = &[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan")][..];
+        let no_draft = ReserveOptions::from_env_runtime_with(512, false, env(base), false);
+        assert_eq!(no_draft.draft_bytes, 0);
+        assert_eq!(no_draft.max_verify_nt, 0);
+        assert_eq!(no_draft.host_sparse_backend, HostSparseBackend::None,
+            "Vulkan host sparse is only reserved when explicitly requested");
+        let cfg = target_config(180_000);
+        let b = reserve_breakdown(&cfg, &no_draft);
+        assert_eq!(b.draft, 0);
+        assert_eq!(b.verify_snap, 0);
+        assert_eq!(b.host_sparse, 0);
+        assert!(b.total > b.device_kv + b.host_kv, "other runtime terms remain reserved");
+        // Device K/V is f16 on the long Vulkan path and half the f32 host cache reserve.
+        assert_eq!(b.device_kv * 2, b.host_kv);
+        let block2 = &[("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"),
+            ("STRATA_DFLASH_BLOCK", "2")][..];
+        let d2 = ReserveOptions::from_env_runtime_with(512, true, env(block2), false);
+        assert_eq!(d2.max_verify_nt, 2);
+        assert_eq!(d2.draft_bytes, DRAFT_ALLOWANCE);
+        let cfg_short = target_config(4096);
+        let v2 = reserve_breakdown(&cfg_short, &d2).verify_snap;
+        let d16 = ReserveOptions::from_env_runtime_with(512, true, env(base), false);
+        assert_eq!(d16.max_verify_nt, 4);
+        let v4 = reserve_breakdown(&cfg_short, &d16).verify_snap;
+        assert!(v2 > 0 && v4 > v2 && v4 < 4 * v2, "verify reserve grows with actual width");
+        let dcopy = ReserveOptions::from_env_runtime_with(512, true, env(&[
+            ("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"),
+            ("STRATA_DFLASH_BLOCK", "2"), ("STRATA_DFLASH_COPY_MIN", "1")][..]), false);
+        assert_eq!(dcopy.max_verify_nt, 4, "copy_min forces at least four rows");
+        // Explicit host-sparse reservation restores the defensive Vulkan allowance.
+        let hs = ReserveOptions::from_env_runtime_with(512, false, env(&[
+            ("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"),
+            ("STRATA_NEMO_HOST_SPARSE", "1")][..]), false);
+        assert_eq!(hs.host_sparse_backend, HostSparseBackend::Vulkan);
+        assert!(reserve_breakdown(&cfg, &hs).host_sparse > 0);
+        // Disabling f16 keeps the conservative f32 device K/V reserve.
+        let f32kv = ReserveOptions::from_env_runtime_with(512, false, env(&[
+            ("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"),
+            ("STRATA_NEMO_F16_KV", "0")][..]), false);
+        assert!(!f32kv.f16_device_kv);
+        assert_eq!(reserve_breakdown(&cfg, &f32kv).device_kv, reserve_breakdown(&cfg, &no_draft).host_kv);
+    }
+
+    #[test]
+    fn releasing_host_kv_removes_host_terms_from_total_and_planned_path() {
+        let cfg = target_config(180_000);
+        let mut b = reserve_breakdown(&cfg, &ReserveOptions { f16_device_kv: true, ..ReserveOptions::default() });
+        let device_only = b.device_only;
+        let released = b.host_kv + b.host_kv_growth;
+        let total = b.total;
+        b.release_host_kv();
+        assert_eq!(b.host_kv, 0);
+        assert_eq!(b.host_kv_growth, 0);
+        assert_eq!(b.total, total - released);
+        assert_eq!(b.device_only, device_only, "host-only terms were already excluded from device_only");
+        // Planned long path consumes f16 device K/V and sparse work; dense fallback restores f32.
+        let width = (2 * 256 + 128) * 8; // eight attention layers, one component
+        let long = plan_device_path(&cfg, &b, true, true, |_| Ok(())).unwrap();
+        assert!(long.device_sparse && !long.dense_fallback);
+        assert_eq!(long.consumed, cfg.n_ctx * width * 2 + b.sparse_work);
+        assert_eq!(long.reserve, b.total);
+        let dense = plan_device_path(&cfg, &b, true, true, |_| Ok(())).unwrap();
+        assert!(dense.device_sparse);
+        let dense_fallback = plan_device_path(&cfg, &b, false, true, |_| Ok(())).unwrap();
+        assert!(!dense_fallback.device_sparse);
+        let dense_kv = DENSE_KV_ROWS * width * 4;
+        assert_eq!(dense_fallback.consumed, dense_kv, "dense path stays f32 even when f16 is enabled");
+        assert_eq!(dense_fallback.reserve, b.total - cfg.n_ctx * width * 2 + dense_kv - b.sparse_work);
+    }
+
+    #[test]
     fn host_sparse_backend_gates_env_preconditions_and_hip() {
         let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
             pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_string())
@@ -1393,7 +1543,7 @@ mod tests {
         let dense_kv = DENSE_KV_ROWS * width_bytes;
 
         // Long path admitted: keeps the configured long K/V and sparse workspace reserve.
-        let long = plan_device_path(&cfg, &breakdown, true, |_| Ok(())).unwrap();
+        let long = plan_device_path(&cfg, &breakdown, true, false, |_| Ok(())).unwrap();
         assert!(!long.dense_fallback && long.device_sparse && long.rows == 180_000);
         assert_eq!(long.reserve, breakdown.total);
         assert_eq!(long.consumed, long_kv + breakdown.sparse_work);
@@ -1405,7 +1555,7 @@ mod tests {
         // device sparse workspace, so the host GPU sparse gate cannot run).
         let dense_reserve = breakdown.total - long_kv + dense_kv - breakdown.sparse_work - breakdown.host_sparse;
         let mut calls = 0;
-        let dense = plan_device_path(&cfg, &breakdown, true, |reserve| {
+        let dense = plan_device_path(&cfg, &breakdown, true, false, |reserve| {
             calls += 1;
             if calls == 1 {
                 assert_eq!(reserve, breakdown.total);
@@ -1424,7 +1574,7 @@ mod tests {
         assert!(dense.reserve < long.reserve);
 
         // Both paths refused: caller must fall back to the host path rather than allocate.
-        let both = plan_device_path(&cfg, &breakdown, true, |_| Err(AdmissionFailure::Headroom {
+        let both = plan_device_path(&cfg, &breakdown, true, false, |_| Err(AdmissionFailure::Headroom {
             available: 0, pinned: 0, reserve: 1, need: 0,
         }));
         assert!(both.is_err());
@@ -1432,7 +1582,7 @@ mod tests {
         // No long path requested: only one dense admission check, never a "fallback" transition.
         let mut dense_calls = 0;
         let mut seen = 0usize;
-        let dense_only = plan_device_path(&cfg, &breakdown, false, |reserve| {
+        let dense_only = plan_device_path(&cfg, &breakdown, false, false, |reserve| {
             dense_calls += 1;
             seen = reserve;
             Ok(())
@@ -1449,7 +1599,7 @@ mod tests {
         let trained_breakdown = reserve_breakdown(&trained, &ReserveOptions::default());
         assert_eq!(trained_breakdown.sparse_work, 0);
         assert_eq!(trained_breakdown.host_sparse, 0);
-        let dense_trained = plan_device_path(&trained, &trained_breakdown, false, |_| Ok(())).unwrap();
+        let dense_trained = plan_device_path(&trained, &trained_breakdown, false, false, |_| Ok(())).unwrap();
         assert_eq!(dense_trained.rows, DENSE_KV_ROWS);
         assert_eq!(dense_trained.reserve, trained_breakdown.total);
         assert_eq!(dense_trained.consumed, trained_breakdown.device_kv);
@@ -1462,7 +1612,7 @@ mod tests {
         let over_breakdown = reserve_breakdown(&over, &ReserveOptions::default());
         assert_eq!(over_breakdown.sparse_work, 0);
         assert_eq!(over_breakdown.host_sparse, 0);
-        let dense_over = plan_device_path(&over, &over_breakdown, false, |_| Ok(())).unwrap();
+        let dense_over = plan_device_path(&over, &over_breakdown, false, false, |_| Ok(())).unwrap();
         assert_eq!(dense_over.rows, DENSE_KV_ROWS);
         assert_eq!(dense_over.consumed, over_breakdown.device_kv);
         assert_eq!(dense_over.reserve - dense_over.consumed, over_breakdown.total - dense_kv);
@@ -1472,7 +1622,7 @@ mod tests {
         let short_breakdown = reserve_breakdown(&short, &ReserveOptions::default());
         assert_eq!(short_breakdown.sparse_work, 0);
         assert_eq!(short_breakdown.host_sparse, 0);
-        let short_plan = plan_device_path(&short, &short_breakdown, false, |_| Ok(())).unwrap();
+        let short_plan = plan_device_path(&short, &short_breakdown, false, false, |_| Ok(())).unwrap();
         assert_eq!(short_plan.consumed, short_breakdown.device_kv);
         assert_eq!(short_plan.reserve, short_breakdown.total);
     }
@@ -1722,7 +1872,7 @@ mod tests {
         assert!(tracker.observe_sample_at(Some(&first), 0, 0, breakdown.total, 0, t0).is_ok());
         assert_eq!(tracker.last_swap, Some((100, 100)));
         let mut calls = 0usize;
-        let plan = plan_device_path(&cfg, &breakdown, true, |reserve| {
+        let plan = plan_device_path(&cfg, &breakdown, true, false, |reserve| {
             calls += 1;
             if calls == 2 { tracker.clear_recovery(); }
             // Long path sees pressure 5.5 (refused). Dense fallback sees pressure 5.0 and only

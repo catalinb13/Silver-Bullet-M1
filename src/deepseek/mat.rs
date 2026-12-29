@@ -1887,6 +1887,12 @@ pub(crate) mod dev {
             }
         }
         pub fn info(&self) -> (&'static str, usize, usize) { (self.parts[0].be.name(), self.ex.len(), self.bytes()) }
+        /// Add weight budget released from a reserve term that can no longer be reached at runtime
+        /// (for example the host-fallback K/V reserve after the device path is admitted and guarded).
+        /// Live admission still limits every upload/mapping against current `MemAvailable`.
+        pub fn add_budget(&mut self, bytes: usize) {
+            if let Some(p) = self.parts.first_mut() { p.budget = p.budget.saturating_add(bytes); }
+        }
         /// Bytes still available under the expert budget (plain weights already subtracted).
         pub fn budget_left(&self) -> usize {
             let f = self.freed.load(std::sync::atomic::Ordering::Relaxed);

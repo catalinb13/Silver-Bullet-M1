@@ -719,7 +719,7 @@ pub(crate) fn supported_context(cfg: &super::NemoConfig) -> usize { super::memor
 pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Option<&Gguf>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = NemoModel::new(g)?;
+    let mut m = NemoModel::new_with_draft(g, draft.is_some())?;
     let max_ctx = supported_context(&m.cfg);
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
@@ -957,7 +957,7 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
-    let mut m = NemoModel::new(g)?;
+    let mut m = NemoModel::new_with_draft(g, draft.is_some())?;
     // Compute the supported host K/V bound before the warm-up probe and cap/skip it, so a small
     // `--ctx` (for example 256 with the 512-token probe) cannot hit the prefill panic boundary.
     let max_ctx = supported_context(&m.cfg);
