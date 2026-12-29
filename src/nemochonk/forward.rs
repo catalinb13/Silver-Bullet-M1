@@ -186,6 +186,7 @@ pub struct NemoModel<'a> {
     admission: std::cell::RefCell<memory::AdmissionTracker>,
     /// Bytes pinned/imported into the device address space by `STRATA_MAP_EXPERTS=1` at load.
     pinned_host_bytes: usize,
+    pin_accounting: memory::PinAccounting,
     /// Backend for which the reserve charged the host GPU sparse (`nemo_sparse`) allowance
     /// (`HostSparseBackend::None` when unreachable/unreserved). The host attention GPU sparse
     /// branch requires the matching runtime backend and admitted device path so an uncharged
@@ -636,9 +637,8 @@ enum ImportMode {
 /// they stay clean file-backed pages (one physical copy, no private COW). Private writable
 /// mappings are the fallback in `ImportMode::Any`. Admission is adaptive: every layer re-reads
 /// `MemAvailable`, `/proc/pressure/memory` and swap state, preserves `reserve`, and rolls a
-/// layer back to staging when the check or pin would cross a pressure/headroom limit. Pinned
-/// bytes are not subtracted twice once a pin observation shows `MemAvailable` already dropped
-/// by the newly pinned bytes (`memory::observe_pin_accounting`).
+/// layer back to staging when the check or pin would cross a pressure/headroom limit. Pin accounting travels
+/// with the model through both import passes, preload, KV and verify admission.
 fn import_spilled_experts(
     g: &Gguf,
     model: &mut NemoModel,
@@ -656,10 +656,6 @@ fn import_spilled_experts(
     let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(super::memory::DEFAULT_CHUNK).max(1);
     let breakdown = super::memory::reserve_breakdown(cfg, &super::memory::ReserveOptions::from_env(chunk));
     let reserve = breakdown.total;
-    // Model-owned pinned/imported bytes (whole-file STRATA_MAP_EXPERTS pins plus mappings already
-    // held). Once a pin observation proves the kernel already removed pinned bytes from
-    // MemAvailable, `effective_pinned` stays 0 to avoid double-charging the same bytes; before
-    // that (or on kernels that leave pinned pages in available) they are subtracted as before.
     let model_pinned = model.pinned_mapped_bytes();
     // Mapped bytes/layers already imported by an earlier pass (RO-first pre-pass) count toward
     // the total `STRATA_NEMO_ZERO_COPY_MB` cap and logs so repeated passes cannot exceed it.
@@ -667,9 +663,6 @@ fn import_spilled_experts(
     let existing_raw: usize = model._host_imports.iter().map(|&(_, l)| l).sum();
     let existing_layers = model._host_imports.len() / 2;
     let existing_ro = model._host_maps.iter().filter(|m| m.is_read_only()).count() / 2;
-    let effective_pinned = |new_used: usize| -> usize {
-        if super::memory::pinned_pages_counted_in_available() { 0 } else { model_pinned.saturating_add(new_used) }
-    };
     let policy = super::memory::PressurePolicy::from_env();
     let mut tracker = super::memory::AdmissionTracker::new(policy.clone());
     tracker.seed_swap_baseline(preload_swap_baseline);
@@ -684,12 +677,12 @@ fn import_spilled_experts(
     };
     let cap_mb = std::env::var("STRATA_NEMO_ZERO_COPY_MB").ok().and_then(|v| v.parse::<usize>().ok());
     let cap_bytes = cap_mb.map(|mb| mb.saturating_mul(super::memory::MIB));
-    let head_budget = spilled_import_budget(start_snap.available, effective_pinned(0), reserve, None);
+    let head_budget = spilled_import_budget(start_snap.available, model.pin_accounting.charge(model_pinned), reserve, None);
     if head_budget < 1 << 20 { return; }
     let budget = cap_bytes.map_or(head_budget, |c| c.min(head_budget));
     let mut last_available = start_snap.available;
     let mut stopped: Option<String> = None;
-    if let Err(e) = tracker.observe_sample(Some(&start_snap), effective_pinned(0), 0, reserve, 0) {
+    if let Err(e) = tracker.observe_sample(Some(&start_snap), model.pin_accounting.charge(model_pinned), 0, reserve, 0) {
         crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, pinned {} MiB, MemAvailable {} MiB)", reserve >> 20, model_pinned >> 20, start_snap.available >> 20);
         return;
     }
@@ -742,7 +735,7 @@ fn import_spilled_experts(
         let pre = crate::memory::linux_memory_pressure();
         // Tracker compares this snapshot's swap counters against the previous baseline and advances it.
         let new_used_before = used.saturating_sub(existing_mapped);
-        match tracker.observe_sample(pre.as_ref(), effective_pinned(new_used_before), 0, reserve, layer_mapped) {
+        match tracker.observe_sample(pre.as_ref(), model.pin_accounting.charge(model_pinned.saturating_add(new_used_before)), 0, reserve, layer_mapped) {
             Ok(s) => last_available = s.available,
             Err(e) => { stopped = Some(format!("before layer {il}: {e}")); break; }
         }
@@ -804,12 +797,13 @@ fn import_spilled_experts(
             // Post-pin recheck: pinning can fault pages and raise pressure. On failure roll the
             // layer back to staging instead of continuing with an over-budget mapping.
             let post = crate::memory::linux_memory_pressure();
+            let mut trial = model.pin_accounting;
             if let (Some(pre_s), Some(post_s)) = (pre.as_ref(), post.as_ref()) {
-                super::memory::observe_pin_accounting(pre_s.available, post_s.available, actual_layer);
+                trial.observe(up_map.is_read_only(), pre_s.available, post_s.available, actual_layer);
             }
             let mapped_after = used.saturating_add(actual_layer);
             let new_used = mapped_after.saturating_sub(existing_mapped);
-            match tracker.observe_sample(post.as_ref(), effective_pinned(new_used), 0, reserve, 0) {
+            match tracker.observe_sample(post.as_ref(), trial.charge(model_pinned.saturating_add(new_used)), 0, reserve, 0) {
                 Ok(s) => last_available = s.available,
                 Err(e) => {
                     dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice);
@@ -827,6 +821,7 @@ fn import_spilled_experts(
             }
             model._host_imports.push((up_key, up_len));
             model._host_imports.push((down_key, down_len));
+            model.pin_accounting = trial;
             model._host_maps.push(up_map);
             model._host_maps.push(down_map);
             dev.nemo_register_mapped(up_key, up_addr, up_len, up_stride, false);
@@ -1046,6 +1041,7 @@ impl<'a> NemoModel<'a> {
             reserved_left: reserve,
             admission: std::cell::RefCell::new(memory::AdmissionTracker::from_env()),
             pinned_host_bytes,
+            pin_accounting: memory::PinAccounting::default(),
             host_sparse_backend: reserve_opts.host_sparse_backend,
             imported_host_ranges: import_guard.disarm(),
             kv_dev: false,
@@ -1081,10 +1077,7 @@ impl<'a> NemoModel<'a> {
             if ro_first {
                 let baseline = preload_gate.borrow().tracker().last_swap_baseline();
                 import_spilled_experts(g, &mut model, &mut dev, baseline, ImportMode::ReadOnlyOnly);
-                // Pinned bytes are already excluded from MemAvailable on kernels that account
-                // pinned pages (calibrated by the pin observation); otherwise subtract them.
-                let pinned = model.pinned_mapped_bytes();
-                preload_gate.borrow_mut().set_pinned(if memory::pinned_pages_counted_in_available() { 0 } else { pinned });
+                preload_gate.borrow_mut().set_pinned(model.pin_charge());
             }
             let (mut ok, mut bytes, mut preload_stop) = (0usize, 0usize, None);
             for il in 0..model.layers.len() {
@@ -1221,8 +1214,12 @@ impl<'a> NemoModel<'a> {
 
     /// The device streams, norms and caches of the all-device decode; None unless every attention layer's matrices and the
     /// output head are in VRAM and the planned device K/V path is safely admitted (else host fallback).
-    /// Bytes the device must treat as pinned but reclaimable in `MemAvailable`: whole-file
-    /// `STRATA_MAP_EXPERTS` imports plus private zero-copy spilled tensor mappings.
+    /// Pinned bytes still chargeable against live MemAvailable.
+    fn pin_charge(&self) -> usize {
+        self.pin_accounting.charge(self.pinned_mapped_bytes())
+    }
+
+    /// Total mapped bytes before any kernel accounting credit.
     fn pinned_mapped_bytes(&self) -> usize {
         self.pinned_host_bytes.saturating_add(self._host_maps.iter().map(|m| m.len()).sum::<usize>())
     }
@@ -1239,7 +1236,7 @@ impl<'a> NemoModel<'a> {
         // is refused, return None so the caller uses the host path instead of overcommitting.
         let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(memory::DEFAULT_CHUNK).max(1);
         let breakdown = memory::reserve_breakdown(cfg, &memory::ReserveOptions::from_env(chunk));
-        let pinned = self.pinned_mapped_bytes();
+        let pinned = self.pin_charge();
         // Allocate only one copy of the long cache. No zero fill is needed:
         // every causal row is written before it can be selected.
         let long_requested = fast() && cfg.n_ctx > nd::CTX && cfg.n_ctx <= memory::DEVICE_SPARSE_MAX_CTX
@@ -1263,7 +1260,7 @@ impl<'a> NemoModel<'a> {
         }) {
             Ok(plan) => plan,
             Err(e) => {
-                crate::detail!("nemochonk: device K/V/sparse allocation refused: {e} (reserve {} MiB, pinned mapped {} MiB); using host path instead", breakdown.total >> 20, pinned >> 20);
+                crate::detail!("nemochonk: device K/V/sparse allocation refused: {e} (reserve {} MiB, pin charge {} MiB); using host path instead", breakdown.total >> 20, pinned >> 20);
                 return None;
             }
         };
@@ -1457,9 +1454,9 @@ impl<'a> NemoModel<'a> {
         // The device K/V path already consumed its share of the reserve; require the remainder
         // to stay available and fail explicitly rather than allocating verify buffers under pressure.
         let reserve = self.reserved_left;
-        let pinned = self.pinned_mapped_bytes();
+        let pinned = self.pin_charge();
         if let Err(e) = self.admission.borrow_mut().check(pinned, 0, reserve, 0).map(|_| ()) {
-            anyhow::bail!("nemochonk: verify snapshot allocation refused by memory admission: {e} (remaining reserve {} MiB, pinned mapped {} MiB)", reserve >> 20, pinned >> 20);
+            anyhow::bail!("nemochonk: verify snapshot allocation refused by memory admission: {e} (remaining reserve {} MiB, pin charge {} MiB)", reserve >> 20, pinned >> 20);
         }
         let d_arc = dev::get().unwrap();
         let d = d_arc.lock().unwrap();

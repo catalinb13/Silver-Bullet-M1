@@ -586,6 +586,26 @@ impl fmt::Display for AdmissionFailure {
 
 impl std::error::Error for AdmissionFailure {}
 
+/// Linux vmstat reports swap traffic in native base pages (16 KiB on Apple Silicon).
+fn swap_page_bytes() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *SIZE.get_or_init(|| {
+            unsafe extern "C" { fn getpagesize() -> std::ffi::c_int; }
+            // SAFETY: getpagesize takes no arguments and returns a positive constant.
+            unsafe { getpagesize() as usize }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    { 4096 } // No Linux vmstat samples on these hosts.
+}
+
+fn swap_bytes((pin, pout): (u64, u64), (prev_in, prev_out): (u64, u64), page_bytes: usize) -> usize {
+    let pages = pin.saturating_sub(prev_in).saturating_add(pout.saturating_sub(prev_out));
+    usize::try_from(pages).unwrap_or(usize::MAX).saturating_mul(page_bytes)
+}
+
 /// Fail-closed admission decision from one telemetry snapshot and the previous swap counters.
 /// `pinned_mapped` is subtracted from `MemAvailable` because pinned file pages can still be
 /// counted as reclaimable page cache by the kernel.
@@ -607,16 +627,10 @@ pub fn admit(
         if some > policy.some_avg10_max { return Err(AdmissionFailure::PressureSome(some)); }
         if full > policy.full_avg10_max { return Err(AdmissionFailure::PressureFull(full)); }
     }
-    if policy.require_swap_io {
-        let (pin, pout) = (s.swap_in_pages.ok_or(AdmissionFailure::NoSwapTelemetry)?, s.swap_out_pages.ok_or(AdmissionFailure::NoSwapTelemetry)?);
-        if let Some((prev_in, prev_out)) = prev_swap {
-            let pages = pin.saturating_sub(prev_in).saturating_add(pout.saturating_sub(prev_out));
-            let bytes = usize::try_from(pages).unwrap_or(usize::MAX).saturating_mul(4096);
-            if bytes > policy.swap_delta_max { return Err(AdmissionFailure::SwapChurn(bytes)); }
-        }
-    } else if let (Some(pin), Some(pout), Some((prev_in, prev_out))) = (s.swap_in_pages, s.swap_out_pages, prev_swap) {
-        let pages = pin.saturating_sub(prev_in).saturating_add(pout.saturating_sub(prev_out));
-        let bytes = usize::try_from(pages).unwrap_or(usize::MAX).saturating_mul(4096);
+    let current = s.swap_in_pages.zip(s.swap_out_pages);
+    if policy.require_swap_io && current.is_none() { return Err(AdmissionFailure::NoSwapTelemetry); }
+    if let Some((now, prev)) = current.zip(prev_swap) {
+        let bytes = swap_bytes(now, prev, swap_page_bytes());
         if bytes > policy.swap_delta_max { return Err(AdmissionFailure::SwapChurn(bytes)); }
     }
     if s.swap_total > 0 && s.swap_free < policy.min_swap_free {
@@ -805,26 +819,39 @@ pub fn retry_bounded<T>(
     Err(last.unwrap_or(AdmissionFailure::NoTelemetry))
 }
 
-/// Calibration: whether the kernel's `MemAvailable` already reflects pinned host pages. Reading
-/// `/proc/meminfo` before and after a pin shows the pinned bytes leaving available on kernels that
-/// account pinned file/COW pages (this Aurora kernel's `si_mem_account_pinned_file_pages` and anon
-/// commit accounting do); subtracting the same bytes again would double-charge headroom and can
-/// block preload/spill admission that is physically safe. Unknown stays conservative (0) and
-/// callers keep subtracting pinned bytes.
-static PINNED_PAGES_ACCOUNTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Record whether a pin's `MemAvailable` snapshot drop reflects the newly pinned bytes. Only
-/// promotes to accounted (1) when the drop is at least half the mapped byte count, so unrelated
-/// cache noise cannot falsely relax admission.
-pub fn observe_pin_accounting(pre_available: usize, post_available: usize, mapped_bytes: usize) {
-    if mapped_bytes > 0 && pre_available.saturating_sub(post_available) >= mapped_bytes / 2 {
-        PINNED_PAGES_ACCOUNTED.store(1, std::sync::atomic::Ordering::Relaxed);
-    }
+/// Per-model evidence for pins already reflected in MemAvailable. File-backed and
+/// private pins never vouch for each other. Whole-file imports remain fully charged.
+/// Only credit bytes actually observed leaving available, bounded by the pin size.
+/// Two consecutive matching layers are required. A contradictory observation
+/// revokes that class's credit. No observation grants credit for future pins.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PinAccounting {
+    classes: [PinEvidence; 2],
 }
 
-/// Whether pinned host mapping bytes are already excluded from live `MemAvailable` on this host.
-pub fn pinned_pages_counted_in_available() -> bool {
-    PINNED_PAGES_ACCOUNTED.load(std::sync::atomic::Ordering::Relaxed) == 1
+#[derive(Clone, Copy, Default)]
+struct PinEvidence {
+    consecutive: usize,
+    observed: usize,
+}
+
+impl PinAccounting {
+    pub(super) fn observe(&mut self, ro: bool, pre: usize, post: usize, bytes: usize) {
+        let evidence = &mut self.classes[usize::from(ro)];
+        let drop = pre.saturating_sub(post);
+        // Ignore small samples and large unrelated changes in either direction.
+        if bytes < 64 * MIB || drop.abs_diff(bytes) > bytes / 8 {
+            *evidence = PinEvidence::default();
+            return;
+        }
+        evidence.consecutive += 1;
+        evidence.observed = evidence.observed.saturating_add(drop.min(bytes));
+    }
+
+    pub(super) fn charge(&self, raw: usize) -> usize {
+        self.classes.iter().filter(|e| e.consecutive >= 2)
+            .fold(raw, |remaining, e| remaining.saturating_sub(e.observed))
+    }
 }
 
 /// Pick an upload chunk size for live headroom: at most `max_bytes`, at least `min_bytes`, and
@@ -994,22 +1021,43 @@ mod tests {
     }
 
     #[test]
-    fn pin_accounting_calibration_requires_an_available_drop() {
-        // Start unknown/conservative; a tiny/noisy drop must not relax pinned subtraction.
-        PINNED_PAGES_ACCOUNTED.store(0, std::sync::atomic::Ordering::Relaxed);
-        observe_pin_accounting(10_000, 9_990, 1_000);
-        assert!(!pinned_pages_counted_in_available());
-        observe_pin_accounting(10_000, 8_000, 1_000);
-        assert!(pinned_pages_counted_in_available());
-        // Once calibrated, later noisier snapshots do not unset it (static capability).
-        observe_pin_accounting(10_000, 10_000, 1_000);
-        assert!(pinned_pages_counted_in_available());
-        PINNED_PAGES_ACCOUNTED.store(0, std::sync::atomic::Ordering::Relaxed);
-        observe_pin_accounting(10_000, 9_500, 1_000);
-        assert!(pinned_pages_counted_in_available(), "half-drop boundary counts as accounted");
-        PINNED_PAGES_ACCOUNTED.store(0, std::sync::atomic::Ordering::Relaxed);
-        observe_pin_accounting(10_000, 9_000, 0);
-        assert!(!pinned_pages_counted_in_available(), "zero mapped bytes does not calibrate");
+    fn pin_accounting_is_local_bounded_and_revocable() {
+        let mut pins = PinAccounting::default();
+        pins.observe(true, 8 * GIB, 7 * GIB, GIB);
+        assert_eq!(pins.charge(GIB), GIB);
+        pins.observe(false, 7 * GIB, 6 * GIB, GIB);
+        assert_eq!(pins.charge(2 * GIB), 2 * GIB);
+        let mut trial = pins;
+        trial.observe(true, 6 * GIB, 5 * GIB + MIB, GIB);
+        assert_eq!(pins.charge(2 * GIB), 2 * GIB, "rejected trial must not leak");
+        assert_eq!(trial.charge(3 * GIB), GIB + MIB);
+        assert_eq!(trial.charge(4 * GIB), 2 * GIB + MIB, "no credit for unrelated imports");
+        assert_eq!(PinAccounting::default().charge(3 * GIB), 3 * GIB);
+        trial.observe(true, 5 * GIB, 5 * GIB, GIB);
+        assert_eq!(trial.charge(4 * GIB), 4 * GIB);
+        trial.observe(true, 5 * GIB, 3 * GIB, GIB);
+        trial.observe(true, 3 * GIB, 2 * GIB, GIB);
+        assert_eq!(trial.charge(6 * GIB), 6 * GIB);
+    }
+
+    #[test]
+    fn swap_bytes_use_native_pages_and_saturate() {
+        for size in [4096, 16384] {
+            assert_eq!(swap_bytes((13, 29), (10, 25), size), 7 * size);
+            assert_eq!(swap_bytes((0, 0), (1, 1), size), 0);
+            assert_eq!(swap_bytes((u64::MAX, 1), (0, 0), size), usize::MAX);
+        }
+        assert_eq!(swap_bytes((39251, 0), (0, 0), 16384), 643088384);
+        let mut s = sample(4096);
+        for required in [true, false] {
+            let policy = PressurePolicy { require_swap_io: required, ..PressurePolicy::default() };
+            let pages = policy.swap_delta_max / swap_page_bytes();
+            s.swap_out_pages = Some(100 + pages as u64);
+            assert_eq!(admit(Some(&s), Some((100, 100)), &policy, 0, 0, 0), Ok(()));
+            s.swap_out_pages = Some(101 + pages as u64);
+            assert_eq!(admit(Some(&s), Some((100, 100)), &policy, 0, 0, 0),
+                Err(AdmissionFailure::SwapChurn((pages + 1) * swap_page_bytes())));
+        }
     }
 
     #[test]
@@ -1192,7 +1240,7 @@ mod tests {
         assert_eq!(admit(Some(&s), Some((100, 100)), &policy, 0, GIB, 0), Ok(()));
 
         let mut s = sample(64 * 1024);
-        s.swap_in_pages = Some(100 + (32 * MIB / 4096) as u64 + 1);
+        s.swap_in_pages = Some(100 + (32 * MIB / swap_page_bytes()) as u64 + 1);
         assert!(matches!(admit(Some(&s), Some((100, 100)), &policy, 0, GIB, 0), Err(AdmissionFailure::SwapChurn(_))));
         // Without a previous sample the first check does not invent churn.
         assert_eq!(admit(Some(&s), None, &policy, 0, GIB, 0), Ok(()));
@@ -1216,7 +1264,7 @@ mod tests {
 
         // A later snapshot churned by more than the threshold: comparing against the older
         // baseline fails, while comparing the snapshot against itself (the old no-op) would pass.
-        let bump = (32 * MIB / 4096) as u64 + 1;
+        let bump = (32 * MIB / swap_page_bytes()) as u64 + 1;
         let mut swapped_in = sample(64 * 1024);
         swapped_in.swap_in_pages = Some(100 + bump);
         assert!(matches!(admit(Some(&swapped_in), baseline, &policy, 0, reserve, 0), Err(AdmissionFailure::SwapChurn(_))));
@@ -1482,7 +1530,7 @@ mod tests {
         let t0 = Instant::now();
         let first = sample(64 * 1024);
         assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
-        let bump = (32 * MIB / 4096) as u64 + 1;
+        let bump = (32 * MIB / swap_page_bytes()) as u64 + 1;
         let mut churn = sample(64 * 1024);
         churn.swap_in_pages = Some(100 + bump);
         // First churn refusal: the accepted baseline (100) is not advanced.
@@ -1520,7 +1568,7 @@ mod tests {
         let t0 = Instant::now();
         let first = sample(64 * 1024);
         assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
-        let bump = (32 * MIB / 4096) as u64 + 1;
+        let bump = (32 * MIB / swap_page_bytes()) as u64 + 1;
         let mut churn = sample(64 * 1024);
         churn.swap_in_pages = Some(100 + bump);
         let refused_at = t0 + Duration::from_millis(1);
@@ -1547,7 +1595,7 @@ mod tests {
         let t0 = Instant::now();
         let first = sample(64 * 1024);
         assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
-        let bump = (32 * MIB / 4096) as u64 + 1;
+        let bump = (32 * MIB / swap_page_bytes()) as u64 + 1;
         for step in 1..=4u64 {
             let mut s = sample(64 * 1024);
             s.swap_in_pages = Some(100 + step * bump);
@@ -1567,7 +1615,7 @@ mod tests {
         let t0 = Instant::now();
         let first = sample(64 * 1024);
         assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
-        let bump = (32 * MIB / 4096) as u64 + 1;
+        let bump = (32 * MIB / swap_page_bytes()) as u64 + 1;
         // A pressure refusal arrives first while swap counters also advanced past the threshold
         // (admission checks pressure before churn, so the refusal reason is PressureSome).
         let mut pressure = sample(64 * 1024);
@@ -1594,7 +1642,7 @@ mod tests {
         let t0 = Instant::now();
         let first = sample(64 * 1024);
         assert!(tracker.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
-        let bump = (32 * MIB / 4096) as u64 + 1;
+        let bump = (32 * MIB / swap_page_bytes()) as u64 + 1;
         // t1: pressure refusal (non-churn) while swap counters already advanced.
         let mut pressure = sample(64 * 1024);
         pressure.psi_some_avg10 = Some(5.5);
@@ -1651,7 +1699,7 @@ mod tests {
         assert_eq!(tracker.refused_at, None);
         assert_eq!(tracker.last_swap, Some((100, 100)), "clear_recovery keeps the accepted swap baseline");
         // The retained baseline still detects churn in the alternative dense decision.
-        let bump = (32 * MIB / 4096) as u64 + 1;
+        let bump = (32 * MIB / swap_page_bytes()) as u64 + 1;
         let mut churned = dense;
         churned.swap_in_pages = Some(100 + bump);
         let t3 = t2 + Duration::from_millis(1);
@@ -1702,7 +1750,7 @@ mod tests {
         let t0 = Instant::now();
         let first = sample(64 * 1024);
         assert!(shared.observe_sample_at(Some(&first), 0, 0, reserve, 0, t0).is_ok());
-        let bump = (32 * MIB / 4096) as u64 + 1;
+        let bump = (32 * MIB / swap_page_bytes()) as u64 + 1;
         let mut churned = sample(64 * 1024);
         churned.swap_out_pages = Some(100 + bump);
         let t1 = t0 + Duration::from_millis(1);
