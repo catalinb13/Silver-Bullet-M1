@@ -57,10 +57,13 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[4]) {
 #endif
         uint lo = ((l.x >> ns) & 0x0F0F0F0Fu) | (((h.x >> hs) & 0x03030303u) << 4u);
         uint hi = ((l.y >> ns) & 0x0F0F0F0Fu) | (((h.y >> hs) & 0x03030303u) << 4u);
-        vec4 q0 = (vec4(unpack8(lo)) - 32.0) * d;
-        vec4 q1 = (vec4(unpack8(hi)) - 32.0) * d;
-        wv[0] = h2(q0.x, q0.y); wv[1] = h2(q0.z, q0.w);
-        wv[2] = h2(q1.x, q1.y); wv[3] = h2(q1.z, q1.w);
+        float16_t dh = float16_t(d);
+        f16vec2 a0 = (unpackFloat2x16((lo & 0x00FF00FFu) | 0x64006400u) - float16_t(1056.0)) * dh;
+        f16vec2 a1 = (unpackFloat2x16(((lo >> 8u) & 0x00FF00FFu) | 0x64006400u) - float16_t(1056.0)) * dh;
+        f16vec2 b0 = (unpackFloat2x16((hi & 0x00FF00FFu) | 0x64006400u) - float16_t(1056.0)) * dh;
+        f16vec2 b1 = (unpackFloat2x16(((hi >> 8u) & 0x00FF00FFu) | 0x64006400u) - float16_t(1056.0)) * dh;
+        wv[0] = packFloat2x16(f16vec2(a0.x, a1.x)); wv[1] = packFloat2x16(f16vec2(a0.y, a1.y));
+        wv[2] = packFloat2x16(f16vec2(b0.x, b1.x)); wv[3] = packFloat2x16(f16vec2(b0.y, b1.y));
     } else {
         wv[0] = 0u; wv[1] = 0u; wv[2] = 0u; wv[3] = 0u;
     }
@@ -83,10 +86,14 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[4]) {
         float d = ldh(wt, b + blk_off);
         uvec2 v = ld8(wt, b + q_off);
 #endif
-        wv[0] = h2(float(sb(v.x)) * d, float(sb(v.x >> 8u)) * d);
-        wv[1] = h2(float(sb(v.x >> 16u)) * d, float(sb(v.x >> 24u)) * d);
-        wv[2] = h2(float(sb(v.y)) * d, float(sb(v.y >> 8u)) * d);
-        wv[3] = h2(float(sb(v.y >> 16u)) * d, float(sb(v.y >> 24u)) * d);
+        float16_t dh = float16_t(d);
+        uint ux = v.x ^ 0x80808080u, uy = v.y ^ 0x80808080u;
+        f16vec2 a0 = (unpackFloat2x16((ux & 0x00FF00FFu) | 0x64006400u) - float16_t(1152.0)) * dh;
+        f16vec2 a1 = (unpackFloat2x16(((ux >> 8u) & 0x00FF00FFu) | 0x64006400u) - float16_t(1152.0)) * dh;
+        f16vec2 b0 = (unpackFloat2x16((uy & 0x00FF00FFu) | 0x64006400u) - float16_t(1152.0)) * dh;
+        f16vec2 b1 = (unpackFloat2x16(((uy >> 8u) & 0x00FF00FFu) | 0x64006400u) - float16_t(1152.0)) * dh;
+        wv[0] = packFloat2x16(f16vec2(a0.x, a1.x)); wv[1] = packFloat2x16(f16vec2(a0.y, a1.y));
+        wv[2] = packFloat2x16(f16vec2(b0.x, b1.x)); wv[3] = packFloat2x16(f16vec2(b0.y, b1.y));
     } else {
         wv[0] = 0u; wv[1] = 0u; wv[2] = 0u; wv[3] = 0u;
     }

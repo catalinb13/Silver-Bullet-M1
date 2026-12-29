@@ -14,26 +14,30 @@ uint order_key(float x) {
 void main() {
     uint lane = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, b = t * p.n;
     bool has_bias = uint64_t(p.bias) != 0;
-    float prob[R], score[R];
+    float prob[R];
+    uint skey[R];
     for (uint r = 0; r < R; r++) {
-        uint i = lane + 32 * r;
-        prob[r] = i < p.n ? sigmoid(p.p.v[b + i]) : 0.0;
-        score[r] = i < p.n ? prob[r] + (has_bias ? p.bias.v[i] : 0.0) : -1.0 / 0.0;
+        uint i = lane + 32u * r;
+        float pr = i < p.n ? sigmoid(p.p.v[b + i]) : 0.0;
+        prob[r] = pr;
+        float scv = i < p.n ? pr + (has_bias ? p.bias.v[i] : 0.0) : -1.0 / 0.0;
+        skey[r] = order_key(scv);
     }
-    uint taken = 0, kt = t * p.k;
+    uint taken = 0u, kt = t * p.k;
     float sum = 0.0, mine = 0.0;
     int id = 0;
     for (uint j = 0; j < p.k; j++) {
-        uint bk = 0, bi = 0xffffffffu;
+        uint bk = 0u, bi = 0xffffffffu;
+        float bp = 0.0;
         for (uint r = 0; r < R; r++) {
-            uint i = lane + 32 * r, key = order_key(score[r]);
-            if (i < p.n && ((taken >> r) & 1u) == 0u && key > bk) { bk = key; bi = i; }
+            uint i = lane + 32u * r, key = skey[r];
+            if (i < p.n && ((taken >> r) & 1u) == 0u && key > bk) { bk = key; bi = i; bp = prob[r]; }
         }
         uint mk = warp_max_uint(bk);
         uint win = warp_min_uint(bk == mk ? bi : 0xffffffffu);
         if (win == 0xffffffffu) break;
-        if ((win & 31u) == lane) taken |= 1u << (win >> 5);
-        float selected = sigmoid(p.p.v[b + win]);
+        if ((win & 31u) == lane) taken |= 1u << (win >> 5u);
+        float selected = subgroupShuffle(bp, win & 31u);
         sum += selected;
         if (lane == j) { id = int(win); mine = selected; }
     }

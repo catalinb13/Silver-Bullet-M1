@@ -118,12 +118,15 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_gemm_u4_iq3xxs", include_bytes!("spv/moe_gemm_u4_iq3xxs.spv")),
     ("repack_soa", include_bytes!("spv/repack_soa.spv")),
     ("gemv_f_q6k_soa", include_bytes!("spv/gemv_f_q6k_soa.spv")),
+    ("gemv_f_q6k_m0_soa", include_bytes!("spv/gemv_f_q6k_m0_soa.spv")),
     ("gemv_f_q6k_dn_soa", include_bytes!("spv/gemv_f_q6k_dn_soa.spv")),
     ("gemv_f_q8_soa", include_bytes!("spv/gemv_f_q8_soa.spv")),
     ("gemv_f_q8_sm_soa", include_bytes!("spv/gemv_f_q8_sm_soa.spv")),
     ("gemv_f_q8_xs_soa", include_bytes!("spv/gemv_f_q8_xs_soa.spv")),
     ("moe_gemv_f_mxfp4_soa", include_bytes!("spv/moe_gemv_f_mxfp4_soa.spv")),
     ("moe_gemv_f_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_f_mxfp4_dn_soa.spv")),
+    ("moe_gemv_f_mxfp4_h_soa", include_bytes!("spv/moe_gemv_f_mxfp4_h_soa.spv")),
+    ("moe_gemv_f_mxfp4_dn_h_soa", include_bytes!("spv/moe_gemv_f_mxfp4_dn_h_soa.spv")),
     ("moe_gemv_f_iq3s_soa", include_bytes!("spv/moe_gemv_f_iq3s_soa.spv")),
     ("moe_gemv_f_iq3xxs_soa", include_bytes!("spv/moe_gemv_f_iq3xxs_soa.spv")),
     ("moe_gemv_sched", include_bytes!("spv/moe_gemv_sched.spv")),
@@ -150,6 +153,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("moe_gemv_u4_mxfp4_soa", include_bytes!("spv/moe_gemv_u4_mxfp4_soa.spv")),
     ("moe_gemv_u4_mxfp4_dn_soa", include_bytes!("spv/moe_gemv_u4_mxfp4_dn_soa.spv")),
     ("gemv_f_q5k_u4", include_bytes!("spv/gemv_f_q5k_u4.spv")),
+    ("gemv_f_q5k_sx", include_bytes!("spv/gemv_f_q5k_sx.spv")),
     ("gemvn_q6k_m2_soa", include_bytes!("spv/gemvn_q6k_m2_soa.spv")),
     ("gemvn_q6k_m4_soa", include_bytes!("spv/gemvn_q6k_m4_soa.spv")),
     ("gemvn_q8_m2_soa", include_bytes!("spv/gemvn_q8_m2_soa.spv")),
@@ -284,6 +288,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_gdp_conv", include_bytes!("spv/nemo_gdp_conv.spv")),
     ("nemo_conv_verify4", include_bytes!("spv/nemo_conv_verify4.spv")),
     ("nemo_conv_chunk", include_bytes!("spv/nemo_conv_chunk.spv")),
+    ("nemo_conv_chunk_w4", include_bytes!("spv/nemo_conv_chunk_w4.spv")),
     ("nemo_conv_chunk_state", include_bytes!("spv/nemo_conv_chunk_state.spv")),
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
     ("nemo_gdp_scan_snap", include_bytes!("spv/nemo_gdp_scan_snap.spv")),
@@ -313,6 +318,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_kv", include_bytes!("spv/nemo_kv.spv")),
     ("nemo_kv_f16", include_bytes!("spv/nemo_kv_f16.spv")),
     ("nemo_attn", include_bytes!("spv/nemo_attn.spv")),
+    ("nemo_attn_sv1024", include_bytes!("spv/nemo_attn_sv1024.spv")),
     ("nemo_attn_f16", include_bytes!("spv/nemo_attn_f16.spv")),
     ("nemo_attn_chunk_f16", include_bytes!("spv/nemo_attn_chunk_f16.spv")),
     ("nemo_scores_tile_f16", include_bytes!("spv/nemo_scores_tile_f16.spv")),
@@ -332,6 +338,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_attn_rows", include_bytes!("spv/nemo_attn_rows.spv")),
     ("dflash_attn_rows", include_bytes!("spv/dflash_attn_rows.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
+    ("nemo_attn_chunk_cm", include_bytes!("spv/nemo_attn_chunk_cm.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
@@ -2114,6 +2121,8 @@ fn fixed_gemm_soa_kernel(name: &'static str) -> &'static str {
 fn fast_gemv_soa_kernel(ty: GgmlType, rows: usize, cols: usize) -> Option<(&'static str, usize)> {
     use GgmlType::*;
     match ty {
+        Q6K if cols <= 3072 && cols.is_multiple_of(256) && rows >= 2048
+            && std::env::var_os("STRATA_VK_NO_Q6K_M0").is_none() => Some(("gemv_f_q6k_m0_soa", 32)),
         Q6K if rows <= 4096 && cols <= 3072 => Some(("gemv_f_q6k_dn_soa", 64)),
         Q6K => Some(("gemv_f_q6k_soa", 32)),
         Q8_0 if rows >= 3072 && cols >= 1536 => Some(("gemv_f_q8_soa", 32)),
@@ -2253,6 +2262,8 @@ impl Vk {
 fn fast_moe_gemv_soa_kernel(ty: GgmlType, cols: usize) -> Option<(&'static str, usize)> {
     use GgmlType::*;
     match ty {
+        MXFP4 if (2048..=4096).contains(&cols) && std::env::var_os("STRATA_VK_NO_MX_H").is_none() => Some(("moe_gemv_f_mxfp4_dn_h_soa", 32)),
+        MXFP4 if cols <= 4096 && std::env::var_os("STRATA_VK_NO_MX_H").is_none() => Some(("moe_gemv_f_mxfp4_h_soa", 32)),
         MXFP4 if cols >= 2048 => Some(("moe_gemv_f_mxfp4_dn_soa", 32)),
         MXFP4 => Some(("moe_gemv_f_mxfp4_soa", 8)),
         IQ3S => Some(("moe_gemv_f_iq3s_soa", 4)),
@@ -2332,7 +2343,12 @@ fn fast_gemv_kernel(ty: GgmlType) -> Option<(&'static str, usize)> {
 }
 
 fn fast_gemv_kernel_shape(ty: GgmlType, rows: usize, cols: usize, ptr: u64) -> Option<(&'static str, usize)> {
-    if ty == GgmlType::Q5K && (ptr & 15) == 0 { return Some(("gemv_f_q5k_u4", 32)); }
+    if ty == GgmlType::Q5K && (ptr & 15) == 0 {
+        if cols == 3072 && rows >= 4096 && std::env::var_os("STRATA_VK_NO_Q5K_SX").is_none() {
+            return Some(("gemv_f_q5k_sx", 128));
+        }
+        return Some(("gemv_f_q5k_u4", 32));
+    }
     if ty == GgmlType::Q8_0 && rows >= 3072 && cols >= 3072 { return Some(("gemv_f_q8_big", 4)); }
     fast_gemv_kernel(ty)
 }
@@ -3494,7 +3510,7 @@ impl Backend for Vk {
         self.run("nemo_write", &[], [n.div_ceil(256), 1, 1], &[&x, &mix, &wr, &u, &0u64, &(n as u32)])
     }
     fn nemo_wr(&self, x: u64, mix: u64, wr: u64, u: u64, u2: u64, rc: u64, nc: u64, oc: u64, rr: u64, nr: u64, or: u64, n: usize, eps: f32) -> anyhow::Result<()> {
-        if n <= 3072 && n.is_multiple_of(4) && (x & 15) == 0 && (u & 15) == 0 && (u2 & 15) == 0 && (oc & 15) == 0 && (or & 15) == 0 {
+        if n <= 3072 && n.is_multiple_of(4) && (x & 15) == 0 && (u & 15) == 0 && (u2 & 15) == 0 && (nc & 15) == 0 && (nr & 15) == 0 && (oc & 15) == 0 && (or & 15) == 0 {
             return self.run("nemo_wr", &[], [1, 1, 1], &[&x, &mix, &wr, &u, &u2, &rc, &nc, &oc, &rr, &nr, &or, &(n as u32), &eps]);
         }
         if u != 0 {
@@ -3537,6 +3553,11 @@ impl Backend for Vk {
     }
     fn nemo_attn(&self, q: u64, kc: u64, vc: u64, o: u64, n: usize, hd: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 2048 && hd <= 256, "nemo_attn: {n} keys of {hd} are over the kernel's limits");
+        if self.0.coop8 && !self.0.wave64 && hd == 256 && ((q | kc | vc | o) & 15) == 0
+            && self.0.smem_limit >= 12800 && std::env::var_os("STRATA_VK_NO_ATTN_SV").is_none()
+        {
+            return self.run("nemo_attn_sv1024", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale]);
+        }
         self.run("nemo_attn", &[], [nh, 1, 1], &[&q, &kc, &vc, &o, &(n as u32), &(hd as u32), &scale])
     }
     fn nemo_pair10(&self, rows: usize, cols: usize, w: u64, stride: usize, ids: u64,
@@ -3641,7 +3662,15 @@ impl Backend for Vk {
         let rows = self.0.nemo_rows && gx == 1 && nh == 16 && hd == 256 && nt <= 4 && p0 >= 32;
         let dispatch = |kernel, gx| self.run(kernel, &[], [gx, nt, 1],
             &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale]);
-        if !rows { return dispatch("nemo_attn_chunk", gx); }
+        if !rows {
+            if self.0.coop8 && gx == 1 && nh == 16 && hd == 256 && nt >= 16 && nt.is_multiple_of(2)
+                && self.0.smem_limit >= 30000 && std::env::var_os("STRATA_VK_NO_ATTN_CM").is_none()
+            {
+                return self.run("nemo_attn_chunk_cm", &[], [1, nt / 2, 1],
+                    &[&q, &kc, &vc, &o, &(p0 as u32), &(nh as u32), &(hd as u32), &scale]);
+            }
+            return dispatch("nemo_attn_chunk", gx);
+        }
         if self.0.check_nemo_rows {
             return self.check_attention("target", o, 0, nh * nt * hd,
                 || dispatch("nemo_attn_chunk", gx), || dispatch("nemo_attn_rows", nh));
@@ -3662,6 +3691,12 @@ impl Backend for Vk {
                  &(h as u32), &(dk as u32), &(dv as u32), &(r as u32), &(ch as u32), &scale, &eps, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])
     }
     fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        if ch.is_multiple_of(128) && nt >= 16 && ((qkv | st | w | y) & 15) == 0
+            && std::env::var_os("STRATA_VK_NO_CONV_W4").is_none()
+        {
+            return self.run("nemo_conv_chunk_w4", &[], [ch.div_ceil(256), nt.div_ceil(16), 1],
+                &[&qkv, &st, &w, &y, &(ch as u32), &(nt as u32), &(nn as u32), &0u32]);
+        }
         self.run("nemo_conv_chunk", &[], [ch.div_ceil(128), nt, 1], &[&qkv, &st, &w, &y, &(ch as u32), &(nt as u32), &(nn as u32), &0u32])
     }
     fn nemo_conv_verify4(&self, buffers: [u64; 6], ch: usize, nn: usize) -> anyhow::Result<bool> {

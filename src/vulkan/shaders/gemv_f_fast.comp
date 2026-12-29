@@ -259,8 +259,11 @@ void main() {
 }
 
 #elif FAST_T == 30
-// BF16: 2 bytes per value. 1 warp (32 lanes) per row, vec4 x loads + 8-byte (4 bf16) weight loads.
+// BF16: 2 bytes per value. Multiple warps split one row when FAST_WG > 32 (cross-warp s_red reduction).
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32x2 { uvec2 v[]; };
+#if FAST_WG > 32
+shared float s_red[FAST_WG / 32][FAST_ROWS];
+#endif
 void main() {
     uint first_row = gl_WorkGroupID.x * FAST_ROWS;
     if (first_row >= p.rows) return;
@@ -285,12 +288,28 @@ void main() {
     }
     [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
         float v = warp_sum(acc[r]);
+#if FAST_WG == 32
         if (tid == 0u && r < nrows) p.y.v[first_row + r] = finish_val(v);
+#else
+        if ((tid & 31u) == 0u) s_red[tid >> 5u][r] = v;
+#endif
     }
+#if FAST_WG > 32
+    barrier();
+    if ((tid >> 5u) == 0u) {
+        [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+            float s = warp_sum(tid < (FAST_WG / 32u) ? s_red[tid][r] : 0.0);
+            if (tid == 0u && r < nrows) p.y.v[first_row + r] = finish_val(s);
+        }
+    }
+#endif
 }
 
 #elif FAST_T == 0
-// F32: 4 bytes per value. 1 warp (32 lanes) per row, vec4 loads (128-bit coalesced).
+// F32: 4 bytes per value, vec4 loads. Multiple warps split one row when FAST_WG > 32 (cross-warp s_red reduction).
+#if FAST_WG > 32
+shared float s_red[FAST_WG / 32][FAST_ROWS];
+#endif
 void main() {
     uint first_row = gl_WorkGroupID.x * FAST_ROWS;
     if (first_row >= p.rows) return;
@@ -309,7 +328,20 @@ void main() {
     }
     [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
         float v = warp_sum(acc[r]);
+#if FAST_WG == 32
         if (tid == 0u && r < nrows) p.y.v[first_row + r] = finish_val(v);
+#else
+        if ((tid & 31u) == 0u) s_red[tid >> 5u][r] = v;
+#endif
     }
+#if FAST_WG > 32
+    barrier();
+    if ((tid >> 5u) == 0u) {
+        [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+            float s = warp_sum(tid < (FAST_WG / 32u) ? s_red[tid][r] : 0.0);
+            if (tid == 0u && r < nrows) p.y.v[first_row + r] = finish_val(s);
+        }
+    }
+#endif
 }
 #endif

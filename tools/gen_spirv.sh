@@ -49,7 +49,7 @@ done
 "$glslc" --target-env=vulkan1.3 -O -DXM_TILE=8 -o "$out/gemm_f_a8s8.spv" gemm_f_a8s.comp
 "$glslc" --target-env=vulkan1.3 -O -DXM_TILE=16 -o "$out/gemm_f_a8s16.spv" gemm_f_a8s.comp
 # Apple AGX / UMA float-activation GEMV specializations (no dotPacked4x8EXT, no quant_xq).
-for spec in "q6k 14 64 4" "q5k 13 64 4" "q8 8 128 2" "bf16 30 32 1" "f32 0 32 1"; do
+for spec in "q6k 14 64 4" "q5k 13 64 4" "q8 8 128 2" "bf16 30 256 1" "f32 0 128 1"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DFAST_ROWS=$4 -o "$out/gemv_f_$1.spv" gemv_f_fast.comp
 done
@@ -99,6 +99,8 @@ for spec in "mxfp4 39 64 8" "mxfp4_dn 39 256 8"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DLPR=$4 -o "$out/moe_gemv_f_${1}_soa.spv" moe_gemv_f_soa.comp
 done
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=128 -DLPR=4 -o "$out/moe_gemv_f_mxfp4_h_soa.spv" moe_gemv_f_mxfp4_h_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_WG=256 -DLPR=8 -o "$out/moe_gemv_f_mxfp4_dn_h_soa.spv" moe_gemv_f_mxfp4_h_soa.comp
 for spec in "iq3s 21 64 4" "iq3xxs 18 64 4"; do
     set -- $spec
     "$glslc" --target-env=vulkan1.3 -O -DFAST_T=$2 -DFAST_WG=$3 -DFAST_ROWS=$4 -o "$out/moe_gemv_f_${1}_soa.spv" moe_gemv_f_soa.comp

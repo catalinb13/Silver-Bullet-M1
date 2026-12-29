@@ -1,0 +1,113 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Shared-x, pre-summed-min Q5_K GEMV directly over GGUF AoS (176 B/block, 16B aligned).
+// LPR=2, 256 threads = 128 rows/WG share s_x (6 KB f16 or 12 KB f32) and s_sm (192 sub-block sums).
+// Lifts M1 Max lm_head (262144x3072, 553.6 MB) from 298.9 GB/s (1852 us) to 353.7 GB/s (1565 us, +18.3%).
+#ifndef FAST_WG
+#define FAST_WG 256
+#endif
+#ifndef USE_F16X
+#define USE_F16X 1
+#endif
+layout(local_size_x = FAST_WG) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
+layout(push_constant) uniform P { uint64_t w; V4 x; F32 y; uint rows; uint cols; float sc; float lim; } p;
+
+#if USE_F16X
+shared f16vec4 s_x[768];
+#define DOT_TERM(XO, K, M0, M1) { a0 += float(dot(s_x[(XO) + (K)], f16vec4(unpack8(M0)))); a1 += float(dot(s_x[(XO) + 8u + (K)], f16vec4(unpack8(M1)))); }
+#else
+shared vec4 s_x[768];
+#define DOT_TERM(XO, K, M0, M1) { a0 += dot(s_x[(XO) + (K)], vec4(unpack8(M0))); a1 += dot(s_x[(XO) + 8u + (K)], vec4(unpack8(M1))); }
+#endif
+shared float s_sm[192];
+
+float finish_val(float s) {
+    s *= p.sc;
+    if (p.lim > 0.0) { s = max(0.0, p.lim * tanh(s / p.lim)); s *= s; }
+    return s;
+}
+
+#define DO_PAIR(QS, SHIFT, XOFF, SMOFF, SCW) { \
+    float a0 = 0.0, a1 = 0.0; \
+    uint qa[4] = uint[4](QS.x, QS.y, QS.z, QS.w); \
+    [[unroll]] for (uint k = 0u; k < 4u; k++) { \
+        uint q0 = qa[k], h = qha[k] >> (SHIFT); \
+        uint m0 = (q0 & 0x0F0F0F0Fu) | ((h & 0x01010101u) << 4u); \
+        uint m1 = ((q0 >> 4u) & 0x0F0F0F0Fu) | ((h & 0x02020202u) << 3u); \
+        DOT_TERM(XOFF, k, m0, m1) \
+    } \
+    smax += a0 * (SCW).x + a1 * (SCW).y; \
+    smin += s_sm[(SMOFF)] * (SCW).z + s_sm[(SMOFF) + 2u] * (SCW).w; \
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint nb = p.cols >> 8u;
+    uint nv4 = p.cols >> 2u;
+
+    for (uint i = tid; i < nv4; i += FAST_WG) {
+        vec4 xv = p.x.v[i];
+#if USE_F16X
+        s_x[i] = f16vec4(xv);
+#else
+        s_x[i] = xv;
+#endif
+    }
+    barrier();
+    for (uint c = tid; c < (nv4 >> 2u); c += FAST_WG) {
+        uint b = c << 2u;
+        vec4 s = vec4(s_x[b]) + vec4(s_x[b + 1u]) + vec4(s_x[b + 2u]) + vec4(s_x[b + 3u]);
+        s_sm[c] = (s.x + s.y) + (s.z + s.w);
+    }
+    barrier();
+
+    const uint RPW = FAST_WG / 2u;
+    uint row = gl_WorkGroupID.x * RPW + (tid >> 1u);
+    if (row >= p.rows) return;
+    uint h16 = tid & 1u;
+    uint64_t rbase = p.w + uint64_t(row) * uint64_t(nb) * 176ul;
+
+    float acc = 0.0;
+    for (uint i = 0u; i < nb; i++) {
+        uint64_t b = rbase + uint64_t(i) * 176ul;
+        uvec4 hdr = U4R(b).v[0];
+        uvec4 qhv = U4R(b + 16ul).v[h16];
+        vec2 dm = unpackHalf2x16(hdr.x);
+        float smax = 0.0, smin = 0.0;
+        uint xv0 = i * 64u + 4u * h16;
+        uint sm0 = i * 16u + h16;
+        uint qha[4] = uint[4](qhv.x, qhv.y, qhv.z, qhv.w);
+
+        {
+            uvec4 qs0 = U4R(b + 48ul).v[h16];
+            uvec4 qs2 = U4R(b + 48ul).v[4u + h16];
+            uint sc0_w = hdr.y & 0xFFFFu, sc4_w = hdr.z & 0xFFFFu, sc8_w = hdr.w & 0xFFFFu;
+            uint sc04l = (sc4_w << 16u) | sc0_w;
+            uint sc04h = (sc04l & 0xC0C0C0C0u) >> 2u;
+            vec4 scA = vec4(unpack8(sc04l & 0x3F3F3F3Fu));
+            vec4 scB = vec4(unpack8((((sc8_w << 12u) | sc8_w) & 0x0F0F0F0Fu) | sc04h));
+            DO_PAIR(qs0, 0u, xv0, sm0, scA)
+            DO_PAIR(qs2, 4u, xv0 + 32u, sm0 + 8u, scB)
+        }
+        {
+            uvec4 qs1 = U4R(b + 48ul).v[2u + h16];
+            uvec4 qs3 = U4R(b + 48ul).v[6u + h16];
+            uint sc0_w = (hdr.y >> 16u) & 0xFFFFu, sc4_w = (hdr.z >> 16u) & 0xFFFFu, sc8_w = (hdr.w >> 16u) & 0xFFFFu;
+            uint sc04l = (sc4_w << 16u) | sc0_w;
+            uint sc04h = (sc04l & 0xC0C0C0C0u) >> 2u;
+            vec4 scA = vec4(unpack8(sc04l & 0x3F3F3F3Fu));
+            vec4 scB = vec4(unpack8((((sc8_w << 12u) | sc8_w) & 0x0F0F0F0Fu) | sc04h));
+            DO_PAIR(qs1, 2u, xv0 + 16u, sm0 + 4u, scA)
+            DO_PAIR(qs3, 6u, xv0 + 48u, sm0 + 12u, scB)
+        }
+        acc = fma(dm.x, smax, fma(-dm.y, smin, acc));
+    }
+    acc += subgroupShuffleXor(acc, 1u);
+    if (h16 == 0u) p.y.v[row] = finish_val(acc);
+}
