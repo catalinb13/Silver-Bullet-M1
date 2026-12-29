@@ -805,6 +805,28 @@ pub fn retry_bounded<T>(
     Err(last.unwrap_or(AdmissionFailure::NoTelemetry))
 }
 
+/// Calibration: whether the kernel's `MemAvailable` already reflects pinned host pages. Reading
+/// `/proc/meminfo` before and after a pin shows the pinned bytes leaving available on kernels that
+/// account pinned file/COW pages (this Aurora kernel's `si_mem_account_pinned_file_pages` and anon
+/// commit accounting do); subtracting the same bytes again would double-charge headroom and can
+/// block preload/spill admission that is physically safe. Unknown stays conservative (0) and
+/// callers keep subtracting pinned bytes.
+static PINNED_PAGES_ACCOUNTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Record whether a pin's `MemAvailable` snapshot drop reflects the newly pinned bytes. Only
+/// promotes to accounted (1) when the drop is at least half the mapped byte count, so unrelated
+/// cache noise cannot falsely relax admission.
+pub fn observe_pin_accounting(pre_available: usize, post_available: usize, mapped_bytes: usize) {
+    if mapped_bytes > 0 && pre_available.saturating_sub(post_available) >= mapped_bytes / 2 {
+        PINNED_PAGES_ACCOUNTED.store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether pinned host mapping bytes are already excluded from live `MemAvailable` on this host.
+pub fn pinned_pages_counted_in_available() -> bool {
+    PINNED_PAGES_ACCOUNTED.load(std::sync::atomic::Ordering::Relaxed) == 1
+}
+
 /// Pick an upload chunk size for live headroom: at most `max_bytes`, at least `min_bytes`, and
 /// capped at 1/16 of free headroom above reserve/pinned so one transfer cannot consume reserve.
 /// Without telemetry the previous static maximum stands (non-Linux behavior).
@@ -858,6 +880,7 @@ impl PreloadGate {
 
     pub fn reserve(&self) -> usize { self.reserve }
     pub fn pinned(&self) -> usize { self.pinned }
+    pub fn set_pinned(&mut self, pinned: usize) { self.pinned = pinned; }
     pub fn tracker(&self) -> &AdmissionTracker { &self.tracker }
     pub fn stopped(&self) -> Option<&AdmissionFailure> { self.stopped.as_ref() }
 
@@ -901,6 +924,25 @@ mod tests {
 
     fn slices(chunk: usize) -> ReserveBreakdown {
         reserve_breakdown(&target_config(4096), &ReserveOptions { chunk, ..ReserveOptions::default() })
+    }
+
+    #[test]
+    fn pin_accounting_calibration_requires_an_available_drop() {
+        // Start unknown/conservative; a tiny/noisy drop must not relax pinned subtraction.
+        PINNED_PAGES_ACCOUNTED.store(0, std::sync::atomic::Ordering::Relaxed);
+        observe_pin_accounting(10_000, 9_990, 1_000);
+        assert!(!pinned_pages_counted_in_available());
+        observe_pin_accounting(10_000, 8_000, 1_000);
+        assert!(pinned_pages_counted_in_available());
+        // Once calibrated, later noisier snapshots do not unset it (static capability).
+        observe_pin_accounting(10_000, 10_000, 1_000);
+        assert!(pinned_pages_counted_in_available());
+        PINNED_PAGES_ACCOUNTED.store(0, std::sync::atomic::Ordering::Relaxed);
+        observe_pin_accounting(10_000, 9_500, 1_000);
+        assert!(pinned_pages_counted_in_available(), "half-drop boundary counts as accounted");
+        PINNED_PAGES_ACCOUNTED.store(0, std::sync::atomic::Ordering::Relaxed);
+        observe_pin_accounting(10_000, 9_000, 0);
+        assert!(!pinned_pages_counted_in_available(), "zero mapped bytes does not calibrate");
     }
 
     #[test]

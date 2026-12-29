@@ -207,8 +207,26 @@ pub struct NemoModel<'a> {
     _repacked: Vec<Box<[u8]>>,
     /// Tensor slices imported for zero-copy spilled experts: (address, length), unregistered on drop.
     _host_imports: Vec<(usize, usize)>,
-    /// Private writable file mappings backing imported expert tensor slices. Must outlive every `Mat` slice.
-    _host_maps: Vec<memmap2::MmapMut>,
+    /// File mappings backing imported expert tensor slices: read-only `MAP_SHARED` (clean
+    /// file-backed pages, one physical copy) or private writable copy-on-write fallback.
+    /// Must outlive every `Mat` slice.
+    _host_maps: Vec<ModelHostMap>,
+}
+
+/// One backing mapping for an imported expert tensor slice.
+enum ModelHostMap {
+    ReadOnly(memmap2::Mmap),
+    Private(memmap2::MmapMut),
+}
+
+impl ModelHostMap {
+    fn len(&self) -> usize {
+        match self { Self::ReadOnly(m) => m.len(), Self::Private(m) => m.len() }
+    }
+    fn ptr(&self) -> *const u8 {
+        match self { Self::ReadOnly(m) => m.as_ptr(), Self::Private(m) => m.as_ptr() }
+    }
+    fn is_read_only(&self) -> bool { matches!(self, Self::ReadOnly(_)) }
 }
 
 /// A small tensor as f32 values, read from the host map (a GPU copy of it would never be used).
@@ -493,20 +511,45 @@ fn mapped_span_len(file_len: u64, file_off: u64, len: usize, align: usize) -> Op
     (in_map.checked_add(len)? <= map_len).then_some(map_len)
 }
 
-/// A private writable (copy-on-write) mapping of a model tensor, with enough padding that the
-/// absolute range rounded outward to `align` stays inside the mapping. Returns the mapping and
-/// the byte offset of the tensor data inside it.
-fn private_tensor_map(file: &std::fs::File, file_off: u64, len: usize, align: usize) -> Option<(memmap2::MmapMut, usize)> {
+/// Shared layout validation for a padded tensor mapping: checks that the absolute range rounded
+/// outward to `align` stays inside the mapping and returns (map_off, map_len, in_map).
+fn tensor_map_layout(file: &std::fs::File, file_off: u64, len: usize, align: usize) -> Option<(u64, usize, usize)> {
     let align = align.max(4096) as u64;
     let file_len = file.metadata().ok()?.len();
     let map_len = mapped_span_len(file_len, file_off, len, align as usize)?;
     let aligned_off = file_off & !(align - 1);
     let map_off = aligned_off.saturating_sub(align);
     let in_map = (file_off - map_off) as usize;
+    let start_off = in_map;
+    // The mapped range starts at `map_off`, which is `align`-below a page boundary relative to
+    // file offset 0; only the in-map bounds can be checked before mapping, so re-check after.
+    Some((map_off, map_len, start_off))
+}
+
+/// A private writable (copy-on-write) mapping of a model tensor, with enough padding that the
+/// absolute range rounded outward to `align` stays inside the mapping. Returns the mapping and
+/// the byte offset of the tensor data inside it.
+fn private_tensor_map(file: &std::fs::File, file_off: u64, len: usize, align: usize) -> Option<(memmap2::MmapMut, usize)> {
+    let align = align.max(4096) as usize;
+    let (map_off, map_len, in_map) = tensor_map_layout(file, file_off, len, align)?;
     let map = unsafe { memmap2::MmapOptions::new().offset(map_off).len(map_len).map_copy(&*file).ok()? };
     let start = map.as_ptr() as usize + in_map;
-    let aligned_base = start & !(align as usize - 1);
-    let aligned_end = (start + len + align as usize - 1) & !(align as usize - 1);
+    let aligned_base = start & !(align - 1);
+    let aligned_end = (start + len + align - 1) & !(align - 1);
+    if aligned_base < map.as_ptr() as usize || aligned_end > map.as_ptr() as usize + map.len() { return None; }
+    Some((map, in_map))
+}
+
+/// Read-only (`MAP_SHARED PROT_READ`) mapping of a model tensor with the same padding/bounds
+/// contract as `private_tensor_map`. Imported through `VK_EXT_external_memory_host` on a driver
+/// accepting read-only host mappings, its pages stay clean/file-backed with no private COW copy.
+fn readonly_tensor_map(file: &std::fs::File, file_off: u64, len: usize, align: usize) -> Option<(memmap2::Mmap, usize)> {
+    let align = align.max(4096) as usize;
+    let (map_off, map_len, in_map) = tensor_map_layout(file, file_off, len, align)?;
+    let map = unsafe { memmap2::MmapOptions::new().offset(map_off).len(map_len).map(&*file).ok()? };
+    let start = map.as_ptr() as usize + in_map;
+    let aligned_base = start & !(align - 1);
+    let aligned_end = (start + len + align - 1) & !(align - 1);
     if aligned_base < map.as_ptr() as usize || aligned_end > map.as_ptr() as usize + map.len() { return None; }
     Some((map, in_map))
 }
@@ -577,29 +620,56 @@ fn importable_expert_pair(up: &Mat, down: &Mat, n_expert: usize,
         && ds.checked_mul(n_expert)? == down_file.1).then_some((us, ds))
 }
 
-/// Import spilled routed-expert tensors zero-copy on a unified-memory backend when there is enough
+/// Which zero-copy layer imports an `import_spilled_experts` pass may perform.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportMode {
+    /// Read-only `MAP_SHARED` file-backed imports only; stop on the first unavailable layer so
+    /// the caller can preload remaining layers into resident device memory (RO-first hybrid).
+    ReadOnlyOnly,
+    /// Read-only first, then private writable copy-on-write fallback for any remaining layer.
+    Any,
+}
+
+/// Import routed-expert tensors zero-copy on a unified-memory backend when there is enough
 /// headroom, replacing repeated staging copies and enabling the direct GPU verify path for them.
-/// Admission is adaptive: every layer re-reads `MemAvailable`, `/proc/pressure/memory` and swap
-/// state, requires `available - mapped_pinned >= reserve`, and leaves a layer staged if the check
-/// or the pin itself would cross a pressure or headroom limit.
+/// Read-only `MAP_SHARED PROT_READ` mappings (driver `hk_host_memory_read_only`) are preferred:
+/// they stay clean file-backed pages (one physical copy, no private COW). Private writable
+/// mappings are the fallback in `ImportMode::Any`. Admission is adaptive: every layer re-reads
+/// `MemAvailable`, `/proc/pressure/memory` and swap state, preserves `reserve`, and rolls a
+/// layer back to staging when the check or pin would cross a pressure/headroom limit. Pinned
+/// bytes are not subtracted twice once a pin observation shows `MemAvailable` already dropped
+/// by the newly pinned bytes (`memory::observe_pin_accounting`).
 fn import_spilled_experts(
     g: &Gguf,
     model: &mut NemoModel,
     dev: &mut crate::deepseek::mat::dev::Dev,
     preload_swap_baseline: Option<(u64, u64)>,
+    mode: ImportMode,
 ) {
     if std::env::var("STRATA_NEMO_ZERO_COPY").as_deref() == Ok("0") { return; }
     if !dev.nemo_unified() { return; }
     let align = dev.nemo_host_import_align();
     if align == 0 { return; }
+    let ro_enabled = std::env::var("STRATA_NEMO_RO_ZERO_COPY").as_deref() != Ok("0");
+    if mode == ImportMode::ReadOnlyOnly && !ro_enabled { return; }
     let cfg = &model.cfg;
     let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(super::memory::DEFAULT_CHUNK).max(1);
     let breakdown = super::memory::reserve_breakdown(cfg, &super::memory::ReserveOptions::from_env(chunk));
     let reserve = breakdown.total;
-    // Model-owned pinned/imported bytes (whole-file STRATA_MAP_EXPERTS pins plus any private
-    // mappings already held) are subtracted from live available headroom and tracked as pinned
-    // in every admission observation so their reclaimable-looking pages are never double-counted.
-    let pinned = model.pinned_mapped_bytes();
+    // Model-owned pinned/imported bytes (whole-file STRATA_MAP_EXPERTS pins plus mappings already
+    // held). Once a pin observation proves the kernel already removed pinned bytes from
+    // MemAvailable, `effective_pinned` stays 0 to avoid double-charging the same bytes; before
+    // that (or on kernels that leave pinned pages in available) they are subtracted as before.
+    let model_pinned = model.pinned_mapped_bytes();
+    // Mapped bytes/layers already imported by an earlier pass (RO-first pre-pass) count toward
+    // the total `STRATA_NEMO_ZERO_COPY_MB` cap and logs so repeated passes cannot exceed it.
+    let existing_mapped: usize = model._host_maps.iter().map(|m| m.len()).sum();
+    let existing_raw: usize = model._host_imports.iter().map(|&(_, l)| l).sum();
+    let existing_layers = model._host_imports.len() / 2;
+    let existing_ro = model._host_maps.iter().filter(|m| m.is_read_only()).count() / 2;
+    let effective_pinned = |new_used: usize| -> usize {
+        if super::memory::pinned_pages_counted_in_available() { 0 } else { model_pinned.saturating_add(new_used) }
+    };
     let mut tracker = super::memory::AdmissionTracker::new(super::memory::PressurePolicy::from_env());
     tracker.seed_swap_baseline(preload_swap_baseline);
     let Some(start_snap) = crate::memory::linux_memory_pressure() else {
@@ -607,11 +677,14 @@ fn import_spilled_experts(
         return;
     };
     let cap_mb = std::env::var("STRATA_NEMO_ZERO_COPY_MB").ok().and_then(|v| v.parse::<usize>().ok());
-    let budget = spilled_import_budget(start_snap.available, pinned, reserve, cap_mb);
+    let cap_bytes = cap_mb.map(|mb| mb.saturating_mul(super::memory::MIB));
+    let head_budget = spilled_import_budget(start_snap.available, effective_pinned(0), reserve, None);
+    if head_budget < 1 << 20 { return; }
+    let budget = cap_bytes.map_or(head_budget, |c| c.min(head_budget));
     let mut last_available = start_snap.available;
     let mut stopped: Option<String> = None;
-    if let Err(e) = tracker.observe_sample(Some(&start_snap), pinned, 0, reserve, 0) {
-        crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, pinned {} MiB, MemAvailable {} MiB)", reserve >> 20, pinned >> 20, start_snap.available >> 20);
+    if let Err(e) = tracker.observe_sample(Some(&start_snap), effective_pinned(0), 0, reserve, 0) {
+        crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, pinned {} MiB, MemAvailable {} MiB)", reserve >> 20, model_pinned >> 20, start_snap.available >> 20);
         return;
     }
     crate::detail!("nemochonk: zero-copy admission reserve {} MiB (kv {}+{}+{} growth, gdn {}, verify {}, sparse {}, prefill {}, device {}, logits {}, staging {}, draft {}, padding {}, cow {}, safety {}), budget {} MiB, MemAvailable {} MiB",
@@ -620,9 +693,12 @@ fn import_spilled_experts(
         breakdown.device_scratch >> 20, breakdown.logits_head >> 20, breakdown.staging >> 20, breakdown.draft >> 20,
         breakdown.mapping_padding >> 20, breakdown.cow_pages >> 20, breakdown.safety_headroom >> 20,
         budget >> 20, start_snap.available >> 20);
-    if budget < 1 << 20 { return; }
     let t0 = std::time::Instant::now();
-    let (mut used, mut raw_used, mut layers, mut imported, mut skipped) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut ro_dead = !ro_enabled;
+    let (mut used, mut raw_used, mut imported, mut skipped) = (existing_mapped, existing_raw, existing_layers * 2, 0usize);
+    let mut layers = existing_layers;
+    let mut new_layers = 0usize;
+    let mut ro_layers = existing_ro;
     for il in 0..model.layers.len() {
         let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &model.layers[il].ffn else { continue };
         let (up_ty, down_ty) = (up_exps.ty, down_exps.ty);
@@ -650,77 +726,116 @@ fn import_spilled_experts(
             mapped_span_len(up_file_len, up_span.1, up_len, align),
             mapped_span_len(down_file_len, down_span.1, down_len, align)) else { skipped += 1; continue; };
         let layer_mapped = up_map_len.saturating_add(down_map_len);
-        if !super::memory::mapped_layer_fits(used, layer_mapped, budget) { skipped += 1; continue; }
+        // Enforce the total mapped cap across passes; when no cap is set, live MemAvailable
+        // admission below bounds headroom and the driver caps userptr pins.
+        if let Some(cap) = cap_bytes {
+            if !super::memory::mapped_layer_fits(used, layer_mapped, cap.min(budget)) { skipped += 1; continue; }
+        }
         // Re-read live memory/pressure/swap state before each layer. `used` is counted as pinned
         // because pinned page-cache pages may still be reported reclaimable in MemAvailable.
         let pre = crate::memory::linux_memory_pressure();
         // Tracker compares this snapshot's swap counters against the previous baseline and advances it.
-        match tracker.observe_sample(pre.as_ref(), pinned.saturating_add(used), 0, reserve, layer_mapped) {
+        let new_used_before = used.saturating_sub(existing_mapped);
+        match tracker.observe_sample(pre.as_ref(), effective_pinned(new_used_before), 0, reserve, layer_mapped) {
             Ok(s) => last_available = s.available,
             Err(e) => { stopped = Some(format!("before layer {il}: {e}")); break; }
         }
-        if let (Some((up_map, up_at)), Some((down_map, down_at))) = (
-            private_tensor_map(&up_span.0, up_span.1, up_len, align),
-            private_tensor_map(&down_span.0, down_span.1, down_len, align)) {
-            let up_slice = unsafe { std::slice::from_raw_parts(up_map.as_ptr().add(up_at), up_len) };
-            let down_slice = unsafe { std::slice::from_raw_parts(down_map.as_ptr().add(down_at), down_len) };
+        // Map and pin one expert pair (read-only `MAP_SHARED` first when enabled, then private
+        // writable fallback). The returned maps own the backing memory until moved into the model.
+        let mut try_pair = |ro: bool| -> Option<(ModelHostMap, usize, ModelHostMap, usize, usize)> {
+            let (up_map, up_at, down_map, down_at) = if ro {
+                let (u, ua) = readonly_tensor_map(&up_span.0, up_span.1, up_len, align)?;
+                let (d, da) = readonly_tensor_map(&down_span.0, down_span.1, down_len, align)?;
+                (ModelHostMap::ReadOnly(u), ua, ModelHostMap::ReadOnly(d), da)
+            } else {
+                let (u, ua) = private_tensor_map(&up_span.0, up_span.1, up_len, align)?;
+                let (d, da) = private_tensor_map(&down_span.0, down_span.1, down_len, align)?;
+                (ModelHostMap::Private(u), ua, ModelHostMap::Private(d), da)
+            };
+            let up_slice = unsafe { std::slice::from_raw_parts(up_map.ptr().add(up_at), up_len) };
+            let down_slice = unsafe { std::slice::from_raw_parts(down_map.ptr().add(down_at), down_len) };
             let actual_layer = up_map.len().saturating_add(down_map.len());
-            if !super::memory::mapped_layer_fits(used, actual_layer, budget) {
-                skipped += 1; continue;
+            if let Some(cap) = cap_bytes {
+                if !super::memory::mapped_layer_fits(used, actual_layer, cap.min(budget)) { return None; }
             }
-            let up_ok = dev.nemo_pin_host(up_slice).unwrap_or(false);
-            let down_ok = up_ok && dev.nemo_pin_host(down_slice).unwrap_or(false);
+            let up_ok = if ro { dev.nemo_pin_host_ro(up_slice) } else { dev.nemo_pin_host(up_slice) }.unwrap_or(false);
+            let down_ok = up_ok && if ro { dev.nemo_pin_host_ro(down_slice) } else { dev.nemo_pin_host(down_slice) }.unwrap_or(false);
             if down_ok {
-                let (Some(up_addr), Some(down_addr)) = (dev.nemo_host_ptr(up_slice), dev.nemo_host_ptr(down_slice)) else {
-                    dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice); skipped += 1; continue;
-                };
-                let aligned = |ty: crate::quant::GgmlType, addr: u64, stride: usize| match ty {
-                    crate::quant::GgmlType::MXFP4 => (addr & 3) == 0 && (stride & 3) == 0,
-                    crate::quant::GgmlType::IQ3S | crate::quant::GgmlType::IQ3XXS => (addr & 1) == 0 && (stride & 1) == 0,
-                    _ => false,
-                };
-                if !aligned(up_ty, up_addr, up_stride) || !aligned(down_ty, down_addr, down_stride) {
-                    dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice); skipped += 1; continue;
-                }
-                // Post-pin recheck: pinning can fault pages and raise pressure. On failure roll the
-                // layer back to staging instead of continuing with an over-budget mapping.
-                let post = crate::memory::linux_memory_pressure();
-                let mapped_after = used.saturating_add(actual_layer);
-                match tracker.observe_sample(post.as_ref(), pinned.saturating_add(mapped_after), 0, reserve, 0) {
-                    Ok(s) => last_available = s.available,
-                    Err(e) => {
-                        dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice);
-                        stopped = Some(format!("after pinning layer {il}: {e}"));
-                        break;
-                    }
-                }
-                let (up_key, down_key) = (up_slice.as_ptr() as usize, down_slice.as_ptr() as usize);
-                let (up_data, down_data) = (up_slice.as_ptr(), down_slice.as_ptr());
-                let (up_len_used, down_len_used) = (up_slice.len(), down_slice.len());
-                if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &mut model.layers[il].ffn {
-                    up_exps.data = unsafe { std::slice::from_raw_parts(up_data, up_len_used) };
-                    down_exps.data = unsafe { std::slice::from_raw_parts(down_data, down_len_used) };
-                }
-                model._host_imports.push((up_key, up_len));
-                model._host_imports.push((down_key, down_len));
-                model._host_maps.push(up_map);
-                model._host_maps.push(down_map);
-                dev.nemo_register_mapped(up_key, up_addr, up_len, up_stride, false);
-                dev.nemo_register_mapped(down_key, down_addr, down_len, down_stride, false);
-                used = mapped_after;
-                raw_used = raw_used.saturating_add(up_len.saturating_add(down_len));
-                layers += 1; imported += 2;
-                continue;
+                Some((up_map, up_at, down_map, down_at, actual_layer))
+            } else {
+                if up_ok { dev.nemo_unpin_host(up_slice); }
+                None
             }
-            if up_ok { dev.nemo_unpin_host(up_slice); }
+        };
+        let mut pinned_pair = if !ro_dead {
+            match try_pair(true) {
+                Some(pair) => Some(pair),
+                None => { ro_dead = true; None }
+            }
+        } else { None };
+        if pinned_pair.is_none() {
+            if mode == ImportMode::ReadOnlyOnly {
+                stopped = Some(format!("read-only host import unavailable at layer {il}"));
+                break;
+            }
+            pinned_pair = try_pair(false);
         }
-        skipped += 1;
+        let Some((up_map, up_at, down_map, down_at, actual_layer)) = pinned_pair else { skipped += 1; continue; };
+        let up_slice = unsafe { std::slice::from_raw_parts(up_map.ptr().add(up_at), up_len) };
+        let down_slice = unsafe { std::slice::from_raw_parts(down_map.ptr().add(down_at), down_len) };
+        {
+            let (Some(up_addr), Some(down_addr)) = (dev.nemo_host_ptr(up_slice), dev.nemo_host_ptr(down_slice)) else {
+                dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice); skipped += 1; continue;
+            };
+            let aligned = |ty: crate::quant::GgmlType, addr: u64, stride: usize| match ty {
+                crate::quant::GgmlType::MXFP4 => (addr & 3) == 0 && (stride & 3) == 0,
+                crate::quant::GgmlType::IQ3S | crate::quant::GgmlType::IQ3XXS => (addr & 1) == 0 && (stride & 1) == 0,
+                _ => false,
+            };
+            if !aligned(up_ty, up_addr, up_stride) || !aligned(down_ty, down_addr, down_stride) {
+                dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice); skipped += 1; continue;
+            }
+            // Post-pin recheck: pinning can fault pages and raise pressure. On failure roll the
+            // layer back to staging instead of continuing with an over-budget mapping.
+            let post = crate::memory::linux_memory_pressure();
+            if let (Some(pre_s), Some(post_s)) = (pre.as_ref(), post.as_ref()) {
+                super::memory::observe_pin_accounting(pre_s.available, post_s.available, actual_layer);
+            }
+            let mapped_after = used.saturating_add(actual_layer);
+            let new_used = mapped_after.saturating_sub(existing_mapped);
+            match tracker.observe_sample(post.as_ref(), effective_pinned(new_used), 0, reserve, 0) {
+                Ok(s) => last_available = s.available,
+                Err(e) => {
+                    dev.nemo_unpin_host(up_slice); dev.nemo_unpin_host(down_slice);
+                    stopped = Some(format!("after pinning layer {il}: {e}"));
+                    break;
+                }
+            }
+            let (up_key, down_key) = (up_slice.as_ptr() as usize, down_slice.as_ptr() as usize);
+            let (up_data, down_data) = (up_slice.as_ptr(), down_slice.as_ptr());
+            let (up_len_used, down_len_used) = (up_slice.len(), down_slice.len());
+            if up_map.is_read_only() { ro_layers += 1; }
+            if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &mut model.layers[il].ffn {
+                up_exps.data = unsafe { std::slice::from_raw_parts(up_data, up_len_used) };
+                down_exps.data = unsafe { std::slice::from_raw_parts(down_data, down_len_used) };
+            }
+            model._host_imports.push((up_key, up_len));
+            model._host_imports.push((down_key, down_len));
+            model._host_maps.push(up_map);
+            model._host_maps.push(down_map);
+            dev.nemo_register_mapped(up_key, up_addr, up_len, up_stride, false);
+            dev.nemo_register_mapped(down_key, down_addr, down_len, down_stride, false);
+            used = mapped_after;
+            raw_used = raw_used.saturating_add(up_len.saturating_add(down_len));
+            layers += 1; new_layers += 1; imported += 2;
+            continue;
+        }
     }
     let stop_note = stopped.as_ref().map_or(String::new(), |s| format!("; stopped: {s}"));
-    if layers > 0 {
-        crate::say!("nemochonk: zero-copy mapped {} spilled expert tensors ({} layers, {} MiB mapped, {} MiB raw) in {:.1} s; {} MiB budget, reserve {} MiB, MemAvailable {} MiB{}",
-            imported, layers, used >> 20, raw_used >> 20, t0.elapsed().as_secs_f64(), budget >> 20, reserve >> 20, last_available >> 20, stop_note);
-    } else if skipped > 0 || stopped.is_some() {
+    if new_layers > 0 {
+        crate::say!("nemochonk: zero-copy mapped {} spilled expert tensors ({} layers, {} MiB mapped, {} MiB raw, {} read-only file-backed) in {:.1} s; {} MiB budget, reserve {} MiB, MemAvailable {} MiB{}",
+            imported, layers, used >> 20, raw_used >> 20, ro_layers, t0.elapsed().as_secs_f64(), budget >> 20, reserve >> 20, last_available >> 20, stop_note);
+    } else if mode == ImportMode::Any && (skipped > 0 || stopped.is_some()) {
         crate::say!("nemochonk: zero-copy expert mapping skipped ({} MiB budget, {} layers){}",
             budget >> 20, skipped, stop_note);
     }
@@ -937,9 +1052,36 @@ impl<'a> NemoModel<'a> {
             let t0 = std::time::Instant::now();
             let mut dev = d.lock().unwrap();
             let total = model.layers.iter().filter(|l| matches!(l.ffn, Some((_, _, Ffn::Moe { .. })))).count() * n_expert_pre;
+            // RO-first hybrid: when the routed experts do not all fit the resident weight
+            // budget, first import as many layers as admission/driver headroom allows as
+            // read-only file-backed mappings (no upload, no second physical copy, no preload
+            // pressure burst), then preload the remaining layers into device memory. When all
+            // experts fit (e.g. the 8 GB reference slice), skip this so the resident reference
+            // stays fully resident; `STRATA_NEMO_RO_FIRST=1/0` forces or disables the pre-pass.
+            let total_expert_bytes: usize = model.layers.iter().filter_map(|l| match &l.ffn {
+                Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) =>
+                    Some(up_exps.data.len().saturating_add(down_exps.data.len())),
+                _ => None,
+            }).sum();
+            let ro_enabled = std::env::var("STRATA_NEMO_RO_ZERO_COPY").as_deref() != Ok("0");
+            let ro_first = dev.nemo_unified() && ro_enabled && match std::env::var("STRATA_NEMO_RO_FIRST").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => total_expert_bytes > dev.budget_left(),
+            };
+            if ro_first {
+                let baseline = preload_gate.borrow().tracker().last_swap_baseline();
+                import_spilled_experts(g, &mut model, &mut dev, baseline, ImportMode::ReadOnlyOnly);
+                // Pinned bytes are already excluded from MemAvailable on kernels that account
+                // pinned pages (calibrated by the pin observation); otherwise subtract them.
+                let pinned = model.pinned_mapped_bytes();
+                preload_gate.borrow_mut().set_pinned(if memory::pinned_pages_counted_in_available() { 0 } else { pinned });
+            }
             let (mut ok, mut bytes, mut preload_stop) = (0usize, 0usize, None);
             for il in 0..model.layers.len() {
                 let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &model.layers[il].ffn else { continue };
+                // Layers already imported read-only are registered in `nemo_bulk`; skip upload.
+                if dev.nemo_bulk_has(up_exps.data.as_ptr() as usize) || dev.nemo_bulk_has(down_exps.data.as_ptr() as usize) { continue; }
                 let mut gate = preload_gate.borrow_mut();
                 let outcome = dev.preload_experts_guarded(up_exps, down_exps, n_expert_pre, |req| {
                     gate.check(req.need_bytes, req.transient_bytes).map_err(|e| e.to_string())?;
@@ -962,7 +1104,7 @@ impl<'a> NemoModel<'a> {
             // churn between expert preload and spilled-expert import is not invisible.
             let preload_swap_baseline = preload_gate.borrow().tracker().last_swap_baseline();
             let mut dev = d.lock().unwrap();
-            import_spilled_experts(g, &mut model, &mut dev, preload_swap_baseline);
+            import_spilled_experts(g, &mut model, &mut dev, preload_swap_baseline, ImportMode::Any);
             drop(dev);
         }
         repack_guard.keep = true;
@@ -3280,6 +3422,35 @@ mod tests {
         let mapped_pair = mapped_span_len(file_len, 16 * 1024, raw, align).unwrap()
             + mapped_span_len(file_len, 2 * 1024 * 1024 + 123, raw, align).unwrap();
         assert!(mapped_pair > 2 * raw);
+    }
+
+    #[test]
+    fn readonly_tensor_map_maps_file_backed_bytes_with_the_same_bounds() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let path = std::env::temp_dir().join(format!("strata-readonly-map-test-{}.bin", std::process::id()));
+        let mut f = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&path).unwrap();
+        let len = 2 * 1024 * 1024usize;
+        let mut data = vec![0u8; len];
+        for (i, b) in data.iter_mut().enumerate() { *b = (i % 251) as u8; }
+        f.write_all(&data).unwrap();
+        f.sync_all().unwrap();
+        let mut rf = std::fs::File::open(&path).unwrap();
+        let off = 16 * 1024u64;
+        let n = 512 * 1024usize;
+        let (map, at) = readonly_tensor_map(&rf, off, n, 16 * 1024).expect("read-only mapping");
+        assert!(map.len() > n, "mapping includes alignment padding");
+        let slice = &map[at..at + n];
+        assert_eq!(slice, &data[off as usize..off as usize + n]);
+        // Read-only map cannot be mutated through the Rust API (Mmap derefs to &[u8]); bounds
+        // failures (span past EOF) return None rather than a truncated mapping.
+        assert!(readonly_tensor_map(&rf, (len - n) as u64, n, 16 * 1024).is_some(), "span ending at EOF fits");
+        assert!(readonly_tensor_map(&rf, (len - n + 4096) as u64, n, 16 * 1024).is_none(), "span past EOF is rejected");
+        rf.seek(SeekFrom::Start(0)).unwrap();
+        let mut check = [0u8; 4];
+        rf.read_exact(&mut check).unwrap();
+        assert_eq!(check, data[..4]);
+        drop(map);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

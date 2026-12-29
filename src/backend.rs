@@ -294,6 +294,9 @@ pub trait Backend: Send {
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
+    /// Import mapped pages the GPU only reads (no writes/transfers into them). Backends without a
+    /// read-only host-import distinction fall back to `pin_host`.
+    fn pin_host_ro(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_host(data) }
     /// The same for pages the host writes into too (a prefill buffer evicted to RAM). False unless the backend can
     /// register those for writes: `pin_host` may have registered them read-only, and a copy into them would fail.
     fn pin_host_rw(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }

@@ -777,6 +777,7 @@ impl Vk {
         // it the GPU caches the CPU expert mailbox: MoE combines miss the worker's answer and wait until they give up.
         // Mesa reads the option from the environment when the device is created; other drivers ignore it.
         if std::env::var_os("radv_device_coherent_memory").is_none() { unsafe { std::env::set_var("radv_device_coherent_memory", "true") } }
+        enable_ro_host_import_env();
         let entry = unsafe { ash::Entry::load() }.context("Vulkan init")?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
@@ -1107,11 +1108,84 @@ fn check_readback(graph: bool, batch: bool, beside: bool, pending: bool) -> anyh
     Ok(())
 }
 
+/// Process-private drirc directory created to enable Mesa's `hk_host_memory_read_only` option.
+static RO_HOST_DRIRC_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+extern "C" fn cleanup_ro_host_drirc() {
+    if let Some(p) = RO_HOST_DRIRC_DIR.get() { let _ = std::fs::remove_dir_all(p); }
+}
+
+/// Materialize a process-local drirc directory enabling `hk_host_memory_read_only=true`
+/// (Mesa/Aurora `AGX_HOST_PTR_ANY`: accepts read-only mappings without forcing FOLL_WRITE
+/// copy-on-write while keeping writable imports working). A read-only `MAP_SHARED` mapping then
+/// imports via `VK_EXT_external_memory_host` as clean file-backed pages (one physical copy,
+/// no anonymous COW). Existing system drirc `.conf` files are copied into the private directory
+/// (Mesa treats `DRIRC_CONFIGDIR` as the directory itself), our file sorts last; a user-set
+/// `DRIRC_CONFIGDIR` is left untouched. `STRATA_NEMO_RO_DRIRC=0` disables this. On non-Linux or
+/// any write failure the helper is a no-op and read-only imports fall back to writable/private
+/// mappings. Never modifies persistent OS or driver configuration.
+fn enable_ro_host_import_env() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var("STRATA_NEMO_RO_DRIRC").as_deref() == Ok("0") { return; }
+            if std::env::var_os("DRIRC_CONFIGDIR").is_some() { return; }
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("strata-ro-host-{}-{nonce}", std::process::id()));
+            if std::fs::create_dir_all(&dir).is_err() { return; }
+            let mut n = 0usize;
+            let copy_file = |src: &std::path::Path, n: &mut usize| {
+                let Some(name) = src.file_name().and_then(|s| s.to_str()) else { return; };
+                let dst = dir.join(format!("{:02}-{name}", *n));
+                let _ = std::fs::copy(src, dst);
+                *n += 1;
+            };
+            for d in ["/usr/share/drirc.d", "/etc/drirc.d"] {
+                if let Ok(rd) = std::fs::read_dir(d) {
+                    let mut files: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path())
+                        .filter(|p| p.extension().is_some_and(|e| e == "conf")).collect();
+                    files.sort();
+                    for p in files { copy_file(&p, &mut n); }
+                }
+            }
+            for p in [std::path::PathBuf::from("/etc/drirc")]
+                .into_iter()
+                .chain(std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".drirc")))
+            {
+                if p.is_file() { copy_file(&p, &mut n); }
+            }
+            let conf = r#"<?xml version="1.0"?>
+<driconf>
+  <device driver="hk">
+    <option name="hk_host_memory_read_only" value="true"/>
+  </device>
+</driconf>
+"#;
+            if std::fs::write(dir.join("99-strata-ro-host.conf"), conf).is_err() {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            unsafe { std::env::set_var("DRIRC_CONFIGDIR", &dir); }
+            let _ = RO_HOST_DRIRC_DIR.set(dir);
+            unsafe extern "C" { fn atexit(cb: extern "C" fn()) -> i32; }
+            unsafe { atexit(cleanup_ro_host_drirc); }
+        }
+    });
+}
+
 impl Inner {
     fn st(&self) -> MutexGuard<'_, State> { self.st.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// Import host pages into the device address space (`VK_EXT_external_memory_host`) and return the device address
     /// of `data`'s first byte. None when the extension is off or `data` partly overlaps an existing import.
+    /// `read_only` creates the external buffer without write-capable usage bits (`TRANSFER_DST`,
+    /// conditional rendering) so drivers that distinguish read-only imports (Mesa `hk_host_memory_read_only`)
+    /// can keep the pages file-backed clean instead of copy-on-write.
     fn heap_stats(&self) -> (u64, u64, u64) {
         let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
@@ -1119,7 +1193,7 @@ impl Inner {
         (p.memory_properties.memory_heaps[0].size, b.heap_budget[0], b.heap_usage[0])
     }
 
-    fn host_import(&self, data: &[u8]) -> anyhow::Result<Option<u64>> {
+    fn host_import(&self, data: &[u8], read_only: bool) -> anyhow::Result<Option<u64>> {
         if !self.ext_host || data.is_empty() { return Ok(None); }
         let (a, e) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
         {
@@ -1144,9 +1218,12 @@ impl Inner {
             crate::say!("vulkan: host import of {} MiB failed: memory host pointer properties {:?}, memoryTypeBits {:#x}", size >> 20, r, hp.memory_type_bits);
             return Ok(None);
         }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-            | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        if !read_only {
+            usage |= vk::BufferUsageFlags::TRANSFER_DST
+                | if self.cr.is_some() { vk::BufferUsageFlags::CONDITIONAL_RENDERING_EXT } else { vk::BufferUsageFlags::empty() };
+        }
         let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
         let mut bi = vk::BufferCreateInfo::default().size(size as u64).usage(usage).push_next(&mut ext_buf);
@@ -2365,7 +2442,11 @@ impl Backend for Vk {
     /// PCIe belong to the staging path). `STRATA_VK_MAP_HOST=1` forces it for tests.
     fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
         if !self.0.igpu && std::env::var_os("STRATA_VK_MAP_HOST").is_none() { return Ok(false); }
-        Ok(self.0.host_import(data)?.is_some())
+        Ok(self.0.host_import(data, false)?.is_some())
+    }
+    fn pin_host_ro(&self, data: &[u8]) -> anyhow::Result<bool> {
+        if !self.0.igpu && std::env::var_os("STRATA_VK_MAP_HOST").is_none() { return Ok(false); }
+        Ok(self.0.host_import(data, true)?.is_some())
     }
     fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_host(data) }
     fn host_import_align(&self) -> usize { if self.0.ext_host { self.0.host_align } else { 0 } }

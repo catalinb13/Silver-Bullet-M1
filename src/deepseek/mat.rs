@@ -2162,7 +2162,7 @@ pub(crate) mod dev {
         /// Pin a page-aligned model-file range into the device address space (unified memory, Vulkan). False when
         /// the backend cannot import host pages.
         pub fn map_host_range(&mut self, data: &[u8]) -> bool {
-            let ok = self.parts.first().is_some_and(|p| p.be.pin_host(data).unwrap_or(false));
+            let ok = self.parts.first().is_some_and(|p| p.be.pin_host_ro(data).unwrap_or(false));
             if ok { self.add_host_range(data.as_ptr() as usize, data.len()); }
             ok
         }
@@ -2183,6 +2183,11 @@ pub(crate) mod dev {
         }
         pub(crate) fn nemo_pin_host(&mut self, data: &[u8]) -> anyhow::Result<bool> {
             match self.parts.first() { Some(p) => p.be.pin_host(data), None => Ok(false) }
+        }
+        /// Read-only host import for mapped model tensors the GPU only reads (file-backed clean
+        /// pages, no copy-on-write when the driver supports read-only host imports).
+        pub(crate) fn nemo_pin_host_ro(&mut self, data: &[u8]) -> anyhow::Result<bool> {
+            match self.parts.first() { Some(p) => p.be.pin_host_ro(data), None => Ok(false) }
         }
         pub(crate) fn nemo_unpin_host(&mut self, data: &[u8]) {
             if let Some(p) = self.parts.first() { p.be.unpin_host(data); }
