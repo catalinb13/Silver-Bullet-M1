@@ -1984,11 +1984,12 @@ impl<'a> NemoModel<'a> {
         let (routes, latent, shared, bufs) = job;
         let (ids, wts) = match routes {
             NemoRoutes::Host(ids, wts) => (ids, wts),
-            NemoRoutes::Device { ids, wts, inv, sched } => {
-                let Some((_, _, Ffn::Moe { up_exps, down_exps, lat_up, .. })) = &self.layers[il].ffn else { return false };
+            NemoRoutes::Device { ids, wts, inv, sched, sh_down, sh_up } => {
+                let Some((_, _, Ffn::Moe { up_exps, down_exps, lat_up, up_sh, down_sh, .. })) = &self.layers[il].ffn else { return false };
                 let Some(rnorm) = self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().and_then(|f| f.rnorm.as_ref()) else { return false };
                 let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
-                return d.nemo_direct_experts(up_exps, down_exps, lat_up, nt, k, ids, wts, inv, sched, latent,
+                return d.nemo_direct_experts(up_exps, down_exps, lat_up, (Some(up_sh), Some(down_sh)), (sh_down, sh_up),
+                    nt, k, ids, wts, inv, sched, latent,
                     shared, bufs, rnorm.addr(), upd_dev, RELU_CLAMP, cfg.eps).is_some();
             }
         };

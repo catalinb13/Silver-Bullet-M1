@@ -306,7 +306,7 @@ pub(crate) mod dev {
     }
     pub enum NemoRoutes {
         Host(Vec<i32>, Vec<f32>),
-        Device { ids: u64, wts: u64, inv: u64, sched: u64 },
+        Device { ids: u64, wts: u64, inv: u64, sched: u64, sh_down: Option<(u64, usize, usize)>, sh_up: Option<(u64, usize, usize)> },
     }
     pub type NemoJob = (NemoRoutes, u64, u64, [u64; 3]);
 
@@ -3833,23 +3833,35 @@ pub(crate) mod dev {
             let mut off = 0u64;
             for (i, w) in words.iter().enumerate() { at[i] = base + 4 * off; off += *w as u64; }
             let [lg, latent, upact, shared, ids, wts, inv, combined, act_exp, down_exp, sched] = at;
+            let defer_mode: u8 = if direct.is_some() && self.parts.len() == 1 && !route_diag_enabled()
+                && nt <= 2 && p.be.supports_soa()
+                && std::env::var_os("STRATA_NEMO_NO_DEFER_SHDOWN").is_none()
+            {
+                if std::env::var_os("STRATA_NEMO_DEFER_SHUP").is_some() { 2 } else { 1 }
+            } else { 0 };
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
             let mut up_fused = false;
             p.be.batch(&mut || {
                 p.be.gemm_dense(&ts[0], nt, xr, gate.cols, lg, ne, 0)?;
                 p.be.gemm_dense(&ts[1], nt, xr, lat.cols, latent, nl, 0)?;
-                up_fused = p.be.gemvn_relu_sqr(&ts[2], xc, up_sh.cols, upact, nu, nt, lim).unwrap_or(false);
-                if !up_fused { p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, upact, nu, 0)?; }
+                if defer_mode < 2 {
+                    up_fused = p.be.gemvn_relu_sqr(&ts[2], xc, up_sh.cols, upact, nu, nt, lim).unwrap_or(false);
+                    if !up_fused { p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, upact, nu, 0)?; }
+                }
                 Ok(())
             }).ok()?;
             // The shared down GEMM reads `upact`; relu_sqr must stay outside the batch so its
             // pipeline barrier orders that write before this read (batching them raced).
-            if !up_fused { p.be.relu_sqr(upact, nt * nu, lim).ok()?; }
-            p.be.batch(&mut || {
-                p.be.nemo_route(lg, bias, ids, wts, inv, ne, k, norm, scale, nt)?;
-                p.be.gemm_dense(&ts[3], nt, upact, nu, shared, nd, 0)?;
-                Ok(())
-            }).ok()?;
+            if defer_mode < 2 && !up_fused { p.be.relu_sqr(upact, nt * nu, lim).ok()?; }
+            if defer_mode == 0 {
+                p.be.batch(&mut || {
+                    p.be.nemo_route(lg, bias, ids, wts, inv, ne, k, norm, scale, nt)?;
+                    p.be.gemm_dense(&ts[3], nt, upact, nu, shared, nd, 0)?;
+                    Ok(())
+                }).ok()?;
+            } else {
+                p.be.nemo_route(lg, bias, ids, wts, inv, ne, k, norm, scale, nt).ok()?;
+            }
             if route_diag_enabled() {
                 self.emit_route_diag(lg, bias, ids, wts, nt, k, ne, layer, p0);
             }
@@ -3862,7 +3874,16 @@ pub(crate) mod dev {
                 && [up, down].iter().all(|m| m.scale == 1.0 && p.be.fast_float_gemv(m.ty)
                     && self.nemo_bulk.contains_key(&(m.data.as_ptr() as usize)))
                 && up.cols == nl && down.cols == nf && up.rows == ne * nf && down.rows == ne * nl {
-                return Some((NemoRoutes::Device { ids, wts, inv, sched }, latent, shared, [combined, act_exp, down_exp]));
+                let sh_down = (defer_mode >= 1).then_some((upact, nu, nd));
+                let sh_up = (defer_mode >= 2).then_some((xc, up_sh.cols, nu));
+                return Some((NemoRoutes::Device { ids, wts, inv, sched, sh_down, sh_up }, latent, shared, [combined, act_exp, down_exp]));
+            }
+            if defer_mode > 0 {
+                if defer_mode >= 2 {
+                    let uf = p.be.gemvn_relu_sqr(&ts[2], xc, up_sh.cols, upact, nu, nt, lim).unwrap_or(false);
+                    if !uf { p.be.gemm_dense(&ts[2], nt, xc, up_sh.cols, upact, nu, 0).ok()?; p.be.relu_sqr(upact, nt * nu, lim).ok()?; }
+                }
+                p.be.gemm_dense(&ts[3], nt, upact, nu, shared, nd, 0).ok()?;
             }
             let v = p.be.get::<u32>(sc.as_ref()?, (ids - base) as usize / 4, 2 * np).ok()?;
             drop(owned);
@@ -3873,7 +3894,10 @@ pub(crate) mod dev {
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub fn nemo_direct_experts(&self, up: &Mat, down: &Mat, lat_up: &Mat, nt: usize, k: usize,
+        pub fn nemo_direct_experts(&self, up: &Mat, down: &Mat, lat_up: &Mat,
+            sh_mats: (Option<&Mat>, Option<&Mat>),
+            sh_addrs: (Option<(u64, usize, usize)>, Option<(u64, usize, usize)>),
+            nt: usize, k: usize,
             ids: u64, wts: u64, inv: u64, sched: u64, latent: u64, shared: u64, bufs: [u64; 3], rnorm: u64,
             out: u64, lim: f32, eps: f32) -> Option<()> {
             let p = self.parts.first()?;
@@ -3896,17 +3920,63 @@ pub(crate) mod dev {
             }
             let stages = crate::backend::profile_stages();
             if stages { p.be.profile_mark(if scheduled { "route_scheduled" } else { "route_shared" }).ok()?; }
-            if !scheduled {
-                // Each token shares one latent across k slots. Down reads one activation per slot.
-                let pair = nt == 2 && k == 10 && std::env::var("STRATA_NEMO_PAIR10").as_deref() == Ok("1");
-                if !(pair && *uso && up.ty == GgmlType::MXFP4
-                    && p.be.nemo_pair10(nf, nl, *uw, *us, ids, latent, k, act, lim).ok()?) {
-                    p.be.moe_gemv_unique_relu_soa(up.ty, nf, nl, *uw, *us, ids, np, latent, nl, k, act, lim, *uso).ok()?;
+            let (sh_up_mat, sh_dn_mat) = sh_mats;
+            let (sh_dn_in, sh_up_in) = sh_addrs;
+            if let (Some(um), Some((xc, uc, ur))) = (sh_up_mat, sh_up_in)
+                && let Some((upact, _, _)) = sh_dn_in
+            {
+                let (_o_u, tu) = self.tensors(p, &[&[*um][..]])?;
+                let mut uf = false;
+                if !scheduled {
+                    p.be.batch(&mut || {
+                        uf = p.be.gemvn_relu_sqr(&tu[0], xc, uc, upact, ur, nt, lim).unwrap_or(false);
+                        if !uf { p.be.gemm_dense(&tu[0], nt, xc, uc, upact, ur, 0)?; }
+                        p.be.moe_gemv_unique_relu_soa(up.ty, nf, nl, *uw, *us, ids, np, latent, nl, k, act, lim, *uso)?;
+                        Ok(())
+                    }).ok()?;
+                    if !uf { p.be.relu_sqr(upact, nt * ur, lim).ok()?; }
+                } else {
+                    uf = p.be.gemvn_relu_sqr(&tu[0], xc, uc, upact, ur, nt, lim).unwrap_or(false);
+                    if !uf { p.be.gemm_dense(&tu[0], nt, xc, uc, upact, ur, 0).ok()?; p.be.relu_sqr(upact, nt * ur, lim).ok()?; }
                 }
                 if stages { p.be.profile_mark("expert_up").ok()?; }
-                if !(pair && *dso && down.ty == GgmlType::MXFP4
-                    && p.be.nemo_pair10(nl, nf, *dw, *ds, ids, act, 1, proj, 0.0).ok()?) {
-                    p.be.moe_gemv_unique_soa(down.ty, nl, nf, *dw, *ds, ids, np, act, nf, 1, proj, None, 0, *dso).ok()?;
+                let (_o_d, td) = self.tensors(p, &[&[*sh_dn_mat.unwrap()][..]])?;
+                let (_, nu, nd) = sh_dn_in.unwrap();
+                if !scheduled {
+                    p.be.batch(&mut || {
+                        p.be.gemm_dense(&td[0], nt, upact, nu, shared, nd, 0)?;
+                        p.be.moe_gemv_unique_soa(down.ty, nl, nf, *dw, *ds, ids, np, act, nf, 1, proj, None, 0, *dso)?;
+                        Ok(())
+                    }).ok()?;
+                } else {
+                    p.be.gemm_dense(&td[0], nt, upact, nu, shared, nd, 0).ok()?;
+                }
+            } else {
+                if !scheduled {
+                    // Each token shares one latent across k slots. Down reads one activation per slot.
+                    let pair = nt == 2 && k == 10 && std::env::var("STRATA_NEMO_PAIR10").as_deref() == Ok("1");
+                    if let (Some(dm), Some((upact, nu, nd))) = (sh_dn_mat, sh_dn_in) {
+                        let (_o_d, td) = self.tensors(p, &[&[*dm][..]])?;
+                        p.be.batch(&mut || {
+                            p.be.gemm_dense(&td[0], nt, upact, nu, shared, nd, 0)?;
+                            if !(pair && *uso && up.ty == GgmlType::MXFP4
+                                && p.be.nemo_pair10(nf, nl, *uw, *us, ids, latent, k, act, lim)?) {
+                                p.be.moe_gemv_unique_relu_soa(up.ty, nf, nl, *uw, *us, ids, np, latent, nl, k, act, lim, *uso)?;
+                            }
+                            Ok(())
+                        }).ok()?;
+                    } else if !(pair && *uso && up.ty == GgmlType::MXFP4
+                        && p.be.nemo_pair10(nf, nl, *uw, *us, ids, latent, k, act, lim).ok()?) {
+                        p.be.moe_gemv_unique_relu_soa(up.ty, nf, nl, *uw, *us, ids, np, latent, nl, k, act, lim, *uso).ok()?;
+                    }
+                    if stages { p.be.profile_mark("expert_up").ok()?; }
+                    if !(pair && *dso && down.ty == GgmlType::MXFP4
+                        && p.be.nemo_pair10(nl, nf, *dw, *ds, ids, act, 1, proj, 0.0).ok()?) {
+                        p.be.moe_gemv_unique_soa(down.ty, nl, nf, *dw, *ds, ids, np, act, nf, 1, proj, None, 0, *dso).ok()?;
+                    }
+                } else if let (Some(dm), Some((upact, nu, nd))) = (sh_dn_mat, sh_dn_in) {
+                    let (_o_d, td) = self.tensors(p, &[&[*dm][..]])?;
+                    p.be.gemm_dense(&td[0], nt, upact, nu, shared, nd, 0).ok()?;
                 }
             }
             if stages && !scheduled {
