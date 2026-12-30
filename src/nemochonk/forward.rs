@@ -2159,7 +2159,6 @@ impl<'a> NemoModel<'a> {
                 _ => true,
             };
             let have_prefetch = prefetched;
-            prefetched = false;
             let is_gdp = matches!(self.layers[il].mixer, Mixer::Gdp { .. });
             if is_gdp {
                 let graph_key = snap.map(|s| {

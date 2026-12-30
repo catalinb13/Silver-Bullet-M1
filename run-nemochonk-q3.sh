@@ -30,17 +30,28 @@ else
     export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.78}"
 fi
 # Default sampling comes from the GGUF (temp=1, top_p=1, min_p=0.005); pass --temp 0 for greedy.
-# DFlash verifies fewer rows per round at block 2, which also wins with sampled decoding.
+# DFlash2 Q4_0 draft + block 2 + 65,536-row draft head is the fastest verified config (Round 54):
+#   CODE_G: 56.74 tok/s (screen ON, blur OFF) / 58.11 tok/s (screen OFF); PROSE_G: 49.2 tok/s.
+# Overrides:
+#   STRATA_DFLASH_Q6=1 (or Q5=1) for higher-precision draft weights, or STRATA_DFLASH_Q4=0 for raw Q8_0.
+#   STRATA_DFLASH_HEAD_ROWS=131072 for slightly higher prose acceptance (+~0.3 tok/s).
+#   STRATA_VK_PRIORITY=high if granted `sudo setcap cap_sys_nice+ep target/release/rustingstrata`.
 if [[ ${1:-} == generate ]]; then
     export STRATA_NEMO_FUSE_VERIFY="${STRATA_NEMO_FUSE_VERIFY:-1}"
-    # Requantize only the Q8 draft matrices. The engine checks presence, so
-    # translate an explicit 0 to an absent variable for the original draft.
-    if [[ ${STRATA_DFLASH_Q6:-1} == 0 ]]; then
-        unset STRATA_DFLASH_Q6
-    else
+    if [[ -n ${STRATA_DFLASH_Q6:-} && ${STRATA_DFLASH_Q6} != 0 ]]; then
+        unset STRATA_DFLASH_Q4 STRATA_DFLASH_Q5
         export STRATA_DFLASH_Q6=1
+    elif [[ -n ${STRATA_DFLASH_Q5:-} && ${STRATA_DFLASH_Q5} != 0 ]]; then
+        unset STRATA_DFLASH_Q4 STRATA_DFLASH_Q6
+        export STRATA_DFLASH_Q5=1
+    elif [[ ${STRATA_DFLASH_Q4:-1} == 0 ]]; then
+        unset STRATA_DFLASH_Q4 STRATA_DFLASH_Q5 STRATA_DFLASH_Q6
+    else
+        unset STRATA_DFLASH_Q5 STRATA_DFLASH_Q6
+        export STRATA_DFLASH_Q4=1
     fi
     export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-2}"
+    export STRATA_DFLASH_HEAD_ROWS="${STRATA_DFLASH_HEAD_ROWS:-65536}"
     # The Q3 target's Q6_K mask row has signed zero scales. The draft-only
     # direction estimate repairs it for greedy and sampled proposals alike.
     # Set STRATA_DFLASH_MASK_RMS=0 to use the original embedding.

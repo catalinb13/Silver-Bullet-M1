@@ -89,7 +89,6 @@ impl ChildGuard {
         Ok(Self { child, pid, own_group: cfg!(unix), reaped: false, descendants_killed: false })
     }
 
-    fn pid(&self) -> u32 { self.pid }
     fn take_stdout(&mut self) -> Option<std::process::ChildStdout> { self.child.stdout.take() }
     fn take_stderr(&mut self) -> Option<std::process::ChildStderr> { self.child.stderr.take() }
 

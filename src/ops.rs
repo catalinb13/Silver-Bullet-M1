@@ -969,14 +969,13 @@ mod tests {
         assert!(full.topk_ready(topk));
         assert_eq!(full.cands_from_topk(topk).unwrap(), full.cands(&logits));
         let q: Vec<(usize, f32)> = (0..8).map(|i| (ranked[i * 3].0 as usize, 1.0 / 8.0)).collect();
-        let mut draft = ranked[0].0 as usize;
         let mut pick_full = make();
         let mut pick_top = make();
         let a = pick_full.pick(&logits).unwrap();
         assert_eq!(pick_top.pick_topk(topk).unwrap(), Some(a));
         assert_eq!(pick_full.rng, pick_top.rng);
         for i in 0..32 {
-            draft = ranked[(i * 17) % 40].0 as usize;
+            let draft = ranked[(i * 17) % 40].0 as usize;
             let mut af = make();
             let mut at = make();
             let want = af.accept_dist(&logits, draft, &q).unwrap();

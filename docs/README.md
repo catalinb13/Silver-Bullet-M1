@@ -29,3 +29,10 @@ Raw results of single runs:
 - [datacenter-nvidia-results.md](datacenter-nvidia-results.md): A100, A30, L40S and H100 test runs and benchmarks.
 - [qwen4-long-context-results.md](qwen4-long-context-results.md): community run, Qwen4-35B-A3B tool calls and code from
   64K to 512K context on an RTX 4070 Ti 12 GB.
+
+## NemoChonk (Apple M1 Max / Borealis Vulkan)
+
+- [NEMOCHONK_ARCHITECTURE.md](NEMOCHONK_ARCHITECTURE.md): NemoChonk architecture overview.
+- [NEMOCHONK_STATUS.md](NEMOCHONK_STATUS.md): working optimization log (through Round 54: `56.7-58.1 tok/s` DFlash2 `Q4_B2`).
+- [NEMOCHONK_HANDOFF.md](NEMOCHONK_HANDOFF.md): 180k context handoff, ordering contract, and memory admission rules.
+- `hardware/VP_VULKANINFO_Apple_M1_Max_(G13C_C0)_26_99_99.json`: captured Vulkan device/capability profile.

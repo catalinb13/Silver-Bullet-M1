@@ -1,7 +1,7 @@
 //! GPU-accelerated DFlash2 parallel block-diffusion drafter for NemoChonk (`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`).
 //! Runs directly on NemoChonk's Vulkan device, reusing target `tok_embd` and `out_w` (`output.weight`) with zero duplication.
 //! Supports `no_rope_layers`, per-layer sliding-window bidirectional attention, `GroupedDynamicCausalConv`, and `CandidateSelector`.
-use crate::backend::{Backend, Buf, GpuTensor};
+use crate::backend::{Buf, GpuTensor};
 use crate::deepseek::mat::{Mat, dev::{self, Dev}};
 use crate::gguf::Gguf;
 use crate::ops::Sampler;
