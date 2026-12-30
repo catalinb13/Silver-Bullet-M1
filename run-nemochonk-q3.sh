@@ -9,6 +9,10 @@ export STRATA_PRELOAD=0
 export STRATA_NEMO_FAST=1
 export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
+if [[ -z ${STRATA_VK_PRIORITY+x} ]] && command -v getcap >/dev/null 2>&1 \
+    && getcap "$ROOT/target/release/rustingstrata" 2>/dev/null | grep -q cap_sys_nice; then
+    export STRATA_VK_PRIORITY=high
+fi
 # On UMA an absolute weight budget can exceed available desktop memory.
 # Leave room for cache, draft and working buffers. An omitted context can
 # use the full trained length, so treat it like a long-context request.
@@ -30,12 +34,12 @@ else
     export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.78}"
 fi
 # Default sampling comes from the GGUF (temp=1, top_p=1, min_p=0.005); pass --temp 0 for greedy.
-# DFlash2 Q4_0 draft + block 2 + 65,536-row draft head is the fastest verified config (Round 54):
-#   CODE_G: 56.74 tok/s (screen ON, blur OFF) / 58.11 tok/s (screen OFF); PROSE_G: 49.2 tok/s.
+# DFlash2 Q4_0 draft + block 2 + 65,536-row draft head + Apple no-graph default is the fastest verified config (Round 55):
+#   CODE_G: 58.35 tok/s (screen ON, high priority) / 58.02-58.17 tok/s (default); PROSE_G: 46.94-47.11 tok/s; bench: pp512 431.6-437.3 / tg64 49.0-49.6 tok/s.
 # Overrides:
 #   STRATA_DFLASH_Q6=1 (or Q5=1) for higher-precision draft weights, or STRATA_DFLASH_Q4=0 for raw Q8_0.
 #   STRATA_DFLASH_HEAD_ROWS=131072 for slightly higher prose acceptance (+~0.3 tok/s).
-#   STRATA_VK_PRIORITY=high if granted `sudo setcap cap_sys_nice+ep target/release/rustingstrata`.
+#   STRATA_VK_PRIORITY=medium|low to override the auto-enabled high priority (requires cap_sys_nice+ep).
 if [[ ${1:-} == generate ]]; then
     export STRATA_NEMO_FUSE_VERIFY="${STRATA_NEMO_FUSE_VERIFY:-1}"
     if [[ -n ${STRATA_DFLASH_Q6:-} && ${STRATA_DFLASH_Q6} != 0 ]]; then
