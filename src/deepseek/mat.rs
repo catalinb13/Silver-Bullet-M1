@@ -4097,7 +4097,8 @@ pub(crate) mod dev {
         /// batch cannot fit or the matrices have inconsistent layouts (the caller falls back).
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_moe_chunk_experts_dev(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], layer: usize, x: u64, nt: usize, k: usize,
-            lim: f32, combined_addr: u64, act_exp: u64, down_exp: u64, lat_up: &Mat, rnorm: u64, shared: u64, out: u64, eps: f32) -> Option<()> {
+            lim: f32, combined_addr: u64, act_exp: u64, down_exp: u64, lat_up: &Mat, rnorm: u64, shared: u64, out: u64, eps: f32,
+            overrides: &[Option<&[u8]>]) -> Option<()> {
             use crate::backend::GEMM_BM;
             let p = self.parts.first()?;
             let d = self.part_of(ups.first()?)?;
@@ -4313,7 +4314,8 @@ pub(crate) mod dev {
                         cache.map.insert(key, loc);
                         let ptr = st.slots[loc.0].buf.addr() + (loc.1 * HOST_CELL) as u64;
                         if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
-                        misses.push((loc.0, loc.1, m.data));
+                        let src = overrides.get(side * n + i).and_then(|o| *o).filter(|b| b.len() == m.data.len()).unwrap_or(m.data);
+                        misses.push((loc.0, loc.1, src));
                         cache_misses += 1;
                         // Physical upload traffic only; cache hits transfer nothing.
                         staged_bytes += len;
@@ -4343,7 +4345,8 @@ pub(crate) mod dev {
                             staged_mats += 1; staged_bytes += m.data.len();
                             let ptr = slot.buf.addr() + off as u64;
                             if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
-                            copies.push((m.data, off));
+                            let src = overrides.get(side * n + i).and_then(|o| *o).filter(|b| b.len() == m.data.len()).unwrap_or(m.data);
+                            copies.push((src, off));
                             off += m.data.len().next_multiple_of(64);
                         }
                     }
@@ -4358,7 +4361,8 @@ pub(crate) mod dev {
                         for (side, m) in [(0usize, &ups[i]), (1usize, &downs[i])] {
                             if !staged(m) { continue; }
                             staged_mats += 1; staged_bytes += m.data.len();
-                            p.be.htod(m.data, &dev_slots, off).ok()?;
+                            let src = overrides.get(side * n + i).and_then(|o| *o).filter(|b| b.len() == m.data.len()).unwrap_or(m.data);
+                            p.be.htod(src, &dev_slots, off).ok()?;
                             let ptr = dev_slots.addr() + off as u64;
                             if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
                             off += m.data.len().next_multiple_of(64);

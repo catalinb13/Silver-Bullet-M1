@@ -11,6 +11,7 @@ mod dev;
 pub mod dflash;
 pub mod forward;
 pub mod memory;
+mod stream;
 
 use crate::gguf::Gguf;
 use anyhow::{Context, ensure};

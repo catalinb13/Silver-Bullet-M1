@@ -36,6 +36,51 @@ impl Span {
     pub fn new(file: Arc<File>, offset: u64, len: usize) -> Self { Self { file, offset, len } }
 }
 
+/// Byte range of a whole tensor in a model file, keyed by its host mapping base address.
+#[derive(Clone)]
+pub struct TensorSource {
+    pub base: usize,
+    pub len: usize,
+    pub file: Arc<File>,
+    pub offset: u64,
+}
+
+/// Maps slices of mapped model tensors back to exact file spans. A slice must lie inside one registered tensor.
+#[derive(Default)]
+pub struct StreamSources {
+    tensors: Vec<TensorSource>,
+}
+
+impl StreamSources {
+    pub fn new() -> Self { Self::default() }
+
+    /// Register a whole tensor's host address range and its file offset. Duplicate registrations of the same
+    /// range/file offset are ignored; overlapping different tensors are allowed but the latest base wins by lookup order.
+    pub fn register(&mut self, data: &[u8], file: File, offset: u64) -> Result<()> {
+        anyhow::ensure!(!data.is_empty(), "cannot register an empty stream tensor");
+        let base = data.as_ptr() as usize;
+        self.tensors.retain(|t| !(t.base == base && t.len == data.len() && t.offset == offset));
+        self.tensors.push(TensorSource { base, len: data.len(), file: Arc::new(file), offset });
+        self.tensors.sort_unstable_by_key(|t| t.base);
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool { self.tensors.is_empty() }
+    pub fn len(&self) -> usize { self.tensors.len() }
+
+    /// Exact file span for any slice inside a registered tensor.
+    pub fn spans_for(&self, data: &[u8]) -> Option<Vec<Span>> {
+        if data.is_empty() { return None; }
+        let p = data.as_ptr() as usize;
+        let end = p.checked_add(data.len())?;
+        let idx = self.tensors.partition_point(|t| t.base <= p).checked_sub(1)?;
+        let t = &self.tensors[idx];
+        let t_end = t.base.checked_add(t.len)?;
+        if p < t.base || end > t_end { return None; }
+        Some(vec![Span::new(Arc::clone(&t.file), t.offset.checked_add((p - t.base) as u64)?, data.len())])
+    }
+}
+
 /// A slab buffer. Workers fill it before the cache publishes it ready; callers only read it through an `Arc` returned
 /// after publication. The cache reuses a slab only after its `Arc` strong count is one, so a caller's reference keeps
 /// the bytes valid until it drops it.
@@ -327,6 +372,12 @@ impl StreamCache {
         got
     }
 
+    /// Whether a read for `key` is queued or loading.
+    pub fn is_inflight(&self, key: u64) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        st.entries.get(&key).is_some_and(|e| matches!(e.state, EntryState::Queued | EntryState::Loading))
+    }
+
     /// Wait for `key` to become ready and return it. Returns an error if the read failed, or if the entry was never
     /// requested or was evicted before it became ready.
     pub fn wait(&self, key: u64) -> Result<Arc<Slab>> {
@@ -571,6 +622,28 @@ mod tests {
         cache.prefetch(2, 0, vec![span(&file, 0, 64)]).unwrap();
         assert_eq!(cache.wait(2).unwrap().bytes()[..64], _bytes[..64]);
         drop(cache);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn maps_tensor_slices_to_exact_spans() {
+        let (file, bytes, path) = fixture(4096);
+        let mut sources = StreamSources::new();
+        sources.register(&bytes, std::fs::File::open(&path).unwrap(), 0).unwrap();
+        assert_eq!(sources.len(), 1);
+        let slice = &bytes[200..450];
+        let spans = sources.spans_for(slice).unwrap();
+        assert_eq!((spans[0].offset, spans[0].len), (200, 250));
+        let cache = StreamCache::with_threads(MIN_CLASS, 1);
+        cache.prefetch(slice.as_ptr() as u64, 0, spans).unwrap();
+        let slab = cache.wait(slice.as_ptr() as u64).unwrap();
+        assert_eq!(&slab.bytes()[..250], slice);
+        assert!(sources.spans_for(&bytes[..0]).is_none());
+        let mut unknown = [0u8; 8];
+        assert!(sources.spans_for(&unknown).is_none());
+        unknown[0] = 1;
+        drop(cache);
+        let _ = file;
         std::fs::remove_file(path).ok();
     }
 

@@ -7,6 +7,7 @@
 //! are f32 values rounded to f16, like llama.cpp's f16 cache.
 use super::{HOUSEHOLDER, NemoConfig, RELU_CLAMP};
 use super::memory;
+use super::stream;
 use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
@@ -408,6 +409,9 @@ pub struct NemoModel<'a> {
     /// How often the prompt's chunks used each expert (`[layer][expert]`), in tokens, and the tokens counted; older
     /// chunks count half (`reseed_experts`).
     uses: std::sync::Mutex<(Vec<f32>, f32)>,
+    /// Optional direct-read slab stream for staged routed experts (`STRATA_NEMO_STREAM=1` enables it; opt-in until it
+    /// beats the mapped-file path on cold storage).
+    stream: Option<stream::NemoStream>,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -1114,6 +1118,12 @@ fn import_spilled_experts(
 
 impl Drop for NemoModel<'_> {
     fn drop(&mut self) {
+        if std::env::var_os("STRATA_NEMO_STREAM_TRACE").is_some()
+            && let Some(s) = &self.stream {
+            let st = s.stats();
+            eprintln!("NEMO_STREAM sources={} entries={} hits={} requests={} bytes_read={} evictions={} refused={} errors={} wait_ns={} resident={} inflight={}",
+                s.source_count(), st.entries, st.ready_hits, st.requests, st.bytes_read, st.evictions, st.refused, st.read_errors, st.wait_ns, st.resident_bytes, st.inflight_bytes);
+        }
         if let Some(d) = crate::deepseek::mat::dev::get() {
             let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
             // 1. Host-pointer-keyed staging cells must not survive into a later model that may
@@ -1342,6 +1352,7 @@ impl<'a> NemoModel<'a> {
             rows: vec![],
             mtp_vsnap: None,
             uses: Default::default(),
+            stream: None,
             _repacked: packs.boxes,
             _host_imports: Vec::new(),
             _host_maps: Vec::new(),
@@ -1445,8 +1456,36 @@ impl<'a> NemoModel<'a> {
             }
             drop(dev);
         }
+        model.init_stream(g);
         repack_guard.keep = true;
         Ok(model)
+    }
+
+    /// Register routed-expert tensor file spans for the direct-read stream pool. Only tensors whose mapped bytes
+    /// still match the GGUF tensor type/length are registered; repacked or truncated matrices keep the mmap fallback.
+    fn init_stream(&mut self, g: &Gguf) {
+        if std::env::var("STRATA_NEMO_STREAM").as_deref() != Ok("1") { return; }
+        let mb = std::env::var("STRATA_NEMO_STREAM_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512);
+        if mb == 0 { return; }
+        let mut s = stream::NemoStream::new(mb.saturating_mul(1 << 20));
+        for il in 0..self.layers.len() {
+            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layers[il].ffn else { continue };
+            for (name, m) in [
+                (format!("blk.{il}.ffn_up_exps.weight"), up_exps),
+                (format!("blk.{il}.ffn_down_exps.weight"), down_exps),
+            ] {
+                let Ok((file, off, len)) = g.tensor_file_span(&name) else { continue };
+                let file_ty = g.tensors.get(&name).and_then(|t| crate::quant::GgmlType::from_u32(t.ty).ok());
+                if file_ty != Some(m.ty) || len != m.data.len() { continue; }
+                if let Err(e) = s.register(m.data, file, off) {
+                    crate::detail!("nemochonk: expert stream register {name} skipped: {e}");
+                }
+            }
+        }
+        if s.source_count() > 0 {
+            crate::say!("nemochonk: expert stream pool {} MiB, {} tensors registered", mb, s.source_count());
+            self.stream = Some(s);
+        }
     }
 
     pub fn reset(&mut self) {
@@ -2498,7 +2537,6 @@ impl<'a> NemoModel<'a> {
             let (mut ups, mut downs, mut pairs) = (Vec::with_capacity(by_e.len()), Vec::with_capacity(by_e.len()), Vec::with_capacity(by_e.len()));
             let resident = |m: &Mat| m.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
             let stage_dev = std::env::var_os("STRATA_NEMO_NO_DEV_STAGE").is_none();
-            let mut misses = Vec::new();
             let (up_bulk, dn_bulk) = (d.nemo_bulk_has(up_exps.data.as_ptr() as usize), d.nemo_bulk_has(down_exps.data.as_ptr() as usize));
             let up_group = (up_exps.data.as_ptr() as usize, up_exps.data.len());
             let dn_group = (down_exps.data.as_ptr() as usize, down_exps.data.len());
@@ -2510,29 +2548,49 @@ impl<'a> NemoModel<'a> {
                 let (up_res, dn_res) = (resident(&up), resident(&dn));
                 if !up_res || !dn_res {
                     if !stage_dev { return false; }
-                    if !up_res { if !up_bulk { misses.push((e, true)); } up = up.staged(); }
-                    if !dn_res { if !dn_bulk { misses.push((e, false)); } dn = dn.staged(); }
+                    if !up_res { if !up_bulk { /* stream/madvise below */ } up = up.staged(); }
+                    if !dn_res { if !dn_bulk { /* stream/madvise below */ } dn = dn.staged(); }
                 }
                 ups.push(up);
                 downs.push(dn);
                 pairs.push(std::mem::take(uses));
-            }
-            // Queue readahead only for missing/staged experts so bulk-resident layers skip thousands of madvise syscalls.
-            if !misses.is_empty() {
-                let sz_up = up_exps.rows / cfg.n_expert * up_exps.ty.row_bytes(up_exps.cols as u64);
-                let sz_dn = down_exps.rows / cfg.n_expert * down_exps.ty.row_bytes(down_exps.cols as u64);
-                for (e, is_up) in misses {
-                    if is_up { crate::weights::will_need(up_exps.data[e * sz_up..].as_ptr() as usize, sz_up); }
-                    else { crate::weights::will_need(down_exps.data[e * sz_dn..].as_ptr() as usize, sz_dn); }
-                }
             }
             (ups, downs, pairs, *lat_up)
         };
         if ups.is_empty() { return false; }
         let nd = self.ndev.as_ref().unwrap();
         let Some(rnorm) = nd.layers[il].ffn.as_ref().and_then(|f| f.rnorm.as_ref()).map(|b| b.addr()) else { return false };
-        d.nemo_moe_chunk_experts_dev(&ups, &downs, &pairs, il, latent, nt, k, RELU_CLAMP, bufs[0], bufs[1], bufs[2],
-            &lat_up_m, rnorm, shared, upd_dev, cfg.eps).is_some()
+        let n = ups.len();
+        let staged = |m: &Mat| m.gpu == Some(crate::deepseek::mat::dev::STAGED);
+        if let Some(s) = self.stream.as_ref() {
+            s.pin_layer(il);
+            // Queue all staged reads first so the reader pool overlaps them, then wait/fetch ready slabs.
+            for m in ups.iter().chain(downs.iter()) {
+                if !staged(m) { continue; }
+                match s.prefetch_mat(m, il) {
+                    Some(crate::expert_stream::Request::Queued | crate::expert_stream::Request::AlreadyQueued | crate::expert_stream::Request::Ready) => {}
+                    _ => crate::weights::will_need(m.data.as_ptr() as usize, m.data.len()),
+                }
+            }
+            let mut slabs: Vec<Option<std::sync::Arc<crate::expert_stream::Slab>>> = vec![None; 2 * n];
+            for (idx, m) in ups.iter().chain(downs.iter()).enumerate() {
+                if staged(m) { slabs[idx] = s.slab_for_mat(m); }
+            }
+            let overrides: Vec<Option<&[u8]>> = (0..2 * n).map(|idx| {
+                let m = if idx < n { &ups[idx] } else { &downs[idx - n] };
+                slabs[idx].as_ref().filter(|s| s.bytes().len() >= m.data.len()).map(|s| &s.bytes()[..m.data.len()])
+            }).collect();
+            let res = d.nemo_moe_chunk_experts_dev(&ups, &downs, &pairs, il, latent, nt, k, RELU_CLAMP, bufs[0], bufs[1], bufs[2],
+                &lat_up_m, rnorm, shared, upd_dev, cfg.eps, &overrides).is_some();
+            s.unpin_layer(il);
+            res
+        } else {
+            for m in ups.iter().chain(downs.iter()) {
+                if staged(m) { crate::weights::will_need(m.data.as_ptr() as usize, m.data.len()); }
+            }
+            d.nemo_moe_chunk_experts_dev(&ups, &downs, &pairs, il, latent, nt, k, RELU_CLAMP, bufs[0], bufs[1], bufs[2],
+                &lat_up_m, rnorm, shared, upd_dev, cfg.eps, &[]).is_some()
+        }
     }
 
     /// Prompt chunk with the hyper-connection streams resident on the device. Recurrent layers run fully on the device
