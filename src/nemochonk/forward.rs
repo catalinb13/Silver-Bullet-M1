@@ -414,6 +414,10 @@ pub struct NemoModel<'a> {
     stream: Option<stream::NemoStream>,
     /// Per-expert decode use counts for adapting the bounded hot-expert cache (`STRATA_NEMO_HOT_MB`).
     hot_uses: std::sync::Mutex<(Vec<f32>, f32)>,
+    /// Previous decode token's routed expert ids per layer, used to prefetch staged experts asynchronously.
+    last_routes: std::sync::Mutex<Vec<Vec<usize>>>,
+    /// Background page-cache prefetch thread for predicted staged experts.
+    prefetch: Option<crate::weights::Prefetch>,
     /// The hot-expert cache was seeded from the first prompt; later prompts only refresh its use counts.
     hot_seeded: std::sync::atomic::AtomicBool,
     hot_enabled: bool,
@@ -1368,6 +1372,8 @@ impl<'a> NemoModel<'a> {
             uses: Default::default(),
             stream: None,
             hot_uses: Default::default(),
+            last_routes: Default::default(),
+            prefetch: None,
             hot_seeded: Default::default(),
             hot_enabled: std::env::var("STRATA_NEMO_HOT_MB").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|v| v > 0),
             hot_mb: std::env::var("STRATA_NEMO_HOT_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0),
@@ -1478,10 +1484,107 @@ impl<'a> NemoModel<'a> {
                 crate::say!("nemochonk: {} MoE layers lack mapped/bulk coverage; runtime per-expert cache fill disabled (bounded staging/CPU for missing layers)", missing_bulk);
             }
             drop(dev);
+            if missing_bulk > 0 {
+                model.warm_staged_pages();
+                if std::env::var("STRATA_NEMO_PREFETCH").as_deref() != Ok("0") {
+                    model.prefetch = Some(crate::weights::Prefetch::start());
+                }
+            }
         }
         model.init_stream(g);
         repack_guard.keep = true;
         Ok(model)
+    }
+
+    /// Force the expert tensors of staged layers into the OS page cache before decode. The pages stay reclaimable
+    /// (this is not pinned device/host memory); it only removes first-use random page faults during decode.
+    /// `STRATA_NEMO_WARM=0` disables it; `STRATA_NEMO_WARM_THREADS` sets the parallel touch width.
+    fn warm_staged_pages(&self) {
+        if std::env::var("STRATA_NEMO_WARM").as_deref() == Ok("0") { return; }
+        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let ranges: Vec<(usize, usize)> = {
+            let dev = d.lock().unwrap();
+            let mut ranges = Vec::new();
+            for l in &self.layers {
+                let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &l.ffn else { continue };
+                let up_ptr = up_exps.data.as_ptr() as usize;
+                let down_ptr = down_exps.data.as_ptr() as usize;
+                if dev.nemo_bulk_has(up_ptr) && dev.nemo_bulk_has(down_ptr) { continue; }
+                if !dev.nemo_bulk_has(up_ptr) { ranges.push((up_ptr, up_exps.data.len())); }
+                if !dev.nemo_bulk_has(down_ptr) { ranges.push((down_ptr, down_exps.data.len())); }
+            }
+            ranges
+        };
+        if ranges.is_empty() { return; }
+        let t0 = std::time::Instant::now();
+        let bytes: usize = ranges.iter().map(|&(_, n)| n).sum();
+        let threads = std::env::var("STRATA_NEMO_WARM_THREADS").ok().and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)).clamp(1, 16);
+        // Queue kernel readahead first, then touch every page in parallel so all bytes are resident before decode.
+        for &(p, n) in &ranges { crate::weights::will_need(p, n); }
+        let seg = 2usize << 20;
+        let segs: Vec<(usize, usize)> = ranges.iter().flat_map(|&(p, n)| {
+            let mut out = Vec::new();
+            let mut off = 0usize;
+            while off < n {
+                let l = (n - off).min(seg);
+                out.push((p + off, l));
+                off += l;
+            }
+            out
+        }).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= segs.len() { break; }
+                let (p, n) = segs[i];
+                let base = p as *const u8;
+                let mut off = 0usize;
+                let mut acc = 0u64;
+                while off < n {
+                    // The mapping stays alive for the whole call; volatile read faults the page in.
+                    acc = acc.wrapping_add(unsafe { std::ptr::read_volatile(base.add(off)) } as u64);
+                    off += 4096;
+                }
+                std::hint::black_box(acc);
+            });
+        });
+        crate::say!("nemochonk: warmed {} MiB staged expert pages into page cache in {:.1} s",
+            bytes >> 20, t0.elapsed().as_secs_f64());
+    }
+
+    /// Asynchronously prefetch the previous token's routed experts for staged layers that are not VRAM-resident.
+    fn prefetch_predicted(&self) {
+        let Some(pf) = &self.prefetch else { return };
+        let routes = self.last_routes.lock().unwrap();
+        let Some(dev) = crate::deepseek::mat::dev::get() else { return };
+        let ne = self.cfg.n_expert;
+        let ranges: Vec<(usize, usize)> = {
+            let d = dev.lock().unwrap();
+            let mut ranges = Vec::new();
+            for (il, ids) in routes.iter().enumerate() {
+                if ids.is_empty() { continue; }
+                let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = self.layers.get(il).and_then(|l| l.ffn.as_ref()) else { continue };
+                for &e in ids {
+                    let u = up_exps.expert_host(e, ne);
+                    if !d.resident(u.data) { ranges.push((u.data.as_ptr() as usize, u.data.len())); }
+                    let m = down_exps.expert_host(e, ne);
+                    if !d.resident(m.data) { ranges.push((m.data.as_ptr() as usize, m.data.len())); }
+                }
+            }
+            ranges
+        };
+        if !ranges.is_empty() { pf.send(ranges); }
+    }
+
+    fn record_route(&self, il: usize, sel: &[(usize, f32)]) {
+        if self.prefetch.is_none() { return; }
+        let len = self.layers.len() + self.mtp.is_some() as usize;
+        let mut routes = self.last_routes.lock().unwrap();
+        if routes.len() != len { routes.resize_with(len, Vec::new); }
+        routes[il].clear();
+        routes[il].extend(sel.iter().map(|&(e, _)| e));
     }
 
     /// Register routed-expert tensor file spans for the direct-read stream pool. Only tensors whose mapped bytes
@@ -1522,6 +1625,7 @@ impl<'a> NemoModel<'a> {
         self.rows.clear();
         *self.uses.lock().unwrap() = Default::default();
         *self.hot_uses.lock().unwrap() = Default::default();
+        self.last_routes.lock().unwrap().iter_mut().for_each(|r| r.clear());
     }
 
     /// True when the attention K/V/index caches live on the device and support zero-copy prefix rollback.
@@ -3364,6 +3468,7 @@ impl<'a> NemoModel<'a> {
         enum Fin { Host(Vec<f32>, Option<Vec<f32>>), Dev(u64, u64, u64), DenseDev(u64) }
         let cfg = &self.cfg;
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
+        self.prefetch_predicted();
         let mut emb = vec![0f32; cfg.n_embd];
         self.embed_tok(tok, &mut emb);
         let nd = self.ndev.as_ref().unwrap();
@@ -3497,6 +3602,7 @@ impl<'a> NemoModel<'a> {
                         }
                         for x in &mut w { *x *= cfg.weights_scale; }
                         let sel: Vec<(usize, f32)> = idx.into_iter().zip(w).collect();
+                        self.record_route(il, &sel);
                         for &(e, _) in &sel {
                             up_exps.prefetch_expert_whole(e, cfg.n_expert);
                             down_exps.prefetch_expert_whole(e, cfg.n_expert);
