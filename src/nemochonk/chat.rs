@@ -89,16 +89,29 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
 }
 
 /// The calls of a reply, one `name[ARGS]{json}` body each (the text after each `[TOOL_CALLS]` token): (name,
-/// arguments) each. None when a body has no `[ARGS]`, names a tool outside `tools` (all names allowed when empty), or
-/// its arguments are not a JSON object; only the first call when `parallel` is false.
+/// arguments) each. Drops malformed bodies (no `[ARGS]`, names a tool outside `tools`, or arguments not a JSON object)
+/// while keeping valid sibling calls in a parallel batch, and logs any skipped body; returns None only when no valid
+/// call remains. Only the first call is considered when `parallel` is false.
 pub fn parse_calls(bodies: &[String], tools: &[Json], parallel: bool) -> Option<Vec<(String, String)>> {
     let known = |n: &str| tools.is_empty() || tools.iter().any(|t| t.get("function").get("name").as_str() == Some(n));
-    let calls: Option<Vec<_>> = bodies.iter().take(if parallel { usize::MAX } else { 1 }).map(|b| {
-        let (name, args) = b.split_once(ARGS)?;
+    let snip = |s: &str| -> String { s.chars().take(120).collect() };
+    let calls: Vec<_> = bodies.iter().take(if parallel { usize::MAX } else { 1 }).filter_map(|b| {
+        let Some((name, args)) = b.split_once(ARGS) else {
+            crate::say!("nemochonk tool_calls: skipped malformed call without [ARGS]: {:?}", snip(b));
+            return None;
+        };
         let (name, args) = (name.trim(), args.trim());
-        (known(name) && serde_json::from_str::<serde_json::Value>(args).is_ok_and(|v| v.is_object())).then(|| (name.to_string(), args.to_string()))
+        if !known(name) {
+            crate::say!("nemochonk tool_calls: skipped unknown tool {name:?}");
+            return None;
+        }
+        if !serde_json::from_str::<serde_json::Value>(args).is_ok_and(|v| v.is_object()) {
+            crate::say!("nemochonk tool_calls: skipped {name:?} with invalid JSON object args: {:?}", snip(args));
+            return None;
+        }
+        Some((name.to_string(), args.to_string()))
     }).collect();
-    calls.filter(|c| !c.is_empty())
+    (!calls.is_empty()).then_some(calls)
 }
 
 /// A message's text as the template sees it: its text parts joined without a separator, else its content.
@@ -156,15 +169,19 @@ impl Parts {
 
 /// What `decode` forces on top of sampling: the thinking budget (`[/THINK]` after `budget` reasoning tokens, 0: no
 /// limit), a tool call for `tool_choice` "required" or a named function (`[TOOL_CALLS]`, for a named one also its name
-/// and `[ARGS]`, right after the think block or at once without one, EOS held off until then, and the first call's
-/// arguments held to a JSON object, the function's parameter schema when named), and no tool call for "none"
-/// (`[TOOL_CALLS]` banned).
+/// and `[ARGS]`, right after the think block or at once without one, EOS held off until then), JSON-object grammar
+/// enforcement on **all** tool-call arguments (including `auto` and parallel calls, function schema for a named forced
+/// call), and no tool call for "none" (`[TOOL_CALLS]` banned).
 #[derive(Default)]
 pub struct Steer {
     budget: usize,
     think_n: usize,
     call: Option<Vec<u32>>,
     args: Option<crate::grammar::Constraint>,
+    json_obj_g: Option<std::sync::Arc<crate::grammar::Grammar>>,
+    calls_id: Option<u32>,
+    parallel: bool,
+    in_call_args: bool,
     ban: Option<u32>,
     queue: std::collections::VecDeque<u32>,
     /// [THINK], [/THINK], [ARGS]
@@ -184,8 +201,18 @@ impl Steer {
     pub fn for_request(tok: &Tokenizer, q: &crate::serve::ChatRequest, budget: usize) -> Result<Self> {
         let mut s = Steer::new(tok, q.thinking_budget.unwrap_or(budget));
         let calls = tok.token_id(CALLS);
-        if !q.tool_calls || q.tools.is_empty() { s.ban = calls; }
-        if !q.tool_calls || !q.tool_required || q.tools.is_empty() { return Ok(s); }
+        s.calls_id = calls;
+        s.parallel = q.parallel_tool_calls;
+        if !q.tool_calls || q.tools.is_empty() {
+            s.ban = calls;
+            return Ok(s);
+        }
+        // Constrain all tool-call JSON arguments (even under tool_choice="auto") so sampling typos
+        // like missing quotes cannot break JSON parsing and leak raw [TOOL_CALLS] into content.
+        let json_g = crate::grammar::response_format(&serde_json::from_str(r#"{"type": "json_object"}"#)?)?
+            .context("tool arguments json_object grammar")?;
+        s.json_obj_g = Some(std::sync::Arc::new(json_g));
+        if !q.tool_required { return Ok(s); }
         let mut call: Vec<u32> = calls.into_iter().collect();
         let mut schema = None;
         if let Some(name) = &q.tool_name {
@@ -195,21 +222,28 @@ impl Steer {
             call.extend(s.ids[2]);
             schema = Some(dump(f.get("parameters"))).filter(|p| p.contains("\"properties\""));
         }
-        let rf = match schema {
-            Some(p) => format!(r#"{{"type": "json_schema", "json_schema": {{"schema": {p}}}}}"#),
-            None => r#"{"type": "json_object"}"#.into(),
+        let g = match schema {
+            Some(p) => {
+                let rf = format!(r#"{{"type": "json_schema", "json_schema": {{"schema": {p}}}}}"#);
+                std::sync::Arc::new(crate::grammar::response_format(&serde_json::from_str(&rf)?)?.context("tool arguments grammar")?)
+            }
+            None => s.json_obj_g.as_ref().unwrap().clone(),
         };
-        let g = crate::grammar::response_format(&serde_json::from_str(&rf)?)?.context("tool arguments grammar")?;
-        s.args = crate::grammar::Constraint::of(&[], Some(std::sync::Arc::new(g)), tok)?;
+        let mut c = crate::grammar::Constraint::of(&[], Some(g), tok)?;
+        if let Some(ref mut lim) = c && s.parallel && let Some(cid) = s.calls_id {
+            lim.eos.push(cid);
+        }
+        s.args = c;
         s.call = Some(call);
         Ok(s)
     }
 
     /// Whether `steer` needs exact single-token stepping at this point (forced tool call, queued forced
-    /// tokens, or thinking budget reached within `margin` tokens).
+    /// tokens, grammar-constrained tool-call region, or thinking budget reached within `margin` tokens).
     fn needs_plain(&self, part: Part, margin: usize) -> bool {
         self.call.is_some()
             || !self.queue.is_empty()
+            || (self.json_obj_g.is_some() && part == Part::Call)
             || (self.budget > 0 && part == Part::Think && self.think_n.saturating_add(margin) >= self.budget)
     }
 
@@ -227,14 +261,30 @@ impl Steer {
     }
 
     /// Token `t` moved the reply from part `was` to `now`.
-    fn took(&mut self, t: u32, was: Part, now: Part, smp: &mut Sampler) {
+    fn took(&mut self, t: u32, was: Part, now: Part, smp: &mut Sampler, tok: &Tokenizer) {
         if was == Part::Think && now == Part::Think { self.think_n += 1; }
         if was == Part::Think && now == Part::Text && let Some(c) = self.call.take() { self.queue.extend(c); }
         // the forced call's [TOOL_CALLS] opened the reply or ended the reasoning: its name and [ARGS] follow
         if was != Part::Call && now == Part::Call && let Some(c) = self.call.take() { self.queue.extend(c.into_iter().skip(1)); }
         // the model calls by itself
         if now == Part::Call { self.call = None; }
-        if now == Part::Call && Some(t) == self.ids[2] && let Some(a) = self.args.take() { smp.limit = Some(a); }
+        // Starting a new call (first or parallel follow-up): clear any prior argument grammar so the tool name is free.
+        if now == Part::Call && Some(t) == self.calls_id {
+            self.in_call_args = false;
+            smp.limit = None;
+        }
+        if now == Part::Call && Some(t) == self.ids[2] && !self.in_call_args {
+            self.in_call_args = true;
+            if let Some(a) = self.args.take() {
+                smp.limit = Some(a);
+            } else if let Some(g) = self.json_obj_g.as_ref() {
+                let mut c = crate::grammar::Constraint::of(&[], Some(g.clone()), tok).ok().flatten();
+                if let Some(ref mut lim) = c && self.parallel && let Some(cid) = self.calls_id {
+                    lim.eos.push(cid);
+                }
+                smp.limit = c;
+            }
+        }
     }
 }
 
@@ -270,7 +320,7 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
         crate::term::decoded(1);
         let was = parts.part;
         if !parts.push(tok, next, &mut piece) { return (out, false); }
-        steer.took(next, was, parts.part, smp);
+        steer.took(next, was, parts.part, smp, tok);
         if i + 1 < n { logits = m.step(next); }
     }
     (out, false)
@@ -410,7 +460,7 @@ fn spec_decode(
         crate::term::decoded(1);
         let was = parts.part;
         if !parts.push(tok, next, &mut piece) { stop_by_piece = true; break; }
-        steer.took(next, was, parts.part, smp);
+        steer.took(next, was, parts.part, smp, tok);
         i += 1;
         if i >= n { break; }
 
@@ -451,9 +501,11 @@ fn spec_decode(
         };
         t_draft += t0.elapsed().as_secs_f64();
 
-        // If tool_choice="none" banned a token that the drafter proposed, drop into exact steered single-token step
-        // for this round so the banned token is strictly masked out of the target distribution.
-        if let Some(ban) = steer.ban && draft.contains(&ban) {
+        // If tool_choice="none" banned a token that the drafter proposed, or if the drafter jumped into
+        // tool-call arguments ([ARGS]) before grammar masking is attached, drop into exact single-token step.
+        if steer.ban.is_some_and(|ban| draft.contains(&ban))
+            || (steer.json_obj_g.is_some() && steer.ids[2].is_some_and(|a| draft.contains(&a)))
+        {
             logits = m.step(next);
             plain_steps += 1;
             next = match steer.next(i, parts.part, &mut logits) {
@@ -713,7 +765,7 @@ fn spec_decode(
             crate::term::decoded(1);
             let was = parts.part;
             if !parts.push(tok, dt, &mut piece) { stopped = true; break; }
-            steer.took(dt, was, parts.part, smp);
+            steer.took(dt, was, parts.part, smp, tok);
             i += 1;
         }
         if eof || stopped { break; }
@@ -2577,6 +2629,65 @@ mod tests {
         assert_eq!(parse_calls(&b(&["[ARGS]{}"]), &tools, true), None);
         assert_eq!(parse_calls(&b(&["get_weather{}"]), &tools, true), None);
         assert_eq!(parse_calls(&[], &tools, true), None);
+        // Partial batch recovery: one malformed JSON call (missing quote, real Vibe leak) must NOT discard valid siblings.
+        let leak_tools = self::tools(r#"[{"type":"function","function":{"name":"bash","parameters":{}}},{"type":"function","function":{"name":"read_file","parameters":{}}}]"#);
+        let got = parse_calls(&b(&[
+            r#"bash[ARGS]{"command": "cat Cargo.toml",timeout_seconds": 10}"#,
+            r#"bash[ARGS]{"command": "ls src/", "timeout_seconds": 10}"#,
+            r#"read_file[ARGS]{"path": "README.md"}"#,
+        ]), &leak_tools, true);
+        assert_eq!(got, Some(vec![
+            ("bash".into(), r#"{"command": "ls src/", "timeout_seconds": 10}"#.into()),
+            ("read_file".into(), r#"{"path": "README.md"}"#.into()),
+        ]));
+    }
+
+    #[test]
+    fn auto_tool_calls_attach_and_reset_json_grammar() {
+        let tok = tekken();
+        let calls = tok.token_id(CALLS).unwrap();
+        let args = tok.token_id(ARGS).unwrap();
+        let name = tok.encode("get_weather").unwrap();
+        let req = |extra: &str| crate::serve::chat_request(
+            format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{}}}}}}]{extra}}}"#).as_bytes()
+        ).unwrap();
+
+        // parallel=true: [ARGS] attaches json_object grammar allowing [TOOL_CALLS] after closing },
+        // and a second [TOOL_CALLS] clears the limit so the next call name is free.
+        let mut st = Steer::for_request(&tok, &req(""), 0).unwrap();
+        let mut smp = Sampler::greedy();
+        let mut parts = Parts::new(&tok);
+        let feed = |t: u32, parts: &mut Parts, st: &mut Steer, smp: &mut Sampler| {
+            let was = parts.part;
+            parts.push(&tok, t, &mut |_, _| true);
+            st.took(t, was, parts.part, smp, &tok);
+        };
+        feed(calls, &mut parts, &mut st, &mut smp);
+        assert!(smp.limit.is_none());
+        assert!(st.needs_plain(parts.part, 2));
+        for &t in &name { feed(t, &mut parts, &mut st, &mut smp); }
+        assert!(smp.limit.is_none());
+        feed(args, &mut parts, &mut st, &mut smp);
+        let lim = smp.limit.as_ref().expect("auto tool call must attach json_object grammar at [ARGS]");
+        assert!(lim.eos.contains(&calls), "parallel=true must allow [TOOL_CALLS] after JSON closes");
+        assert!(!lim.allows(calls), "must not allow [TOOL_CALLS] before JSON object closes");
+        // After feeding a complete JSON object `{}`, both EOS and [TOOL_CALLS] become allowed.
+        for &t in &tok.encode("{}").unwrap() { smp.limit.as_mut().unwrap().accept(t); }
+        assert!(smp.limit.as_ref().unwrap().allows(calls), "must allow [TOOL_CALLS] once JSON object closes");
+        // Second [TOOL_CALLS] clears the limit and re-arms [ARGS].
+        feed(calls, &mut parts, &mut st, &mut smp);
+        assert!(smp.limit.is_none());
+        assert!(!st.in_call_args);
+
+        // parallel=false: [TOOL_CALLS] must NOT be added to constraint eos.
+        let mut st2 = Steer::for_request(&tok, &req(r#","parallel_tool_calls":false"#), 0).unwrap();
+        let mut smp2 = Sampler::greedy();
+        let mut parts2 = Parts::new(&tok);
+        feed(calls, &mut parts2, &mut st2, &mut smp2);
+        for &t in &name { feed(t, &mut parts2, &mut st2, &mut smp2); }
+        feed(args, &mut parts2, &mut st2, &mut smp2);
+        let lim2 = smp2.limit.as_ref().unwrap();
+        assert!(!lim2.eos.contains(&calls), "parallel=false must not allow second [TOOL_CALLS]");
     }
 
     /// `decode`'s forcing without a model: the "model" prefers `script[i]` at step i (logit 10, the rest 0).
@@ -2594,7 +2705,7 @@ mod tests {
             out.push(t);
             let was = parts.part;
             parts.push(tok, t, &mut |_, _| true);
-            steer.took(t, was, parts.part, smp);
+            steer.took(t, was, parts.part, smp, tok);
         }
         out
     }
