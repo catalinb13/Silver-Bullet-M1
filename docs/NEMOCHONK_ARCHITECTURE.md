@@ -134,7 +134,7 @@ two commands use known text. The last uses the original short prompt.
 Replay exits without generating. Run each trace in a separate process.
 
 ```bash
-draft=../nemochonk-aurora/runtime/dflash2-nemochonk/model-dflash-q8_0.gguf
+draft=../nemochonk-aurora/runtime-nocow/dflash2-nemochonk/model-dflash-q8_0.gguf
 args=(generate --gpu --backend vulkan --temp 0 --ctx 2048 --chunk 512 --threads 7 --vram-margin 0)
 passage="$(cat passage.txt)"
 STRATA_NEMO_ROUTE_TRACE=1 ./run-nemochonk-q3.sh "${args[@]}" --prompt "$passage" -n 1 2>routes.log
