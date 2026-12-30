@@ -10,7 +10,17 @@ export STRATA_PRELOAD=0
 export STRATA_NEMO_FAST=1
 export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
-if [[ -z ${STRATA_VK_PRIORITY+x} ]] && command -v getcap >/dev/null 2>&1 \
+# Keep CAP_SYS_NICE independent of rebuilt target binaries: prefer the
+# one-time-installed capability wrapper, then fall back to a capped BIN.
+CAP_WRAPPER="${NEMO_CAP_WRAPPER:-$HOME/.local/bin/rustingstrata-cap}"
+RUN_BIN=("$BIN")
+if [[ -x "$CAP_WRAPPER" ]] && command -v getcap >/dev/null 2>&1 \
+    && getcap "$CAP_WRAPPER" 2>/dev/null | grep -q cap_sys_nice; then
+    RUN_BIN=("$CAP_WRAPPER" "$BIN")
+    if [[ -z ${STRATA_VK_PRIORITY+x} ]]; then
+        export STRATA_VK_PRIORITY=high
+    fi
+elif [[ -z ${STRATA_VK_PRIORITY+x} ]] && command -v getcap >/dev/null 2>&1 \
     && getcap "$BIN" 2>/dev/null | grep -q cap_sys_nice; then
     export STRATA_VK_PRIORITY=high
 fi
@@ -86,6 +96,6 @@ for a in "$@"; do case "$a" in --model|--model=*) has_model=1;; esac; done
 if [ "$#" -ge 1 ] && [ "${1#-}" = "$1" ]; then
     sub="$1"; shift
     if (( ! has_model )); then extra_args+=(--model "$MODEL"); fi
-    exec taskset -c 2-9 "$BIN" "$sub" "${extra_args[@]}" "$@"
+    exec taskset -c 2-9 "${RUN_BIN[@]}" "$sub" "${extra_args[@]}" "$@"
 fi
-exec taskset -c 2-9 "$BIN" "${extra_args[@]}" "$@"
+exec taskset -c 2-9 "${RUN_BIN[@]}" "${extra_args[@]}" "$@"

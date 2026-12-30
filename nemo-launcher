@@ -35,6 +35,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent
 RUN_SCRIPT = ROOT / "run-nemochonk-q3.sh"
 BIN_PATH = Path(os.environ.get("NEMO_BIN", ROOT / "target" / "release" / "rustingstrata")).resolve()
+CAP_WRAPPER_PATH = Path(os.environ.get("NEMO_CAP_WRAPPER", Path.home() / ".local" / "bin" / "rustingstrata-cap")).resolve()
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "rustingstrata"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 PID_FILE = STATE_DIR / "nemo.pid"
@@ -119,13 +120,18 @@ def read_pid() -> int | None:
 
 def has_cap_sys_nice() -> bool:
     getcap = shutil.which("getcap")
-    if not getcap or not BIN_PATH.exists():
+    if not getcap:
         return False
-    try:
-        r = subprocess.run([getcap, str(BIN_PATH)], capture_output=True, text=True, timeout=2)
-        return "cap_sys_nice" in r.stdout
-    except Exception:
-        return False
+    for path in (CAP_WRAPPER_PATH, BIN_PATH):
+        if not path.exists():
+            continue
+        try:
+            r = subprocess.run([getcap, str(path)], capture_output=True, text=True, timeout=2)
+            if "cap_sys_nice" in r.stdout:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def http_get_json(url: str, timeout: float = 0.6) -> tuple[int, dict[str, Any] | None]:
