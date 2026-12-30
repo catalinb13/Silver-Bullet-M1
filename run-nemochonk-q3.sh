@@ -10,6 +10,14 @@ export STRATA_PRELOAD=0
 export STRATA_NEMO_FAST=1
 export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
+# 16-layer partial-residency default on NemoChonk Q3: 7 resident preload layers + 24,576 MiB
+# read-only mapped cap = 16 mapped + 5 staged layers (~5.7-6.6 GiB freed). The bounded
+# hot-expert cache covers 3,072 MiB of staged experts. Staged-page warm and route-history
+# prefetch are on by default when layers are staged (STRATA_NEMO_WARM=0 / STRATA_NEMO_PREFETCH=0).
+# Set STRATA_NEMO_PRELOAD_LAYERS=999 STRATA_NEMO_ZERO_COPY_MB=0 STRATA_NEMO_HOT_MB=0 for full 28/28.
+export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-7}"
+export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-24576}"
+export STRATA_NEMO_HOT_MB="${STRATA_NEMO_HOT_MB:-3072}"
 # The one-time preload decompression can briefly raise PSI or swap a page out;
 # keep all MoE layers resident instead of stranding layers on CPU/staging.
 export STRATA_NEMO_SWAP_DELTA_MAX_MB="${STRATA_NEMO_SWAP_DELTA_MAX_MB:-1024}"

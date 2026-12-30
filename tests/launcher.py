@@ -74,6 +74,9 @@ class Launcher(unittest.TestCase):
         env = dict(os.environ, NEMO_BIN="/bin/echo", NEMO_DRAFT_MODEL="/dev/null", STRATA_DFLASH="1")
         env.pop("STRATA_NEMO_SUFFIX", None)
         env.pop("STRATA_NEMO_SUFFIX_MAX", None)
+        env.pop("STRATA_NEMO_PRELOAD_LAYERS", None)
+        env.pop("STRATA_NEMO_ZERO_COPY_MB", None)
+        env.pop("STRATA_NEMO_HOT_MB", None)
         env.update(extra_env or {})
         return subprocess.check_output(
                 ["bash", "-c", 'taskset() { shift 2; "$@"; }; export -f taskset; exec "$@"',
@@ -95,6 +98,15 @@ class Launcher(unittest.TestCase):
                 ["serve", "--draft-model", "/dev/null", "--model", "custom.gguf", "--spec-type", "none"])
         self.assertEqual(self.run_script(["serve", "--model", "custom.gguf", "--mtp-model", "mtp.gguf"]),
                 ["serve", "--model", "custom.gguf", "--mtp-model", "mtp.gguf"])
+
+    def test_script_exports_layer16_defaults_and_respects_overrides(self):
+        probe = self.ns["STATE_DIR"] / "probe-bin"
+        probe.write_text("#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$STRATA_NEMO_PRELOAD_LAYERS\" \"$STRATA_NEMO_ZERO_COPY_MB\" \"$STRATA_NEMO_HOT_MB\"\n")
+        probe.chmod(0o755)
+        self.assertEqual(self.run_script(["serve"], {"NEMO_BIN": str(probe)}), ["7", "24576", "3072"])
+        overrides = {"NEMO_BIN": str(probe), "STRATA_NEMO_PRELOAD_LAYERS": "999",
+                     "STRATA_NEMO_ZERO_COPY_MB": "0", "STRATA_NEMO_HOT_MB": "0"}
+        self.assertEqual(self.run_script(["serve"], overrides), ["999", "0", "0"])
 
     def test_restart_requires_shutdown(self):
         self.ns.update(read_pid=lambda: 123, stop_server=lambda **kw: (False, "occupied"),
@@ -118,6 +130,9 @@ class Launcher(unittest.TestCase):
             "STRATA_DFLASH_Q_SCALE": "1.0",
             "STRATA_DFLASH_Q4": "1",
             "STRATA_NEMO_FUSE_VERIFY": "1",
+            "STRATA_NEMO_PRELOAD_LAYERS": "7",
+            "STRATA_NEMO_ZERO_COPY_MB": "24576",
+            "STRATA_NEMO_HOT_MB": "3072",
             "STRATA_NEMO_READ_LINES": "256",
             "STRATA_NEMO_CACHE_SLOTS": "4",
             "STRATA_NEMO_CACHE_MB": "512",

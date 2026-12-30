@@ -62,6 +62,9 @@ DEFAULT_CFG: dict[str, Any] = {
     "suffix": True,            # context suffix drafting alongside DFlash2 (optimal)
     "suffix_draft_max": 3,     # cap 3 keeps nt <= 4 on the direct GPU verify path
     "fuse_verify": True,       # fused target verify path
+    "preload_layers": 7,       # 16-layer profile: 7 resident + 24 GiB mapped = 16 mapped, 5 staged
+    "zero_copy_mb": 24576,     # read-only mapped layer cap (24576 + 7 resident -> 16 mapped)
+    "hot_mb": 3072,            # bounded hot-expert cache for the 5 staged layers
     "read_lines": 256,         # default read_file page size
     "cache_slots": 4,
     "cache_mb": 512,
@@ -170,6 +173,9 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["STRATA_DFLASH_Q_MODE"] = str(cfg["dflash_q_mode"])
     env["STRATA_DFLASH_Q_SCALE"] = str(cfg["dflash_q_scale"])
     env["STRATA_NEMO_FUSE_VERIFY"] = "1" if cfg["fuse_verify"] else "0"
+    env["STRATA_NEMO_PRELOAD_LAYERS"] = str(cfg.get("preload_layers", 7))
+    env["STRATA_NEMO_ZERO_COPY_MB"] = str(cfg.get("zero_copy_mb", 24576))
+    env["STRATA_NEMO_HOT_MB"] = str(cfg.get("hot_mb", 3072))
     env["STRATA_NEMO_READ_LINES"] = str(cfg["read_lines"])
     q = str(cfg["dflash_quant"]).lower()
     for k in ("STRATA_DFLASH_Q4", "STRATA_DFLASH_Q5", "STRATA_DFLASH_Q6"):
@@ -263,7 +269,8 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
             f"[{stamp}] launcher: starting chunk={cfg['chunk']} threads={cfg['threads']} ctx={cfg['ctx']} "
             f"pressure_wait={waited}s frac={cfg['gpu_fraction']} "
             f"dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']}/adapt={int(cfg['dflash_adapt'])})"
-            f" suffix={'on(cap=' + str(cfg.get('suffix_draft_max', 3)) + ')' if cfg.get('suffix', True) else 'off'}\n"
+            f" suffix={'on(cap=' + str(cfg.get('suffix_draft_max', 3)) + ')' if cfg.get('suffix', True) else 'off'}"
+            f" layers={cfg.get('preload_layers', 7)}p/{cfg.get('zero_copy_mb', 24576)}m/hot{cfg.get('hot_mb', 3072)}\n"
         )
         log_f.flush()
         global _child
@@ -620,6 +627,7 @@ def print_status(cfg: dict[str, Any]) -> int:
     print(f"Status   : {st_lbl}  PID={pid or '-'}  URL={base_url(cfg)}/v1")
     suffix_lbl = f"on(cap={cfg.get('suffix_draft_max', 3)})" if cfg.get('suffix', True) else "off"
     print(f"Settings : ctx={cfg['ctx']}  chunk={cfg['chunk']}  threads={cfg['threads']}  frac={cfg['gpu_fraction']}  "
+          f"layers={cfg.get('preload_layers', 7)}p/{cfg.get('zero_copy_mb', 24576)}m/hot{cfg.get('hot_mb', 3072)}  "
           f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']})  "
           f"suffix={suffix_lbl}  adapt={'on' if cfg['dflash_adapt'] else 'off'}  mask_rms={cfg['dflash_mask_rms']}  q={cfg['dflash_q_mode']}/{cfg['dflash_q_scale']}  prio={cap}")
     if tail.residency:

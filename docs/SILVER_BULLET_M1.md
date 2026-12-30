@@ -10,7 +10,7 @@ The repository keeps three local branches:
 
 | Branch | Role | Head at session end |
 |---|---|---|
-| `main` | Silver Bullet M1 fork; all production wins land here | `6084e773` + DFlash+suffix default config |
+| `main` | Silver Bullet M1 fork; all production wins land here | `64517b94` + 16-layer default config |
 | `backup/main` | Previous local `main` before the fork branch became main | `ee77a7cc` |
 | `experiment` | Scratch branch for trials; only measured wins are ported to `main` | `6084e773` |
 
@@ -172,6 +172,13 @@ Notes:
 - Recommended balanced config before hot-cache work:
   `STRATA_NEMO_PRELOAD_LAYERS=7 STRATA_NEMO_ZERO_COPY_MB=29000` (2 staged,
   ~3.2 GiB freed, prefill ~98%/decode ~86% of baseline).
+- **Now the committed default**: `run-nemochonk-q3.sh` and `nemo-launcher`
+  default to `STRATA_NEMO_PRELOAD_LAYERS=7`, `STRATA_NEMO_ZERO_COPY_MB=24576`,
+  `STRATA_NEMO_HOT_MB=3072` (16 mapped + 5 staged; ~5.7-6.6 GiB freed;
+  staged-page warm and route-history prefetch default-on; stream remains
+  opt-in). Override with the env vars (e.g. `PRELOAD_LAYERS=999 ZERO_COPY_MB=0
+  HOT_MB=0` for 28/28) or launcher config keys `preload_layers`,
+  `zero_copy_mb`, `hot_mb`.
 
 ### 6. Bounded hot-expert cache for staged layers (`0308b913`)
 
@@ -243,7 +250,8 @@ experts are resident at each moment.
   disables. It skips resident/cached experts, so hot-cache configs do almost no
   extra work; it is route-history prediction (previous token/upcoming layers),
   not an actual next-layer gate prediction.
-- Final measured config:
+- Final measured config (now the default in `run-nemochonk-q3.sh` and
+  `nemo-launcher`):
   `STRATA_NEMO_PRELOAD_LAYERS=7 STRATA_NEMO_ZERO_COPY_MB=24576
   STRATA_NEMO_HOT_MB=3072` (warm + prefetch on):
   - `bench --pp 64 --tg 32`: **prefill 188.3 tok/s; decode 41.2 (37.3–43.2) tok/s**
@@ -400,8 +408,19 @@ Measured (COMMON env, `--ctx 2048 --threads 8 -n 128`, greedy unless noted):
 Tests: `forge test --lib nemochonk` 72/72; `ops` new filtered-accept parity
 test passes; `memory` reserve-width test extended and passes.
 
-### Default DFlash2 + suffix configuration
+### Default DFlash2 + suffix + 16-layer configuration
 
+- Defaults also enable the 16-layer partial-residency profile:
+  `STRATA_NEMO_PRELOAD_LAYERS=7`, `STRATA_NEMO_ZERO_COPY_MB=24576`,
+  `STRATA_NEMO_HOT_MB=3072` (16 mapped + 5 staged layers, ~5.7-6.6 GiB freed;
+  page warm and prefetch default-on; stream remains opt-in). Override via env
+  or launcher config keys `preload_layers`, `zero_copy_mb`, `hot_mb`.
+  A cold-start `run-nemochonk-q3.sh generate --ctx 2048 --threads 8 -n 16
+  --temp 0` smoke with these defaults logged 16 read-only mapped layers,
+  3584 resident pairs, `expert coverage 23/28 layers (5 staged)`, 8160 MiB
+  staged pages warmed, and DFlash2 loaded. The throughput numbers above were
+  measured on the 28/28 profile; the combined 16-layer DFlash2+suffix profile
+  is the new default but was not re-swept here.
 - `run-nemochonk-q3.sh` now auto-attaches DFlash2 and
   `--spec-type suffix --spec-draft-n-max 3` for both `generate` and `serve`
   when no draft/MTP/spec-type was supplied. Overrides: `STRATA_DFLASH=0`
