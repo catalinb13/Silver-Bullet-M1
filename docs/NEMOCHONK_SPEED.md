@@ -168,3 +168,43 @@ STRATA_DFLASH_COPY_MIN=4 python3 -B tools/nemo_speed.py --probe
 python3 -B tools/nemo_speed.py --probe --head 65536
 python3 -B tools/nemo_speed.py --retries
 ```
+
+## DFlash2 acceptance audit (2026-12-30)
+
+A fresh single-run `python3 -B tools/nemo_speed.py --probe` with the non-causal DFlash2
+attention (matching the reference `is_causal=false`) and the permanent CAP_SYS_NICE wrapper
+reported, with 28/28 layers resident and `history=4096, ring=4112`:
+
+| Prompt | tokens/s | drafts accepted | digest |
+|---|---:|---:|---|
+| Warmup | 47.65 | 20/28 | `f0dcfbb76f5fca92` |
+| Code | 45.34 | 48/79 | `b0ac69cf428f2378` |
+| Prose | 38.14 | 32/87 | `4ef3cee6f3b39474` |
+| Sampled code | 41.02 | 36/84 | `a6c8a75f98a484fb` |
+| Repetitive Python | 54.06 | 122/133 | `93642d6c20726ba6` |
+| Sampled prose | 43.77 | 44/84 | `d866933e299ee1b5` |
+| Tool auto | 45.58 | 49/78 | `5445aaf788882df5` |
+| Tool none | 46.03 | 49/78 | `5445aaf788882df5` |
+
+Greedy counts/digests match the previous probe (`code` 48/79, `repeat` 122/133, `tool` 49/78).
+The sampled digests differ because the draft proposals changed; target rejection sampling keeps
+the output distribution exact. This run is a few percent below the earlier single-run probe
+(verify ~31.4 ms/round vs the earlier ~30.4 ms/round implied), consistent with host noise/thermal
+state; drafting is ~4.0-4.5 ms/round and verify dominates decode.
+
+**Acceptance levers measured.** Block 4/16, head 262,144, `q8` draft weights, history `8k`/`16k`,
+selector disable, QDQ disable and chunk 512 did not raise acceptance or throughput; see the
+status journal for the per-config sweep. A sampled 3-prompt x 3-seed matrix (`code`, `prose`,
+`tech`; seeds 42/777/1234; temp 1, top_p 1, min_p 0.005) gave:
+
+| Proposal q | accepted | mean decode tok/s |
+|---|---:|---:|
+| `minp`, scale 1.0 (default) | 327/653 (50.1%) | 41.78 |
+| `minp`, scale 1.5 | 356/766 (46.5%) | 42.15 |
+| `softmax`, scale 1.5 | 323/653 (49.5%) | 42.28 |
+
+`softmax` scale 1.5 helped the synthetic probe (`sampled` 36/84 -> 44/83) but is neutral across
+prompts/seeds, so the default stays `minp` scale 1.0. `Sampler::draft_dist_softmax` now divides
+by the sampler temperature (earlier it ignored `temp`). The remaining acceptance path is
+structural: tree-DFlash2 selector expansion with cheaper tree verification, or a stronger
+drafter/tap contract.
