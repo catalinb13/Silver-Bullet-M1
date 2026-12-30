@@ -87,6 +87,34 @@ class Launcher(unittest.TestCase):
         env = self.ns["build_env"](dict(self.ns["DEFAULT_CFG"], dflash_quant="q8"))
         self.assertEqual(env["STRATA_DFLASH_Q4"], "0")
 
+    def test_optimal_defaults_forwarded(self):
+        env = self.ns["build_env"](self.ns["DEFAULT_CFG"])
+        want = {
+            "STRATA_DS_GPU_FRACTION": "0.78",
+            "STRATA_DFLASH_BLOCK": "2",
+            "STRATA_DFLASH_HEAD_ROWS": "131072",
+            "STRATA_DFLASH_HISTORY": "4096",
+            "STRATA_DFLASH_ADAPT": "1",
+            "STRATA_DFLASH_MASK_RMS": "3e-05",
+            "STRATA_DFLASH_Q_MODE": "minp",
+            "STRATA_DFLASH_Q_SCALE": "1.0",
+            "STRATA_DFLASH_Q4": "1",
+            "STRATA_NEMO_FUSE_VERIFY": "1",
+            "STRATA_NEMO_READ_LINES": "256",
+            "STRATA_NEMO_CACHE_SLOTS": "4",
+            "STRATA_NEMO_CACHE_MB": "512",
+            "STRATA_NEMO_PARK_SLOTS": "8",
+            "STRATA_NEMO_PARK_MB": "2048",
+            "STRATA_NEMO_PARK_DISK_GB": "16",
+            "STRATA_NEMO_PRESSURE_SOME_MAX": "25",
+            "STRATA_NEMO_PRESSURE_FULL_MAX": "25",
+            "STRATA_NEMO_SWAP_DELTA_MAX_MB": "1024",
+        }
+        for key, value in want.items():
+            self.assertEqual(env.get(key), value, key)
+        off = self.ns["build_env"](dict(self.ns["DEFAULT_CFG"], dflash_adapt=False))
+        self.assertEqual(off["STRATA_DFLASH_ADAPT"], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

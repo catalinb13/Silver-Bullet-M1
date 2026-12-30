@@ -54,6 +54,13 @@ DEFAULT_CFG: dict[str, Any] = {
     "dflash_quant": "q4",      # q4 | q5 | q6 | q8
     "dflash_block": 2,         # 2 | 3 | 4
     "dflash_head_rows": 131072, # 65536 | 131072
+    "dflash_history": 4096,    # draft KV window matching the trained SWA window
+    "dflash_adapt": True,      # probe/fallback to plain when speculation is slower
+    "dflash_mask_rms": 0.00003, # repair the Q3 mask embedding underflow (draft only)
+    "dflash_q_mode": "minp",   # minp | softmax | argmax (sampled proposal q)
+    "dflash_q_scale": 1.0,     # proposal q calibration scale
+    "fuse_verify": True,       # fused target verify path
+    "read_lines": 256,         # default read_file page size
     "cache_slots": 4,
     "cache_mb": 512,
     "park_slots": 8,
@@ -155,6 +162,13 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["STRATA_DFLASH"] = "1" if cfg["dflash"] else "0"
     env["STRATA_DFLASH_BLOCK"] = str(cfg["dflash_block"])
     env["STRATA_DFLASH_HEAD_ROWS"] = str(cfg["dflash_head_rows"])
+    env["STRATA_DFLASH_HISTORY"] = str(cfg["dflash_history"])
+    env["STRATA_DFLASH_ADAPT"] = "1" if cfg["dflash_adapt"] else "0"
+    env["STRATA_DFLASH_MASK_RMS"] = str(cfg["dflash_mask_rms"])
+    env["STRATA_DFLASH_Q_MODE"] = str(cfg["dflash_q_mode"])
+    env["STRATA_DFLASH_Q_SCALE"] = str(cfg["dflash_q_scale"])
+    env["STRATA_NEMO_FUSE_VERIFY"] = "1" if cfg["fuse_verify"] else "0"
+    env["STRATA_NEMO_READ_LINES"] = str(cfg["read_lines"])
     q = str(cfg["dflash_quant"]).lower()
     for k in ("STRATA_DFLASH_Q4", "STRATA_DFLASH_Q5", "STRATA_DFLASH_Q6"):
         env.pop(k, None)
@@ -239,7 +253,8 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
         stamp = dt.datetime.now().strftime("%H:%M:%S")
         log_f.write(
             f"[{stamp}] launcher: starting chunk={cfg['chunk']} threads={cfg['threads']} ctx={cfg['ctx']} "
-            f"pressure_wait={waited}s frac={cfg['gpu_fraction']} dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']})\n"
+            f"pressure_wait={waited}s frac={cfg['gpu_fraction']} "
+            f"dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']}/adapt={int(cfg['dflash_adapt'])})\n"
         )
         log_f.flush()
         global _child
@@ -595,7 +610,8 @@ def print_status(cfg: dict[str, Any]) -> int:
         st_lbl = "STOPPED"
     print(f"Status   : {st_lbl}  PID={pid or '-'}  URL={base_url(cfg)}/v1")
     print(f"Settings : ctx={cfg['ctx']}  chunk={cfg['chunk']}  threads={cfg['threads']}  frac={cfg['gpu_fraction']}  "
-          f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']})  prio={cap}")
+          f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']})  "
+          f"adapt={'on' if cfg['dflash_adapt'] else 'off'}  mask_rms={cfg['dflash_mask_rms']}  q={cfg['dflash_q_mode']}/{cfg['dflash_q_scale']}  prio={cap}")
     if tail.residency:
         print(f"Weights  : {tail.residency}")
     if stats:
@@ -782,7 +798,8 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
             cfg_line = (
                 f" ctx={mon.cfg['ctx']//1000}k  chunk={mon.cfg['chunk']}  threads={mon.cfg['threads']}  "
                 f"frac={mon.cfg['gpu_fraction']}  dflash={'ON' if mon.cfg['dflash'] else 'OFF'}"
-                f"({mon.cfg['dflash_quant']}/B{mon.cfg['dflash_block']}/HR{mon.cfg['dflash_head_rows']//1024}k)  "
+                f"({mon.cfg['dflash_quant']}/B{mon.cfg['dflash_block']}/HR{mon.cfg['dflash_head_rows']//1024}k/H{mon.cfg['dflash_history']})  "
+                f"adapt={'ON' if mon.cfg['dflash_adapt'] else 'OFF'}  "
                 f"cache={mon.cfg['cache_slots']}×{mon.cfg['cache_mb']}M  "
                 f"park={mon.cfg['park_slots']}×{mon.cfg['park_mb']}M+{mon.cfg.get('park_disk_gb', 16)}Gd  "
                 f"{sampling or 'T=1.0 top_p=1.0 min_p=0.005'}{restart_mark}"
