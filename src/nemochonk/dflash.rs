@@ -60,6 +60,59 @@ impl DFlashSnap {
     pub fn byte_len(&self) -> usize {
         self.layers.iter().map(|(k, v)| k.len() + v.len()).sum()
     }
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(&(self.pos as u64).to_le_bytes())?;
+        w.write_all(&(self.used as u64).to_le_bytes())?;
+        w.write_all(&[u8::from(self.f16_kv)])?;
+        w.write_all(&(self.layers.len() as u32).to_le_bytes())?;
+        for (k, v) in &self.layers {
+            w.write_all(&(k.len() as u64).to_le_bytes())?;
+            w.write_all(&(v.len() as u64).to_le_bytes())?;
+            w.write_all(k)?;
+            w.write_all(v)?;
+        }
+        Ok(())
+    }
+    pub fn read_from(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut b1 = [0u8; 1];
+        let mut b4 = [0u8; 4];
+        let mut b8 = [0u8; 8];
+        r.read_exact(&mut b8)?;
+        let pos = u64::from_le_bytes(b8) as usize;
+        r.read_exact(&mut b8)?;
+        let used = u64::from_le_bytes(b8) as usize;
+        r.read_exact(&mut b1)?;
+        let f16_kv = match b1[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid df f16 tag")),
+        };
+        r.read_exact(&mut b4)?;
+        let n = u32::from_le_bytes(b4) as usize;
+        if n > 64 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "df layer count too large")); }
+        let mut layers = Vec::with_capacity(n);
+        let mut total = 0usize;
+        for _ in 0..n {
+            r.read_exact(&mut b8)?;
+            let kl = u64::from_le_bytes(b8) as usize;
+            r.read_exact(&mut b8)?;
+            let vl = u64::from_le_bytes(b8) as usize;
+            total = total.saturating_add(kl).saturating_add(vl);
+            if total > 512usize << 20 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "df snap too large"));
+            }
+            let mut k = vec![0u8; kl];
+            let mut v = vec![0u8; vl];
+            r.read_exact(&mut k)?;
+            r.read_exact(&mut v)?;
+            layers.push((k, v));
+        }
+        Ok(Self { pos, used, f16_kv, layers })
+    }
+    #[cfg(test)]
+    pub(crate) fn fake_for_test(pos: usize, payload: u8) -> Self {
+        Self { pos, used: pos.min(8), f16_kv: true, layers: vec![(vec![payload; 16], vec![payload ^ 0xFF; 16])] }
+    }
 }
 
 pub struct NemoDFlash<'a> {
@@ -528,6 +581,11 @@ impl<'a> NemoDFlash<'a> {
     }
 
     pub fn reset(&mut self) { self.pos = 0; }
+
+    /// Metadata signature tying persisted snapshots to this exact drafter geometry.
+    pub fn compat_tag(&self) -> (usize, usize, usize, bool) {
+        (self.layers.len(), self.ring, self.n_head_kv * self.head_dim, self.f16_kv)
+    }
 
     /// Save the active logical rows of DFlash2's mirrored KV ring (`0..pos.min(ring)`) so a prefix cache hit or
     /// side-request backup can restore exact drafter state without re-committing target taps.

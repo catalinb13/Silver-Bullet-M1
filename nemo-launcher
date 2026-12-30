@@ -55,7 +55,8 @@ DEFAULT_CFG: dict[str, Any] = {
     "cache_slots": 4,
     "cache_mb": 512,
     "park_slots": 8,
-    "park_mb": 1536,
+    "park_mb": 2048,
+    "park_disk_gb": 16,
     "sidecache": True,
     "pressure_relaxed": True,
     "verbose": False,
@@ -154,6 +155,7 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["STRATA_NEMO_CACHE_MB"] = str(cfg["cache_mb"])
     env["STRATA_NEMO_PARK_SLOTS"] = str(cfg["park_slots"])
     env["STRATA_NEMO_PARK_MB"] = str(cfg["park_mb"])
+    env["STRATA_NEMO_PARK_DISK_GB"] = str(cfg.get("park_disk_gb", 16))
     env["STRATA_NEMO_SIDECACHE"] = "1" if cfg["sidecache"] else "0"
     if cfg.get("pressure_relaxed"):
         env["STRATA_NEMO_PRESSURE_SOME_MAX"] = "25"
@@ -719,7 +721,7 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                 f"frac={mon.cfg['gpu_fraction']}  dflash={'ON' if mon.cfg['dflash'] else 'OFF'}"
                 f"({mon.cfg['dflash_quant']}/B{mon.cfg['dflash_block']}/HR{mon.cfg['dflash_head_rows']//1024}k)  "
                 f"cache={mon.cfg['cache_slots']}×{mon.cfg['cache_mb']}M  "
-                f"park={mon.cfg['park_slots']}×{mon.cfg['park_mb']}M  "
+                f"park={mon.cfg['park_slots']}×{mon.cfg['park_mb']}M+{mon.cfg.get('park_disk_gb', 16)}Gd  "
                 f"{sampling or 'T=1.0 top_p=1.0 min_p=0.005'}{restart_mark}"
             )
             safe_add(stdscr, 1, 0, cfg_line, c_warn if dirty_restart else c_dim)

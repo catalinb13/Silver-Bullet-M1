@@ -152,8 +152,61 @@ impl GdnSnap {
     pub fn byte_len(&self) -> usize {
         self.layers.iter().flatten().map(|(c, s)| (c.len() + s.len()) * 4).sum()
     }
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(&(self.layers.len() as u32).to_le_bytes())?;
+        for l in &self.layers {
+            match l {
+                Some((c, s)) => {
+                    w.write_all(&[1])?;
+                    w.write_all(&(c.len() as u64).to_le_bytes())?;
+                    w.write_all(&(s.len() as u64).to_le_bytes())?;
+                    let c_bytes = unsafe { std::slice::from_raw_parts(c.as_ptr() as *const u8, c.len() * 4) };
+                    let s_bytes = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) };
+                    w.write_all(c_bytes)?;
+                    w.write_all(s_bytes)?;
+                }
+                None => w.write_all(&[0])?,
+            }
+        }
+        Ok(())
+    }
+    pub fn read_from(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut b4 = [0u8; 4];
+        let mut b8 = [0u8; 8];
+        let mut b1 = [0u8; 1];
+        r.read_exact(&mut b4)?;
+        let n = u32::from_le_bytes(b4) as usize;
+        if n > 256 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "gdn layer count too large")); }
+        let mut layers = Vec::with_capacity(n);
+        for _ in 0..n {
+            r.read_exact(&mut b1)?;
+            if b1[0] == 0 {
+                layers.push(None);
+            } else if b1[0] == 1 {
+                r.read_exact(&mut b8)?;
+                let cl = u64::from_le_bytes(b8) as usize;
+                r.read_exact(&mut b8)?;
+                let sl = u64::from_le_bytes(b8) as usize;
+                if cl > 64 << 20 || sl > 64 << 20 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "gdn blob too large"));
+                }
+                let mut c = vec![0f32; cl];
+                let mut s = vec![0f32; sl];
+                let cb = unsafe { std::slice::from_raw_parts_mut(c.as_mut_ptr() as *mut u8, cl * 4) };
+                let sb = unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, sl * 4) };
+                r.read_exact(cb)?;
+                r.read_exact(sb)?;
+                layers.push(Some((c, s)));
+            } else {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid gdn present tag"));
+            }
+        }
+        Ok(Self { layers })
+    }
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self { Self { layers: Vec::new() } }
+    #[cfg(test)]
+    pub(crate) fn fake_for_test(val: f32) -> Self { Self { layers: vec![Some((vec![val; 4], vec![val * 2.0; 8])), None] } }
 }
 
 /// Backup of the first `rows` of every attention layer's device K/V/index cache, used to protect a long
@@ -169,9 +222,75 @@ impl KvBackup {
     pub fn byte_len(&self) -> usize {
         self.layers.iter().flatten().map(|(k, v, i)| k.len() + v.len() + i.len()).sum()
     }
+    pub fn is_f16(&self) -> bool { self.f16_kv }
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(&(self.rows as u64).to_le_bytes())?;
+        w.write_all(&[u8::from(self.f16_kv)])?;
+        w.write_all(&(self.layers.len() as u32).to_le_bytes())?;
+        for l in &self.layers {
+            match l {
+                Some((k, v, i)) => {
+                    w.write_all(&[1])?;
+                    w.write_all(&(k.len() as u64).to_le_bytes())?;
+                    w.write_all(&(v.len() as u64).to_le_bytes())?;
+                    w.write_all(&(i.len() as u64).to_le_bytes())?;
+                    w.write_all(k)?;
+                    w.write_all(v)?;
+                    w.write_all(i)?;
+                }
+                None => w.write_all(&[0])?,
+            }
+        }
+        Ok(())
+    }
+    pub fn read_from(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut b1 = [0u8; 1];
+        let mut b4 = [0u8; 4];
+        let mut b8 = [0u8; 8];
+        r.read_exact(&mut b8)?;
+        let rows = u64::from_le_bytes(b8) as usize;
+        r.read_exact(&mut b1)?;
+        let f16_kv = match b1[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid kv f16 tag")),
+        };
+        r.read_exact(&mut b4)?;
+        let n = u32::from_le_bytes(b4) as usize;
+        if n > 256 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "kv layer count too large")); }
+        let mut layers = Vec::with_capacity(n);
+        let mut total = 0usize;
+        for _ in 0..n {
+            r.read_exact(&mut b1)?;
+            if b1[0] == 0 {
+                layers.push(None);
+            } else if b1[0] == 1 {
+                r.read_exact(&mut b8)?;
+                let kl = u64::from_le_bytes(b8) as usize;
+                r.read_exact(&mut b8)?;
+                let vl = u64::from_le_bytes(b8) as usize;
+                r.read_exact(&mut b8)?;
+                let il = u64::from_le_bytes(b8) as usize;
+                total = total.saturating_add(kl).saturating_add(vl).saturating_add(il);
+                if total > 4usize << 30 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "kv backup too large"));
+                }
+                let mut k = vec![0u8; kl];
+                let mut v = vec![0u8; vl];
+                let mut i = vec![0u8; il];
+                r.read_exact(&mut k)?;
+                r.read_exact(&mut v)?;
+                r.read_exact(&mut i)?;
+                layers.push(Some((k, v, i)));
+            } else {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid kv present tag"));
+            }
+        }
+        Ok(Self { rows, f16_kv, layers })
+    }
     #[cfg(test)]
     pub(crate) fn fake_for_test(rows: usize, payload_bytes: usize) -> Self {
-        Self { rows, f16_kv: true, layers: vec![Some((vec![0u8; payload_bytes], Vec::new(), Vec::new()))] }
+        Self { rows, f16_kv: true, layers: vec![Some((vec![0x5Au8; payload_bytes], Vec::new(), Vec::new()))] }
     }
 }
 
@@ -1287,6 +1406,9 @@ impl<'a> NemoModel<'a> {
 
     /// Valid device KV prefix row count (0 when K/V lives on the host).
     pub fn kv_prefix_len(&self) -> usize { if self.kv_dev { self.dev_rows } else { 0 } }
+
+    /// Whether the active device KV cache uses f16 (`Some(true)`), f32 (`Some(false)`), or is absent (`None`).
+    pub fn kv_f16(&self) -> Option<bool> { self.ndev.as_ref().map(|nd| nd.f16_kv) }
 
     /// Snapshot all recurrent (GDN) layers' conv and state buffers.
     pub fn save_gdn_snap(&self) -> Option<GdnSnap> {
