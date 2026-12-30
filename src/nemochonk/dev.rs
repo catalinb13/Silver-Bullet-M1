@@ -275,6 +275,13 @@ impl NemoDev {
         Some(y)
     }
 
+    /// The normed head input row of one token, without the output projection.
+    pub fn head_row(&self, d: &Dev, xs_addr: u64, eps: f32) -> Option<Vec<f32>> {
+        let p = &d.parts[0];
+        p.be.nemo_read(xs_addr, Self::a(&self.head_read), Self::a(&self.out_norm), Self::a(&self.cur), self.n, eps).ok()?;
+        p.be.get::<f32>(&self.cur, 0, self.n).ok()
+    }
+
     /// The head: the streams weighted and normed, then the output projection; the logits come back.
     pub fn head(&self, d: &Dev, out_w: &Mat, eps: f32) -> Option<Vec<f32>> {
         self.head_from(d, Self::a(&self.xs), out_w, eps)

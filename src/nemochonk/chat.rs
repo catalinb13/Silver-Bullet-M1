@@ -355,6 +355,46 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 /// How many drafts `spec_decode` proposed and how many of them the target model accepted, for the reply's `timings`.
 type Drafted = (usize, usize);
 
+/// One token's transition during decode with an optional MTP draft carry: accept the pending draft,
+/// roll back and feed `next` instead, or draft a new pair and return the logits after `next`.
+fn mtp_feed(m: &mut NemoModel, next: u32, draft: bool, carry: &mut Option<(u32, Vec<f32>)>) -> Vec<f32> {
+    let trace = std::env::var_os("STRATA_NEMO_MTP_TRACE").is_some();
+    if !m.has_mtp() { return m.step(next); }
+    if let Some((d, after)) = carry.take() {
+        if d == next {
+            m.accept();
+            if trace { eprintln!("mtp: accept draft {d}"); }
+            return after;
+        }
+        if trace { eprintln!("mtp: reject draft {d} sampled {next}"); }
+        match m.rollback(Some(next)) {
+            Ok(v) => return v,
+            Err(_) => return m.step(next),
+        }
+    }
+    if draft && m.mtp_ready() {
+        let t_draft = std::time::Instant::now();
+        let d = m.draft(next);
+        let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
+        if let Some(d) = d {
+            let t_verify = std::time::Instant::now();
+            match m.verify(next, d) {
+                Ok((now, after)) => {
+                    if trace { eprintln!("mtp: verify first={next} draft={d} draft={draft_ms:.1}ms verify={:.1}ms", t_verify.elapsed().as_secs_f64() * 1e3); }
+                    *carry = Some((d, after));
+                    return now;
+                }
+                Err(e) => { if trace { eprintln!("mtp: verify failed: {e:#}"); } }
+            }
+        } else if trace {
+            eprintln!("mtp: no draft for {next} (ready={}) draft={draft_ms:.1}ms", m.mtp_ready());
+        }
+    } else if trace && draft {
+        eprintln!("mtp: no draft for {next} (ready={})", m.mtp_ready());
+    }
+    m.step(next)
+}
+
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
 /// model ended the reply itself (EOS).
@@ -364,20 +404,28 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
+    let mut carry: Option<(u32, Vec<f32>)> = None;
     for i in 0..n {
         if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(parts.part == Part::Think, base); }
         let next = match steer.next(i, parts.part, &mut logits) {
             Some(t) => { smp.note(t as usize); t }
             None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
         };
-        if eos.contains(&next) { return (out, true); }
+        if eos.contains(&next) {
+            if carry.is_some() { let _ = m.rollback(None); }
+            return (out, true);
+        }
         out.push(next);
         crate::term::decoded(1);
         let was = parts.part;
-        if !parts.push(tok, next, &mut piece) { return (out, false); }
+        if !parts.push(tok, next, &mut piece) {
+            if carry.is_some() { let _ = m.rollback(None); }
+            return (out, false);
+        }
         steer.took(next, was, parts.part, smp, tok);
-        if i + 1 < n { logits = m.step(next); }
+        if i + 1 < n { logits = mtp_feed(m, next, true, &mut carry); }
     }
+    if carry.is_some() { let _ = m.rollback(None); }
     (out, false)
 }
 
@@ -899,10 +947,11 @@ fn spec_decode(
 pub(crate) fn supported_context(cfg: &super::NemoConfig) -> usize { super::memory::host_kv_rows(cfg) }
 
 /// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
-pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Option<&Gguf>) -> Result<()> {
+pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Option<&Gguf>, mtp: Option<&Gguf>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = NemoModel::new_with_draft(g, draft.is_some())?;
+    if draft.is_none() && let Some(mg) = mtp { m.attach_mtp(mg)?; }
     let max_ctx = supported_context(&m.cfg);
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
@@ -1046,21 +1095,29 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
         let (out, _, _) = spec_decode(&mut m, &mut df, &snap, &mut 0, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
         out
     } else {
+        let t0 = std::time::Instant::now();
         let logits = m.prefill(&ids);
+        let tp = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = std::time::Instant::now();
         let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+        if std::env::var_os("STRATA_NEMO_MTP_TRACE").is_some() {
+            eprintln!("gen timing prefill={tp:.1}ms decode={:.1}ms tokens={} mtp={}", t1.elapsed().as_secs_f64() * 1e3, out.len(), m.has_mtp());
+        }
         out
     };
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
+    if std::env::var_os("STRATA_NEMO_MTP_TRACE").is_some() { eprintln!("mtp drafts: {:?}", m.drafts()); }
     println!();
     Ok(())
 }
 
 /// `rustingstrata chat`: the first turn renders the template, later turns add the end of the reply and the next user
 /// turn to the cache. Reasoning prints dimmed in brackets; `budget` caps it.
-pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize) -> Result<()> {
+pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize, mtp: Option<&Gguf>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = NemoModel::new(g)?;
+    if let Some(mg) = mtp { m.attach_mtp(mg)?; }
     let max_ctx = supported_context(&m.cfg);
     let mut rng = smp.rng;
     let stdin = std::io::stdin();
@@ -1325,13 +1382,13 @@ fn lcp_len(a: &[u32], b: &[u32]) -> usize {
 /// fast rollback, and preserves long sessions across short side requests. A `draft` model (`--draft-model`) proposes
 /// tokens with DFlash2; when the drafter drifts behind the target cache, the target cache is still preserved and the
 /// turn falls back to exact target decoding instead of re-prefilling.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>) -> Result<crate::serve::Own<'a>> {
-    serve_with_stats(g, tok, name, smp, seed, budget, think_default, draft, None)
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>, mtp: Option<&'a Gguf>) -> Result<crate::serve::Own<'a>> {
+    serve_with_stats(g, tok, name, smp, seed, budget, think_default, draft, mtp, None)
 }
 
 /// Like `serve`, also updating `stats` with live prefill progress and decode token counts for `/api/stats`.
 #[allow(clippy::too_many_arguments)]
-pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>, stats: Option<std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>>) -> Result<crate::serve::Own<'a>> {
+pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>, mtp: Option<&'a Gguf>, stats: Option<std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::new_with_draft(g, draft.is_some())?;
@@ -1340,6 +1397,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
     let max_ctx = supported_context(&m.cfg);
     crate::serve::warm_up_with_limit(tok, max_ctx, |ids| { m.prefill(ids); m.reset(); })?;
     m.hold_experts();
+    if draft.is_none() && let Some(mg) = mtp { m.attach_mtp(mg)?; }
     // The drafter is loaded here with the target and lives as long as it: the target keeps advancing its context.
     let mut df = match draft {
         Some(dg) => {

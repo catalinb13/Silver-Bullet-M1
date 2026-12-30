@@ -777,7 +777,8 @@ impl Engine {
         }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
         if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
-            && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
+            && g.get("general.architecture").ok().and_then(|v| v.as_str())
+                .is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a) || a == rusting_strata::nemochonk::ARCH)
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
             self.mtp_model = Some(p);
@@ -1411,10 +1412,18 @@ impl Engine {
             }
             return;
         }
-        // Muse Glimmer and NemoChonk draft with a DFlash2 file (`--draft-model`); they have no MTP head or n-grams.
-        if arch == rusting_strata::muse_glimmer::ARCH || arch == rusting_strata::nemochonk::ARCH {
+        // Muse Glimmer drafts with a DFlash2 file (`--draft-model`); it has no MTP head or n-grams.
+        if arch == rusting_strata::muse_glimmer::ARCH {
             if mtp { say!("warning: '{arch}' models have no MTP drafts: --mtp and --mtp-model are ignored"); }
             if self.spec_type != "none" { say!("warning: '{arch}' models do not support --spec-type: ignored"); }
+            return;
+        }
+        // NemoChonk drafts with DFlash2 (`--draft-model`) or its optional MTP head (`--mtp-model`); no n-grams.
+        if arch == rusting_strata::nemochonk::ARCH {
+            if self.spec_type != "none" { say!("warning: '{arch}' models do not support --spec-type: ignored"); }
+            if self.draft_model.is_some() && self.mtp_model.is_some() {
+                say!("warning: '{arch}' got both --draft-model and --mtp-model: DFlash2 takes precedence");
+            }
             return;
         }
         // Inkling 2 drafts with a DSpark file (`--draft-model`) and with n-grams (`--spec-type`); it has no MTP head.
@@ -3223,8 +3232,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 engine.own_threads();
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let draft = open_mtp_gguf(engine.draft_model.as_deref())?;
+                let mtp = if draft.is_none() { open_mtp_gguf(engine.mtp_model.as_deref())? } else { None };
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), draft.as_ref());
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), draft.as_ref(), mtp.as_ref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -3787,7 +3797,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 engine.own_threads();
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget);
+                let mtp = open_mtp_gguf(engine.mtp_model.as_deref())?;
+                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, mtp.as_ref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -6805,7 +6816,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
     #[cfg(feature = "cvec")]
     let _cvec_own = engine.install_own_cvec(arch)?;
-    let (aux_g, m);
+    let (aux_g, mtp_g, m);
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
@@ -6821,7 +6832,8 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
                 engine.own_chunk_cli(rusting_strata::nemochonk::ARCH);
                 engine.own_threads();
                 aux_g = open_mtp_gguf(engine.draft_model.as_deref())?;
-                rusting_strata::nemochonk::chat::serve_with_stats(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, aux_g.as_ref(), Some(s.stats.clone()))?
+                mtp_g = if aux_g.is_none() { open_mtp_gguf(engine.mtp_model.as_deref())? } else { None };
+                rusting_strata::nemochonk::chat::serve_with_stats(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, aux_g.as_ref(), mtp_g.as_ref(), Some(s.stats.clone()))?
             }
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {

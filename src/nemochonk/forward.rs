@@ -16,6 +16,8 @@ use anyhow::Result;
 use half::f16;
 use rayon::prelude::*;
 
+mod mtp;
+
 /// Write the FFN hyper-connection output and, when another layer follows, immediately read the next layer's
 /// attention/router inputs from the new streams in the same dispatch. Returns true when the next layer is prefetched.
 #[allow(clippy::too_many_arguments)]
@@ -397,6 +399,12 @@ pub struct NemoModel<'a> {
     chk: Vec<Vec<f32>>,
     /// The same, right after each layer's mixer.
     chk_mid: Vec<Vec<f32>>,
+    /// The MTP head and its state (`mtp.rs`), once `attach_mtp` has loaded it.
+    mtp: Option<mtp::Head<'a>>,
+    /// The head's input row of every token of the last forward, while a head is attached.
+    rows: Vec<Vec<f32>>,
+    /// Verify buffers for the MTP pair (`mtp.rs`), allocated on first use.
+    mtp_vsnap: Option<VerifySnap>,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -1327,6 +1335,9 @@ impl<'a> NemoModel<'a> {
             force_host: false,
             chk: vec![],
             chk_mid: vec![],
+            mtp: None,
+            rows: vec![],
+            mtp_vsnap: None,
             _repacked: packs.boxes,
             _host_imports: Vec::new(),
             _host_maps: Vec::new(),
@@ -1441,6 +1452,8 @@ impl<'a> NemoModel<'a> {
         self.dev_rows = 0;
         for k in &mut self.kv { *k = Kv::default(); }
         self.toks.clear();
+        if let Some(h) = &mut self.mtp { h.reset(); h.active = true; }
+        self.rows.clear();
     }
 
     /// True when the attention K/V/index caches live on the device and support zero-copy prefix rollback.
@@ -1548,6 +1561,7 @@ impl<'a> NemoModel<'a> {
     pub fn rollback_to_prefix(&mut self, gdn: &GdnSnap, toks: &[u32]) -> bool {
         if !self.kv_dev || toks.len() > self.dev_rows { return false; }
         if !self.restore_gdn_snap(gdn) { return false; }
+        self.mtp_deactivate();
         self.toks.clear();
         self.toks.extend_from_slice(toks);
         self.dev_rows = toks.len();
@@ -1566,6 +1580,7 @@ impl<'a> NemoModel<'a> {
         self.toks.extend_from_slice(toks);
         self.dev_rows = dev_rows;
         self.kv_dev = true;
+        self.mtp_deactivate();
         true
     }
 
@@ -1909,7 +1924,11 @@ impl<'a> NemoModel<'a> {
         got
     }
 
-    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
+    pub fn step(&mut self, tok: u32) -> Vec<f32> {
+        let logits = self.forward(&[tok], true);
+        self.head_catch_up();
+        logits
+    }
 
     /// Dequantized row `tok` of `tok_embd`, kept in `emb_cache`.
     pub fn embed_tok(&self, tok: u32, dst: &mut [f32]) {
@@ -1933,6 +1952,17 @@ impl<'a> NemoModel<'a> {
     pub fn sparse_decode_calls(&self) -> usize { self.sparse_decode_calls }
 
     pub fn init_verify_snap(&mut self, max_nt: usize, n_taps: usize) -> anyhow::Result<VerifySnap> {
+        self.init_verify_snap_ex(max_nt, n_taps, false)
+    }
+
+    /// Like `init_verify_snap`, but ignores a transient PSI spike from the model load/preload burst
+    /// (still enforcing memory headroom and swap churn). Used by the MTP pair, whose snapshot is small
+    /// and first made right after attach; a plain decode falls back where this refuses.
+    pub fn init_verify_snap_relaxed(&mut self, max_nt: usize, n_taps: usize) -> anyhow::Result<VerifySnap> {
+        self.init_verify_snap_ex(max_nt, n_taps, true)
+    }
+
+    fn init_verify_snap_ex(&mut self, max_nt: usize, n_taps: usize, relaxed: bool) -> anyhow::Result<VerifySnap> {
         use crate::deepseek::mat::dev;
         self.open_gdev();
         anyhow::ensure!(!self.gdev.is_empty() && self.ndev.is_some(), "nemochonk: GPU device path required for speculative verify");
@@ -1956,15 +1986,23 @@ impl<'a> NemoModel<'a> {
             .and_then(|v| v.parse::<u64>().ok()).unwrap_or(20_000).min(60_000);
         let mut verify_err = None;
         let mut admitted = false;
-        for attempt in 0..=(verify_retry_ms / 100) as u32 {
+        if relaxed {
             let mut tr = self.admission.borrow_mut();
-            match tr.check_normal(pinned, need, reserve, 0).map(|_| ()) {
-                Ok(()) => { admitted = true; break; }
-                Err(e) => {
-                    verify_err = Some(e.to_string());
-                    drop(tr);
-                    if attempt as u64 * 100 >= verify_retry_ms { break; }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+            match tr.check_optional_headroom(pinned, need, reserve, 0, 0, f32::INFINITY).map(|_| ()) {
+                Ok(()) => admitted = true,
+                Err(e) => verify_err = Some(e.to_string()),
+            }
+        } else {
+            for attempt in 0..=(verify_retry_ms / 100) as u32 {
+                let mut tr = self.admission.borrow_mut();
+                match tr.check_normal(pinned, need, reserve, 0).map(|_| ()) {
+                    Ok(()) => { admitted = true; break; }
+                    Err(e) => {
+                        verify_err = Some(e.to_string());
+                        drop(tr);
+                        if attempt as u64 * 100 >= verify_retry_ms { break; }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                 }
             }
         }
@@ -2077,6 +2115,7 @@ impl<'a> NemoModel<'a> {
             }
             let t0 = std::time::Instant::now();
             out = self.forward_prefill_dev_ex(&xs, nt, p0, last, t0, None, Some((tap_layers, &taps_dev, &tap_tmp, &ones)), None, false);
+            self.head_catch_up();
             {
                 let d = dev::get().unwrap().lock().unwrap();
                 on_taps(&d, taps_dev.addr(), nt)?;
@@ -2250,6 +2289,7 @@ impl<'a> NemoModel<'a> {
             let n = (toks.len() - done).min(chunk.max(1));
             let last = done + n == toks.len();
             let out = self.forward(&toks[done..done + n], last);
+            self.head_catch_up();
             done += n;
             if last { self.hold_experts(); return Some(out); }
             crate::term::prefilled(n);
@@ -2275,6 +2315,36 @@ impl<'a> NemoModel<'a> {
             }
         }
         self.held = true;
+    }
+
+    /// A trunk layer, or the MTP head's layer at index `cfg.n_layer`.
+    fn layer_at(&self, il: usize) -> &Layer<'a> {
+        if il < self.layers.len() { &self.layers[il] } else { &self.mtp.as_ref().expect("nemochonk: MTP head").layer }
+    }
+
+    /// Append K, V and indexer keys of `nt` rows to a head/attention cache without running attention.
+    fn kv_extend(&self, il: usize, kv: &mut Kv, kp: &[f32], vp: &[f32], ik: &[f32], nt: usize) {
+        let Mixer::Attn { k_norm, .. } = &self.layer_at(il).mixer else { unreachable!() };
+        let cfg = &self.cfg;
+        let (hd, id) = (cfg.head_dim, cfg.idx_dim);
+        let max_rows = memory::host_kv_rows(cfg);
+        let host_rows = kv.k.len() / hd + nt;
+        memory::reserve_host_kv_rows(&mut kv.idx, host_rows, id, max_rows).expect("nemochonk: host K/V cache allocation");
+        memory::reserve_host_kv_rows(&mut kv.k, host_rows, hd, max_rows).expect("nemochonk: host K/V cache allocation");
+        memory::reserve_host_kv_rows(&mut kv.v, host_rows, hd, max_rows).expect("nemochonk: host K/V cache allocation");
+        let mut nk = vec![0f32; id];
+        for t in 0..nt {
+            layer_norm(&ik[t * id..(t + 1) * id], &k_norm.0, &k_norm.1, cfg.norm_eps, &mut nk);
+            kv.idx.extend(round_f16(&nk));
+            kv.k.extend(round_f16(&kp[t * hd..(t + 1) * hd]));
+            kv.v.extend(round_f16(&vp[t * hd..(t + 1) * hd]));
+        }
+    }
+
+    /// Stop drafting with the MTP head after a state restore that did not preserve its cache.
+    pub fn mtp_deactivate(&mut self) {
+        if let Some(h) = &mut self.mtp { h.deactivate(); }
+        self.rows.clear();
     }
 
     /// Expert `e`'s two matrices with their VRAM slots. A miss takes free room, and has no slot when there is none.
@@ -2848,6 +2918,21 @@ impl<'a> NemoModel<'a> {
                     .expect("nemochonk: verify batch head");
             }
         }
+        let mut mtp_rows_cap: Option<Vec<Vec<f32>>> = None;
+        if snap.is_none() && self.mtp.as_ref().is_some_and(|h| h.active) {
+            let d = lock();
+            let b = &*d.parts[0].be;
+            let flat = if let Some((cur_buf, _)) = batch_head {
+                b.get::<f32>(cur_buf, 0, nt * n).expect("nemochonk: MTP rows readback")
+            } else {
+                let tmp = b.alloc(4 * nt * n).expect("nemochonk: MTP rows buffer");
+                let nd = self.ndev.as_ref().unwrap();
+                b.nemo_read_batch(xs_dev.addr(), nd.head_read.addr(), nd.out_norm.addr(), tmp.addr(), n, eps, nt).expect("nemochonk: MTP rows read");
+                b.get::<f32>(&tmp, 0, nt * n).expect("nemochonk: MTP rows readback")
+            };
+            mtp_rows_cap = Some(flat.chunks_exact(n).map(|c| c.to_vec()).collect());
+        }
+        if let Some(r) = mtp_rows_cap { self.rows = r; }
         mark("head");
         let logits = if want {
             let dev_logits = if !self.dumping() {
@@ -2968,7 +3053,17 @@ impl<'a> NemoModel<'a> {
             if self.force_host { self.chk.push(xs[..3 * n].to_vec()); }
         }
         let mut logits = vec![];
-        if want {
+        let mtp_rows = self.mtp.as_ref().is_some_and(|h| h.active);
+        if mtp_rows {
+            let cur_all = self.read(&xs, &self.head_read, &self.out_norm);
+            self.rows = cur_all.chunks_exact(n).map(|c| c.to_vec()).collect();
+            if want {
+                let cur = &cur_all[(nt - 1) * n..];
+                self.tr("result_norm", -1, cur);
+                logits = vec![0f32; self.out_w.rows];
+                self.out_w.matvec(cur, &mut logits);
+            }
+        } else if want {
             let last = &xs[(nt - 1) * 3 * n..];
             let cur = self.read(last, &self.head_read, &self.out_norm);
             self.tr("result_norm", -1, &cur);
@@ -3222,12 +3317,23 @@ impl<'a> NemoModel<'a> {
             }
         }
         if self.kv_dev { self.dev_rows = p0 + 1; }
+        let mut mtp_row: Option<Vec<f32>> = None;
         let logits = if want {
             let d = lock();
             let logits = nd.head(&d, &self.out_w, cfg.eps).expect("nemochonk: head");
+            if self.mtp.as_ref().is_some_and(|h| h.active) {
+                mtp_row = Some(d.parts[0].be.get::<f32>(&nd.cur, 0, cfg.n_embd).expect("nemochonk: MTP head row readback"));
+            }
             if taps.is_some() { capture(&d, cfg.n_layer - 1); }
             logits
-        } else { vec![] };
+        } else {
+            if self.mtp.as_ref().is_some_and(|h| h.active) {
+                let d = lock();
+                mtp_row = nd.head_row(&d, nd.xs.addr(), cfg.eps);
+            }
+            vec![]
+        };
+        if let Some(row) = mtp_row { self.rows = vec![row]; }
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF 1 at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips [device streams]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
@@ -3359,7 +3465,7 @@ impl<'a> NemoModel<'a> {
     /// Attention layer: one K/V head, no positions, over the keys the indexer picks (all of them while the context is
     /// no longer than `top_k`).
     fn attention(&self, il: usize, curs: &[f32], p0: usize, kv: &mut Kv) -> Vec<f32> {
-        let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, q_norm, k_norm } = &self.layers[il].mixer else { unreachable!() };
+        let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, q_norm, k_norm } = &self.layer_at(il).mixer else { unreachable!() };
         let cfg = &self.cfg;
         let (nh, hd, n) = (cfg.n_head, cfg.head_dim, cfg.n_embd);
         let nt = curs.len() / n;
@@ -3413,7 +3519,7 @@ impl<'a> NemoModel<'a> {
             memory::HostSparseBackend::None => false,
         };
         if host_attention_gpu_sparse_ready(host_sparse_allowance, ndev_present, device_sparse_admitted, cuda_backend,
-                sel_on, fast(), self.force_host, self.dumping(), shape_ok, gpu_attn_disabled)
+                sel_on, fast(), self.force_host, self.dumping(), shape_ok, gpu_attn_disabled) && il < self.layers.len()
             && let Some(d) = crate::deepseek::mat::dev::get()
         {
             // Release the device lock before projecting the attention output.
@@ -3704,7 +3810,7 @@ impl<'a> NemoModel<'a> {
 
     /// Latent MoE: routing on `routed`, experts on its 768-wide projection, the shared expert on `curs`.
     fn moe(&self, il: usize, curs: &[f32], routed: &[f32], nt: usize) -> Vec<f32> {
-        let Some((_, _, Ffn::Moe { gate_inp, bias, lat_down, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let Some((_, _, Ffn::Moe { gate_inp, bias, lat_down, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layer_at(il).ffn else { unreachable!() };
         let cfg = &self.cfg;
         let (ne, nl) = (cfg.n_expert, cfg.latent);
         let n = cfg.n_embd;
@@ -3802,6 +3908,11 @@ impl<'a> NemoModel<'a> {
             let mut exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter()
                 .map(|(&e, uses)| { let (up, down) = self.cached_expert(up_exps, down_exps, e); (e, uses, up, down) }).collect();
             let resident = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu.is_some() && x.3.gpu.is_some();
+            if il >= self.layers.len() && std::env::var_os("STRATA_NEMO_MTP_TRACE").is_some() {
+                let r = exs.iter().filter(|x| resident(x)).count();
+                let g = exs.iter().filter(|x| x.2.gpu.is_some() || x.3.gpu.is_some()).count();
+                eprintln!("mtp head moe: {} experts, resident {r}, any_gpu {g}", exs.len());
+            }
             HITS[0].fetch_add(exs.iter().filter(|x| resident(x)).count() as u64, std::sync::atomic::Ordering::Relaxed);
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // The cache follows what the text routes to: the most used of the experts that missed may take the slots of
@@ -3915,7 +4026,7 @@ impl<'a> NemoModel<'a> {
 
     /// The latent sums of a MoE layer: normed, projected back up, and the shared expert's rows added.
     fn moe_finish(&self, il: usize, sums: Vec<Vec<f32>>, shared: Vec<f32>, nt: usize) -> Vec<f32> {
-        let Some((_, _, Ffn::Moe { lat_up, routed_norm, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let Some((_, _, Ffn::Moe { lat_up, routed_norm, down_sh, .. })) = &self.layer_at(il).ffn else { unreachable!() };
         let (cfg, nl) = (&self.cfg, self.cfg.latent);
         debug_assert_eq!(sums.len(), nt);
         let mut latent = vec![0f32; nt * nl];
