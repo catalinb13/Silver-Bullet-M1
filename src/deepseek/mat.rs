@@ -414,6 +414,8 @@ pub(crate) mod dev {
         /// they bypass admission, grow the same memory as a full layer, and still take the slow
         /// per-expert fallback. Missing experts use bounded staging/CPU paths instead.
         deny_expert_fill: bool,
+        /// Optional cap on bytes of dynamically filled per-expert cache slots (0 = no cap).
+        fill_cap: usize,
         /// Merged host pointer ranges registered through `pin_host` for zero-copy access
         /// (whole-file `STRATA_MAP_EXPERTS` and private spilled-expert mappings). Kept sorted so
         /// `resident` recognizes imported host data before a `mapped_tensor` id exists in O(log n).
@@ -2359,6 +2361,11 @@ pub(crate) mod dev {
         }
         /// Register an imported host tensor as a normal bulk-resident pair (no allocation, no eviction).
         pub(crate) fn set_deny_expert_fill(&mut self, deny: bool) { self.deny_expert_fill = deny; }
+        pub(crate) fn set_fill_cap(&mut self, cap: usize) { self.fill_cap = cap; }
+        pub(crate) fn expert_cache_bytes(&self) -> usize {
+            self.ex.values().filter(|&&p| !self.pinned.contains(&self.exs[p].1))
+                .map(|&p| self.tensor(self.exs[p].0).bytes()).sum()
+        }
         pub(crate) fn nemo_register_mapped(&mut self, data_ptr: usize, base: u64, len: usize, stride: usize, soa: bool) {
             self.add_host_range(data_ptr, len);
             self.nemo_bulk.insert(data_ptr, (Buf::new(base, len, ()), base, stride, soa));
@@ -2649,6 +2656,7 @@ pub(crate) mod dev {
                     .or_else(|| (0..self.parts.len()).filter_map(|d| room(self, d).map(|r| (r, d))).max().map(|(_, d)| d)),
             };
             if !replay && let Some(d) = pick {
+                if self.fill_cap > 0 && self.expert_cache_bytes().saturating_add(data.len()) > self.fill_cap { return None; }
                 let i = self.upload_expert(d, data, ty, rows, cols, scale)?;
                 self.parts[d].fills += 1;
                 self.ex.insert(k, self.exs.len());

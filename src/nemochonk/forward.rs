@@ -412,6 +412,15 @@ pub struct NemoModel<'a> {
     /// Optional direct-read slab stream for staged routed experts (`STRATA_NEMO_STREAM=1` enables it; opt-in until it
     /// beats the mapped-file path on cold storage).
     stream: Option<stream::NemoStream>,
+    /// Per-expert decode use counts for adapting the bounded hot-expert cache (`STRATA_NEMO_HOT_MB`).
+    hot_uses: std::sync::Mutex<(Vec<f32>, f32)>,
+    /// The hot-expert cache was seeded from the first prompt; later prompts only refresh its use counts.
+    hot_seeded: std::sync::atomic::AtomicBool,
+    hot_enabled: bool,
+    hot_mb: usize,
+    hot_every: u64,
+    hot_swaps: usize,
+    hot_gain: f32,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -607,6 +616,8 @@ impl Drop for RepackTmpGuard {
 }
 
 fn gpu_moe_min() -> usize { std::env::var("STRATA_NEMO_GPU_MOE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(48) }
+static HOT_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOT_MISS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn hc(g: &Gguf, il: usize, what: &str) -> Result<Hc> {
     let v = |n: &str| vec_f32(g, &format!("blk.{il}.hc_{what}_{n}.weight"));
@@ -1118,6 +1129,9 @@ fn import_spilled_experts(
 
 impl Drop for NemoModel<'_> {
     fn drop(&mut self) {
+        if std::env::var_os("STRATA_NEMO_HOT_TRACE").is_some() {
+            eprintln!("HOT_ROUTES hits={} misses={}", HOT_HIT.load(std::sync::atomic::Ordering::Relaxed), HOT_MISS.load(std::sync::atomic::Ordering::Relaxed));
+        }
         if std::env::var_os("STRATA_NEMO_STREAM_TRACE").is_some()
             && let Some(s) = &self.stream {
             let st = s.stats();
@@ -1353,6 +1367,13 @@ impl<'a> NemoModel<'a> {
             mtp_vsnap: None,
             uses: Default::default(),
             stream: None,
+            hot_uses: Default::default(),
+            hot_seeded: Default::default(),
+            hot_enabled: std::env::var("STRATA_NEMO_HOT_MB").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|v| v > 0),
+            hot_mb: std::env::var("STRATA_NEMO_HOT_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0),
+            hot_every: std::env::var("STRATA_NEMO_HOT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
+            hot_swaps: std::env::var("STRATA_NEMO_HOT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
+            hot_gain: std::env::var("STRATA_NEMO_HOT_GAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02),
             _repacked: packs.boxes,
             _host_imports: Vec::new(),
             _host_maps: Vec::new(),
@@ -1451,7 +1472,9 @@ impl<'a> NemoModel<'a> {
             let runtime_cache = std::env::var("STRATA_NEMO_RUNTIME_CACHE").as_deref() != Ok("0")
                 && (missing_bulk == 0 || std::env::var("STRATA_NEMO_RUNTIME_CACHE").as_deref() == Ok("1"));
             dev.set_deny_expert_fill(missing_bulk > 0 && !runtime_cache);
-            if missing_bulk > 0 && !runtime_cache {
+            let hot_mb = std::env::var("STRATA_NEMO_HOT_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            dev.set_fill_cap(if missing_bulk > 0 { hot_mb.saturating_mul(1 << 20) } else { 0 });
+            if missing_bulk > 0 && !runtime_cache && hot_mb == 0 {
                 crate::say!("nemochonk: {} MoE layers lack mapped/bulk coverage; runtime per-expert cache fill disabled (bounded staging/CPU for missing layers)", missing_bulk);
             }
             drop(dev);
@@ -1498,6 +1521,7 @@ impl<'a> NemoModel<'a> {
         if let Some(h) = &mut self.mtp { h.reset(); h.active = true; }
         self.rows.clear();
         *self.uses.lock().unwrap() = Default::default();
+        *self.hot_uses.lock().unwrap() = Default::default();
     }
 
     /// True when the attention K/V/index caches live on the device and support zero-copy prefix rollback.
@@ -2401,6 +2425,18 @@ impl<'a> NemoModel<'a> {
     fn reseed_experts(&self) {
         let max: usize = std::env::var("STRATA_NEMO_RESEED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
         let (uses, nt) = std::mem::take(&mut *self.uses.lock().unwrap());
+        let hot_mb = self.hot_mb;
+        if hot_mb > 0 {
+            if !self.hot_seeded.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                *self.hot_uses.lock().unwrap() = Default::default();
+                self.seed_hot_experts(&uses, hot_mb);
+            } else {
+                let mut hu = self.hot_uses.lock().unwrap();
+                hu.0 = uses;
+                hu.1 = nt.max(1.0);
+            }
+            return;
+        }
         if self.fixed || max == 0 || nt < 64.0 || std::env::var_os("STRATA_NEMO_NOADMIT").is_some() { return; }
         let Some(d) = crate::deepseek::mat::dev::get() else { return };
         let (t0, ne) = (std::time::Instant::now(), self.cfg.n_expert);
@@ -2417,6 +2453,111 @@ impl<'a> NemoModel<'a> {
             d.reseed(&all, 0.02, max)
         };
         if std::env::var_os("STRATA_DS_PROF").is_some() { eprintln!("PROF reseed: {n} experts in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3); }
+    }
+
+    /// Seed a bounded VRAM hot-expert cache for layers that have no bulk/zero-copy coverage, using the prompt's
+    /// expert-use counts. Selected experts stay resident for decode; the remaining capacity fills missed routed
+    /// experts on first use, and later decode hotness swaps slots via `Dev::reseed`.
+    fn seed_hot_experts(&self, uses: &[f32], hot_mb: usize) {
+        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let ne = self.cfg.n_expert;
+        let t0 = std::time::Instant::now();
+        let mut staged = vec![false; self.layers.len()];
+        {
+            let mut dev = d.lock().unwrap();
+            for (il, l) in self.layers.iter().enumerate() {
+                if let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &l.ffn {
+                    staged[il] = !dev.nemo_bulk_has(up_exps.data.as_ptr() as usize)
+                        && !dev.nemo_bulk_has(down_exps.data.as_ptr() as usize);
+                }
+            }
+            if !staged.iter().any(|&x| x) { return; }
+            dev.set_fill_cap(hot_mb.saturating_mul(1 << 20));
+            dev.set_deny_expert_fill(false);
+        }
+        // Rank experts within each staged layer, then merge by count so equal-count experts spread across layers.
+        let mut cands: Vec<(f32, usize, usize, usize, usize)> = Vec::new();
+        for il in 0..self.layers.len() {
+            if !staged[il] { continue; }
+            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layers[il].ffn else { continue };
+            let pair = up_exps.rows / ne * up_exps.ty.row_bytes(up_exps.cols as u64)
+                + down_exps.rows / ne * down_exps.ty.row_bytes(down_exps.cols as u64);
+            let mut ids: Vec<(f32, usize)> = (0..ne).map(|e| (uses.get(il * ne + e).copied().unwrap_or(0.0), e)).collect();
+            ids.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (rank, (count, e)) in ids.into_iter().enumerate() {
+                if count <= 0.0 { break; }
+                cands.push((count, rank, il, e, pair));
+            }
+        }
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let budget = hot_mb.saturating_mul(1 << 20);
+        let (mut used, mut seeded, mut uploaded) = (0usize, 0usize, 0usize);
+        for &(_count, _rank, il, e, pair) in &cands {
+            if used.saturating_add(pair) > budget { continue; }
+            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layers[il].ffn else { continue };
+            let up = up_exps.expert_opt(e, ne, false);
+            let down = down_exps.expert_opt(e, ne, false);
+            used += pair;
+            if up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED)
+                && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED)
+            {
+                seeded += 1;
+                uploaded += pair;
+            }
+        }
+        if std::env::var_os("STRATA_NEMO_HOT_TRACE").is_some() {
+            eprintln!("HOT_SEED budget={hot_mb}MiB seeded={seeded} uploaded={:.1}MiB candidates={} in {:.0} ms",
+                uploaded as f64 / 1048576.0, cands.len(), t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+
+    /// Periodically swap the staged-layer hot-expert slots using actual decode use counts (`STRATA_NEMO_HOT_MB`
+    /// enables the cache; `STRATA_NEMO_HOT_EVERY` steps per adaptation, `STRATA_NEMO_HOT_SWAPS` max swaps per step).
+    fn maybe_adapt_hot(&mut self) {
+        if !self.hot_enabled { return; }
+        let every = self.hot_every;
+        if every == 0 { return; }
+        let (freq, step) = {
+            let mut hu = self.hot_uses.lock().unwrap();
+            hu.1 += 1.0;
+            let step = hu.1 as u64;
+            if step % every != 0 { return; }
+            let total = hu.1.max(1.0);
+            let freq: Vec<f32> = hu.0.iter().map(|&c| c / total).collect();
+            (freq, step)
+        };
+        let Some(dev) = crate::deepseek::mat::dev::get() else { return };
+        let ne = self.cfg.n_expert;
+        let staged: Vec<usize> = {
+            let d = dev.lock().unwrap();
+            self.layers.iter().enumerate().filter_map(|(il, l)| match &l.ffn {
+                Some((_, _, Ffn::Moe { up_exps, down_exps, .. }))
+                    if !d.nemo_bulk_has(up_exps.data.as_ptr() as usize)
+                        && !d.nemo_bulk_has(down_exps.data.as_ptr() as usize) => Some(il),
+                _ => None,
+            }).collect()
+        };
+        if staged.is_empty() { return; }
+        let mut all: Vec<([(&[u8], crate::quant::GgmlType, usize, usize, f32); 2], f32)> = Vec::with_capacity(staged.len() * ne);
+        for &il in &staged {
+            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layers[il].ffn else { continue };
+            let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
+            for e in 0..ne {
+                let n = freq.get(il * ne + e).copied().unwrap_or(0.0);
+                all.push(([mat(up_exps.expert_host(e, ne)), mat(down_exps.expert_host(e, ne))], n));
+            }
+        }
+        let gain = self.hot_gain;
+        let swaps = self.hot_swaps;
+        let t0 = std::time::Instant::now();
+        let n = {
+            let mut d = dev.lock().unwrap();
+            let _ = d.parts[0].be.sync();
+            d.reseed(&all, gain, swaps)
+        };
+        if n > 0 && std::env::var_os("STRATA_NEMO_HOT_TRACE").is_some() {
+            eprintln!("HOT_ADAPT step={step} swapped={n} in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
 
     /// Adds a prompt chunk's uses of layer `il`'s experts to `uses`.
@@ -3365,17 +3506,34 @@ impl<'a> NemoModel<'a> {
                         let mut pairs = Vec::with_capacity(sel.len());
                         let stage_dev = std::env::var_os("STRATA_NEMO_NO_DEV_STAGE").is_none();
                         let mut all_resident = true;
+                        let mut staged_any = false;
                         for (j, &(e, wt)) in sel.iter().enumerate() {
                             let mut up = up_exps.expert_opt(e, cfg.n_expert, false);
                             let mut down = down_exps.expert_opt(e, cfg.n_expert, false);
+                            if self.hot_enabled {
+                                let cached = up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED)
+                                    && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
+                                if cached {
+                                    HOT_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                } else {
+                                    HOT_MISS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
                             if up.gpu.is_none() || down.gpu.is_none() {
                                 if !stage_dev { all_resident = false; break; }
+                                staged_any = true;
                                 if up.gpu.is_none() { up = up.staged(); }
                                 if down.gpu.is_none() { down = down.staged(); }
                             }
                             ups.push(up);
                             downs.push(down);
                             pairs.push(vec![(0usize, j, wt)]);
+                        }
+                        if staged_any && self.hot_enabled {
+                            let ne = cfg.n_expert;
+                            let mut hu = self.hot_uses.lock().unwrap();
+                            hu.0.resize((self.layers.len() + self.mtp.is_some() as usize) * ne, 0.0);
+                            for &(e, _) in &sel { hu.0[il * ne + e] += 1.0; }
                         }
                         let fired = all_resident && {
                             let d = lock();
@@ -3450,6 +3608,7 @@ impl<'a> NemoModel<'a> {
             vec![]
         };
         if let Some(row) = mtp_row { self.rows = vec![row]; }
+        if self.hot_enabled && !self.dumping() { self.maybe_adapt_hot(); }
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF 1 at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips [device streams]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
