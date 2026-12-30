@@ -22,9 +22,12 @@ void main() {
     uint qa = (t * p.nh + qh) * hd;
     for (uint i = tid; i < hd; i += 128u) sq[i] = p.q.v[qa + i];
     barrier();
-    uint lo = (p.swa != 0u && p.start + t + 1u > p.win) ? (p.start + t + 1u - p.win) : 0u;
-    // Sliding-window draft layers are causal; the full-attention layer sees the whole draft block.
-    uint hi = (p.swa != 0u) ? (p.start + t + 1u) : (p.start + p.b_len);
+    // DFlash2 is non-causal; all query rows in the block attend all proposal
+    // keys. A sliding layer keeps the last (win - 1) context keys plus the
+    // proposal block, matching the reference RotatingKVCache + block concat.
+    uint keep = p.win > 0u ? p.win - 1u : 0u;
+    uint lo = (p.swa != 0u && p.start > keep) ? (p.start - keep) : 0u;
+    uint hi = p.start + p.b_len;
     float acc = 0.0;
     float m = -3.0e38, l = 0.0;
     // Exact online softmax: each thread owns d = tid (for hd == 128, 1 elem/thread!).

@@ -36,8 +36,11 @@ void main() {
     uint qa = (t * p.nh + h) * p.hd;
 #ifdef DRAFT
     uint stride = p.nkv * 128u, base = (h / (p.nh / p.nkv)) * 128u;
-    uint end = p.start + (p.swa != 0u ? t + 1u : p.nt);
-    uint first = p.swa != 0u && end > p.win ? end - p.win : 0u;
+    // DFlash2 is non-causal: all block rows attend all proposal keys. A
+    // sliding layer keeps the last (win - 1) context keys plus the block.
+    uint end = p.start + p.nt;
+    uint keep = p.win > 0u ? p.win - 1u : 0u;
+    uint first = p.swa != 0u && p.start > keep ? p.start - keep : 0u;
     float q = p.q.v[qa + tid];
 #else
     uint stride = 256u, base = 0u, first = 0u, end = p.start + t + 1u;

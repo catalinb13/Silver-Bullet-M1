@@ -1420,8 +1420,10 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                 let mut want_o = vec![0f32; b_len * nh * hd];
                 let kv_dim = nkv * hd;
                 for t in 0..b_len {
-                    let lo = if swa { (start + t + 1).saturating_sub(win) } else { 0 };
-                    let hi = if swa { start + t + 1 } else { start + b_len };
+                    // DFlash2 is non-causal: all block rows attend all proposal keys and
+                    // sliding layers keep (win - 1) context keys plus the block.
+                    let lo = if swa { start.saturating_sub(win.saturating_sub(1)) } else { 0 };
+                    let hi = start + b_len;
                     for qh in 0..nh {
                         let kh = qh / (nh / nkv);
                         let qv = &q[(t * nh + qh) * hd..(t * nh + qh + 1) * hd];
