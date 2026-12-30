@@ -123,7 +123,7 @@ struct Kv {
 
 pub struct VerifySnap {
     graph_tag: u64,
-    cap: usize,
+    pub(crate) cap: usize,
     ch: usize,
     state_len: usize,
     prev_conv: Vec<Option<crate::backend::Buf>>,
@@ -1206,22 +1206,27 @@ fn open_cuda_backend() -> bool {
 impl<'a> NemoModel<'a> {
     /// Load without reserving DFlash/verify buffers; callers that will attach a draft must use
     /// `new_with_draft(g, true)` before opening the model (the CLI generate/serve paths do).
-    pub fn new(g: &'a Gguf) -> Result<Self> { Self::new_with_runtime(g, false, false) }
+    pub fn new(g: &'a Gguf) -> Result<Self> { Self::new_with_runtime(g, false, false, 0) }
 
     /// Load a target model sized for a DFlash draft (draft + verify snapshot reserves included).
-    pub fn new_with_draft(g: &'a Gguf, draft: bool) -> Result<Self> { Self::new_with_runtime(g, draft, false) }
+    pub fn new_with_draft(g: &'a Gguf, draft: bool) -> Result<Self> { Self::new_with_runtime(g, draft, false, 0) }
 
     /// Target model sized for a DFlash draft and/or an MTP head pair snapshot.
-    pub fn new_with_draft_mtp(g: &'a Gguf, draft: bool, mtp: bool) -> Result<Self> { Self::new_with_runtime(g, draft, mtp) }
+    pub fn new_with_draft_mtp(g: &'a Gguf, draft: bool, mtp: bool) -> Result<Self> { Self::new_with_draft_mtp_spec(g, draft, mtp, 0) }
 
-    fn new_with_runtime(g: &'a Gguf, draft: bool, mtp: bool) -> Result<Self> {
+    /// Like `new_with_draft_mtp`, also reserving a verify snapshot of `ngram_nt` rows for context suffix/ngram drafts.
+    pub fn new_with_draft_mtp_spec(g: &'a Gguf, draft: bool, mtp: bool, ngram_nt: usize) -> Result<Self> {
+        Self::new_with_runtime(g, draft, mtp, ngram_nt)
+    }
+
+    fn new_with_runtime(g: &'a Gguf, draft: bool, mtp: bool, ngram_nt: usize) -> Result<Self> {
         let cfg = NemoConfig::from_gguf(g)?;
         // Size the off-budget reserve from this model's config before the first `dev::get()` opens
         // the weight budget. Production CLI paths call `own_reserve` with the same runtime options;
         // direct callers get unused draft/verify terms excluded unless they pass `draft = true`.
         let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
             .filter(|n| (1..=(1 << 20)).contains(n)).unwrap_or(memory::DEFAULT_CHUNK);
-        let reserve_opts = memory::ReserveOptions::from_env_runtime_mtp(chunk, draft, mtp);
+        let reserve_opts = memory::ReserveOptions::from_env_runtime_mtp_spec(chunk, draft, mtp, ngram_nt);
         let breakdown = memory::reserve_breakdown(&cfg, &reserve_opts);
         let reserve = breakdown.total;
         // Non-unified (discrete) budgets leave only the device-side reserve free; unified budgets

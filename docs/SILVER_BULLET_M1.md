@@ -345,6 +345,64 @@ Remaining MTP gaps / next levers:
 - Adaptive plain fallback if MTP acceptance/low min-p skips make speculative
   decode slower than single-token decode on an unusual prompt.
 
+## 9. NemoChonk context suffix / n-gram decoding (experiment)
+
+Implemented `--spec-type` for NemoChonk (branch `experiment`, not ported to
+`main` yet):
+
+- `src/ngram.rs` `NgramDrafter` is now wired into NemoChonk. `suffix_decode`
+  handles standalone context suffix/ngram drafting; `spec_decode` accepts a
+  `NgramDrafter` and prefers its draft when non-empty, falling back to DFlash2
+  on no match. Standalone `--spec-type` takes precedence over `--mtp-model`
+  (warned in `own_warn`); suffix + DFlash2 is supported in `generate` and
+  `serve`.
+- Exact sampled verification treats the deterministic suffix proposal as
+  `q(d)=1`: `verify_ngram_draft` uses `Sampler::accept_topk` / `accept` and new
+  `Sampler::accept_filtered`; greedy verification uses top-1 logits (or fused
+  argmax at widths two/four). `NgramDrafter` history is begun from `m.toks`
+  after prefill and advanced with accepted tokens on every path.
+- Snapshot reservation is sized by new
+  `ReserveOptions::from_env_runtime_mtp_spec` /
+  `NemoModel::new_with_draft_mtp_spec`: width `min(draft_max + 1,
+  MAX_VERIFY_NT=16)`. At default `--spec-draft-n-max 16` this adds about 444
+  MiB of verify snapshot/reserve; at `--spec-draft-n-max 3` about 108 MiB.
+- Verification width matters on NemoChonk: `forward_prefill_dev_ex` uses the
+  direct GPU MoE route only for `nt <= 4` unless `STRATA_NEMO_DIRECT_WIDE=1`;
+  wider suffix blocks go through grouped verify (slower, and batched numerics
+  can move a near-tie greedy token). DFlash2's `STRATA_NEMO_FUSE_VERIFY=1`
+  path handled wider suffix rounds with output parity in measurements.
+
+Measured (COMMON env, `--ctx 2048 --threads 8 -n 128`, greedy unless noted):
+
+- Prompt repeating a sentence (`Repeat the following sentence three times...`)
+  DFlash2 alone: 78 rounds, 50/78 drafts accepted, total 2638.6 ms (48.5
+  tok/s). DFlash2 + `--spec-type suffix --spec-draft-n-max 3`: 51 rounds,
+  77/103 drafts accepted, 27 suffix rounds accepting 64/79 suffix drafts,
+  draft 95.1 ms, verify 2191.9 ms, total 2291.9 ms
+  (**55.85 tok/s**, +15%), greedy output byte-identical to plain/DFlash2.
+  Default suffix width 16: 33 rounds, 95/144 drafts accepted, 10 suffix rounds
+  82/121 accepted, total 2497.7 ms (**51.25 tok/s**), same output.
+- Standalone suffix on the same prompt: `--spec-draft-n-max 1` (nt=2 direct)
+  decoded 128 tokens in 2656.5 ms vs plain 2857.7 ms, output byte-identical;
+  cap 3 ended at EOS after 86 tokens in 1860.7 ms; default cap 16 was
+  3035.7 ms vs plain 2857.7 ms because wide grouped verify plus rejected draft
+  rows outweighed acceptance. Standalone suffix is therefore modest on its own;
+  DFlash2 hybrid is the useful mode.
+- DFlash2 + suffix cap 3 on ordinary prompts: CODE greedy 2642.5 ms (48.06
+  tok/s; 2 suffix rounds), CODE sampled 2752.5 ms (46.50; 1 suffix round),
+  PROSE greedy 2973.9 ms vs DFlash2-only 2951.2 ms (same 85 rounds / 42
+  accepted; within noise), PROSE sampled 2901.6 ms (43.77; 2 suffix rounds).
+- Server smoke tests passed for standalone suffix (`done` timing) and
+  DFlash2+suffix (`timings.draft_n=10, draft_n_accepted=8`, label
+  `FlashCascade (DFlash + suffix/ngram)`).
+
+Tests: `forge test --lib nemochonk` 72/72; `ops` new filtered-accept parity
+test passes; `memory` reserve-width test extended and passes.
+
+Practical recommendation: use `--spec-type suffix --spec-draft-n-max 3`
+with DFlash2 for repetitive work; do not expect standalone default-width
+suffix to beat plain decode because `nt > 4` leaves the direct verify path.
+
 ## Recommended production invocation
 
 ```bash

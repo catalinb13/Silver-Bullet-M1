@@ -201,6 +201,17 @@ impl ReserveOptions {
         opts
     }
 
+    /// `from_env_runtime_mtp` plus an optional context suffix/ngram verify width (`ngram_nt` includes the anchor
+    /// row, so a 15-token suffix draft reserves 16 rows). The widest requested verifier wins.
+    pub fn from_env_runtime_mtp_spec(chunk: usize, draft: bool, mtp: bool, ngram_nt: usize) -> Self {
+        let mut opts = Self::from_env_runtime_mtp(chunk, draft, mtp);
+        let want = ngram_nt.min(MAX_VERIFY_NT);
+        if want > opts.max_verify_nt {
+            opts.max_verify_nt = want;
+        }
+        opts
+    }
+
     pub fn from_env_runtime_with(
         chunk: usize,
         draft: bool,
@@ -1668,6 +1679,15 @@ mod tests {
             ("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"),
             ("STRATA_DFLASH_BLOCK", "2"), ("STRATA_DFLASH_COPY_MIN", "1")][..]), false);
         assert_eq!(dcopy.max_verify_nt, 4, "copy_min forces at least four rows");
+        let spec = ReserveOptions::from_env_runtime_mtp_spec(512, false, false, 8);
+        assert_eq!(spec.max_verify_nt, 8);
+        assert_eq!(spec.draft_bytes, 0);
+        assert!(reserve_breakdown(&cfg_short, &spec).verify_snap > reserve_breakdown(&cfg_short, &d2).verify_snap);
+        let spec_draft = ReserveOptions::from_env_runtime_mtp_spec(512, true, false, 8);
+        assert_eq!(spec_draft.max_verify_nt, 8);
+        assert_eq!(spec_draft.draft_bytes, DRAFT_ALLOWANCE);
+        let spec_cap = ReserveOptions::from_env_runtime_mtp_spec(512, false, false, 99);
+        assert_eq!(spec_cap.max_verify_nt, MAX_VERIFY_NT);
         // Explicit host-sparse reservation restores the defensive Vulkan allowance.
         let hs = ReserveOptions::from_env_runtime_with(512, false, env(&[
             ("STRATA_NEMO_FAST", "1"), ("STRATA_DS_GPU", "1"), ("STRATA_DS_BACKEND", "vulkan"),

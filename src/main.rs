@@ -901,9 +901,14 @@ impl Engine {
             let ctx = rusting_strata::ctx_limit(trained);
             let (reserve, device_reserve) = match rusting_strata::nemochonk::NemoConfig::from_gguf(g) {
                 Ok(cfg) => {
-                    let mtp = self.draft_model.is_none() && (self.mtp_model.is_some() || self.mtp.is_some_and(|n| n > 0));
-                    let opts = rusting_strata::nemochonk::memory::ReserveOptions::from_env_runtime_mtp(
-                        chunk, self.draft_model.is_some(), mtp);
+                    let ngram_cfg = self.ngram_config().unwrap_or_default();
+                    let ngram_nt = if ngram_cfg.is_enabled() {
+                        (ngram_cfg.draft_max + 1).min(rusting_strata::nemochonk::memory::MAX_VERIFY_NT)
+                    } else { 0 };
+                    let mtp = ngram_nt == 0 && self.draft_model.is_none()
+                        && (self.mtp_model.is_some() || self.mtp.is_some_and(|n| n > 0));
+                    let opts = rusting_strata::nemochonk::memory::ReserveOptions::from_env_runtime_mtp_spec(
+                        chunk, self.draft_model.is_some(), mtp, ngram_nt);
                     let b = rusting_strata::nemochonk::memory::reserve_breakdown(&cfg, &opts);
                     (b.total, b.device_only)
                 }
@@ -1420,9 +1425,13 @@ impl Engine {
             if self.spec_type != "none" { say!("warning: '{arch}' models do not support --spec-type: ignored"); }
             return;
         }
-        // NemoChonk drafts with DFlash2 (`--draft-model`) or its optional MTP head (`--mtp-model`); no n-grams.
+        // NemoChonk drafts with DFlash2 (`--draft-model`), its optional MTP head (`--mtp-model`), or
+        // context suffix/ngram drafting (`--spec-type`). Suffix/ngram combines with DFlash2; standalone
+        // suffix/ngram takes precedence over MTP.
         if arch == rusting_strata::nemochonk::ARCH {
-            if self.spec_type != "none" { say!("warning: '{arch}' models do not support --spec-type: ignored"); }
+            if self.spec_type != "none" && self.draft_model.is_none() && mtp {
+                say!("warning: '{arch}' --spec-type runs context suffix/ngram drafting; --mtp/--mtp-model is ignored");
+            }
             if self.draft_model.is_some() && self.mtp_model.is_some() {
                 say!("warning: '{arch}' got both --draft-model and --mtp-model: DFlash2 takes precedence");
             }
@@ -3236,7 +3245,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let draft = open_mtp_gguf(engine.draft_model.as_deref())?;
                 let mtp = if draft.is_none() { open_mtp_gguf(engine.mtp_model.as_deref())? } else { None };
                 let _live = term::Live::start();
-                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), draft.as_ref(), mtp.as_ref());
+                let ngram_cfg = engine.ngram_config()?;
+                return rusting_strata::nemochonk::chat::generate(&g, &prompt, n, engine.sampler(), draft.as_ref(), mtp.as_ref(), ngram_cfg);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -3800,7 +3810,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let _live = term::Live::start();
                 let effort = rusting_strata::nemochonk::chat::effort(Some(think), engine.reasoning_effort.as_deref());
                 let mtp = open_mtp_gguf(engine.mtp_model.as_deref())?;
-                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, mtp.as_ref());
+                let ngram_cfg = engine.ngram_config()?;
+                return rusting_strata::nemochonk::chat::chat(&g, system, n, effort, engine.sampler(), engine.thinking_budget, mtp.as_ref(), ngram_cfg);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
@@ -6835,7 +6846,8 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
                 engine.own_threads();
                 aux_g = open_mtp_gguf(engine.draft_model.as_deref())?;
                 mtp_g = if aux_g.is_none() { open_mtp_gguf(engine.mtp_model.as_deref())? } else { None };
-                rusting_strata::nemochonk::chat::serve_with_stats(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, aux_g.as_ref(), mtp_g.as_ref(), Some(s.stats.clone()))?
+                let ngram_cfg = engine.ngram_config()?;
+                rusting_strata::nemochonk::chat::serve_with_stats(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, aux_g.as_ref(), mtp_g.as_ref(), Some(s.stats.clone()), ngram_cfg)?
             }
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {

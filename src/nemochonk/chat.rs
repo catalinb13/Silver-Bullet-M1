@@ -3,6 +3,7 @@
 //! recurrent state kept across requests while the new prompt extends them.
 //! Tool calls (`[TOOL_CALLS]name[ARGS]{..}`) go out as OpenAI `tool_calls`, `tool_choice` is enforced; images are refused.
 use super::forward::NemoModel;
+use crate::ngram::{NgramConfig, NgramDrafter};
 use crate::{chat::{Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{BufRead, Write};
@@ -448,6 +449,191 @@ fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Ste
     (out, false)
 }
 
+/// Verify `vtoks = [anchor, draft...]` for a context suffix/ngram proposal and return `(p0, matched, correction)`.
+/// Greedy verification compares target argmax tokens; sampled verification treats the deterministic proposal as
+/// `q(d)=1` and uses exact rejection sampling (`accept_topk` / `accept` / `accept_filtered`).
+fn verify_ngram_draft(
+    m: &mut NemoModel,
+    snap: &super::forward::VerifySnap,
+    smp: &mut Sampler,
+    vtoks: &[u32],
+) -> Result<(usize, usize, u32)> {
+    let nt = vtoks.len();
+    let k_eff = nt - 1;
+    if smp.temp <= 0.0 {
+        let use_argmax = matches!(nt, 2 | 4);
+        let (p0, fused) = if use_argmax {
+            m.verify_block_argmax(vtoks, snap, &[])?
+        } else {
+            (m.verify_block(vtoks, snap, &[])?, false)
+        };
+        let top = if fused {
+            m.read_verify_argmax(snap, nt)?.context("nemochonk verify: fused argmax returned None")?
+        } else {
+            m.read_verify_logits_topk(snap, nt, 1)?.context("nemochonk verify: topk_rows returned None")?
+        };
+        let mut matched = 0usize;
+        let mut c = top[0].0;
+        for j in 0..k_eff {
+            let want = top[j].0;
+            if want == vtoks[j + 1] {
+                matched += 1;
+                c = top[j + 1].0;
+            } else {
+                c = want;
+                break;
+            }
+        }
+        return Ok((p0, matched, c));
+    }
+    const TOPK: usize = 32;
+    let p0 = m.verify_block(vtoks, snap, &[])?;
+    let mut topk = None;
+    if smp.can_use_topk(TOPK) {
+        if let Some(t) = m.read_verify_logits_topk(snap, nt, TOPK)? {
+            if t.len() == nt * TOPK && (0..nt).all(|r| smp.topk_ready(&t[r * TOPK..(r + 1) * TOPK])) {
+                topk = Some(t);
+            }
+        }
+    }
+    let mut matched = 0usize;
+    let mut c = 0u32;
+    if let Some(tk) = topk.as_deref() {
+        for j in 0..k_eff {
+            let row = &tk[j * TOPK..(j + 1) * TOPK];
+            match smp.accept_topk(row, vtoks[j + 1] as usize)? {
+                Some(None) => matched += 1,
+                Some(Some(x)) => { c = x as u32; break; }
+                None => bail!("nemochonk: exact suffix top-k acceptance fell back"),
+            }
+        }
+        if matched == k_eff {
+            c = smp.pick_topk(&tk[k_eff * TOPK..(k_eff + 1) * TOPK])?
+                .context("nemochonk: exact suffix top-k bonus fell back")? as u32;
+        }
+    } else {
+        let full = m.read_verify_logits(snap, nt)?;
+        let nv = m.cfg.n_vocab;
+        for j in 0..k_eff {
+            let row = &full[j * nv..(j + 1) * nv];
+            match smp.accept(row, vtoks[j + 1] as usize)? {
+                None => matched += 1,
+                Some(x) => { c = x as u32; break; }
+            }
+        }
+        if matched == k_eff {
+            c = smp.pick(&full[k_eff * nv..(k_eff + 1) * nv])? as u32;
+        }
+    }
+    Ok((p0, matched, c))
+}
+
+/// Standalone context suffix/ngram speculative decode for NemoChonk without a model drafter. Proposals come from the
+/// already generated context (`NgramDrafter`, e.g. `--spec-type suffix`), verified in one target batch; exact for
+/// greedy and sampled decoding. `snap` must have at least `cfg.draft_max + 1` rows.
+#[allow(clippy::too_many_arguments)]
+fn suffix_decode(
+    m: &mut NemoModel,
+    snap: &super::forward::VerifySnap,
+    ng: &mut NgramDrafter,
+    high_water: &mut usize,
+    tok: &Tokenizer,
+    smp: &mut Sampler,
+    steer: &mut Steer,
+    mut logits: Vec<f32>,
+    n: usize,
+    mut piece: impl FnMut(Part, &str) -> bool,
+) -> Result<(Vec<u32>, bool, Drafted)> {
+    let eos = tok.eos_ids();
+    let (mut parts, mut out) = (Parts::new(tok), Vec::new());
+    if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
+    think_or_grammar(smp, tok, steer.think_open);
+    let cap_max = ng.cfg.draft_max.min(snap.cap.saturating_sub(1));
+    let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
+        && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
+    let trace = std::env::var_os("STRATA_NEMO_NGRAM_TRACE").is_some();
+    let mut next = match steer.next(0, parts.part, &mut logits) {
+        Some(t) => { smp.note(t as usize); t }
+        None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+    };
+    let (mut rounds, mut tot_draft, mut tot_acc) = (0usize, 0usize, 0usize);
+    let (mut t_draft, mut t_verify) = (0.0f64, 0.0f64);
+    let mut i = 0usize;
+    let mut eof = false;
+    let mut stopped = false;
+    while i < n {
+        if eos.contains(&next) { eof = true; break; }
+        out.push(next);
+        crate::term::decoded(1);
+        let was = parts.part;
+        if !parts.push(tok, next, &mut piece) { break; }
+        steer.took(next, was, parts.part, smp, tok);
+        i += 1;
+        if i >= n { break; }
+
+        let room = m.ctx_limit().saturating_sub(m.toks.len() + 1);
+        let cap = cap_max.min(n - i).min(room);
+        let steer_plain = steer.needs_plain(parts.part, cap.max(1));
+        if !can_spec || steer_plain || smp.limit.is_some() || steer.ban.is_some() || cap == 0 {
+            logits = m.step(next);
+            ng.accept_plain(next);
+            next = match steer.next(i, parts.part, &mut logits) {
+                Some(t) => { smp.note(t as usize); t }
+                None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+            };
+            continue;
+        }
+        let td = std::time::Instant::now();
+        let (draft, order) = ng.draft_with_order(next, cap);
+        t_draft += td.elapsed().as_secs_f64();
+        if draft.is_empty() {
+            logits = m.step(next);
+            ng.accept_plain(next);
+            next = match steer.next(i, parts.part, &mut logits) {
+                Some(t) => { smp.note(t as usize); t }
+                None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+            };
+            continue;
+        }
+        let mut vtoks = Vec::with_capacity(1 + draft.len());
+        vtoks.push(next);
+        vtoks.extend_from_slice(&draft);
+        *high_water = (*high_water).max(m.toks.len() + vtoks.len());
+        let tv = std::time::Instant::now();
+        let (p0, matched, corr) = verify_ngram_draft(m, snap, smp, &vtoks)?;
+        t_verify += tv.elapsed().as_secs_f64();
+        m.rollback_verify(snap, p0, matched + 1);
+        if trace {
+            eprintln!("suffix round {}: pos={} order={order} draft_len={} matched={matched} corr={corr} draft={:?}",
+                rounds + 1, p0, draft.len(), draft);
+        }
+        rounds += 1;
+        tot_draft += draft.len();
+        tot_acc += matched;
+        let mut accepted = Vec::with_capacity(matched + 1);
+        accepted.push(next);
+        accepted.extend_from_slice(&draft[..matched]);
+        ng.accept(&accepted);
+        for &dt in &draft[..matched] {
+            if eos.contains(&dt) { eof = true; break; }
+            out.push(dt);
+            crate::term::decoded(1);
+            let was = parts.part;
+            if !parts.push(tok, dt, &mut piece) { stopped = true; break; }
+            steer.took(dt, was, parts.part, smp, tok);
+            i += 1;
+        }
+        if eof || stopped || i >= n { break; }
+        next = corr;
+    }
+    if trace {
+        let total = t_draft + t_verify;
+        eprintln!("suffix: {rounds} rounds, drafts {tot_acc}/{tot_draft} accepted, draft={:.1}ms verify={:.1}ms total={:.1}ms",
+            t_draft * 1e3, t_verify * 1e3, total * 1e3);
+    }
+    Ok((out, eof, (tot_draft, tot_acc)))
+}
+
 fn show(s: &str) -> bool {
     print!("{s}");
     std::io::stdout().flush().is_ok()
@@ -461,6 +647,20 @@ fn copy_min() -> Option<usize> {
 fn snap_width(blk: usize) -> usize {
     if copy_min().is_some() { blk.max(4) } else { blk }
 }
+
+/// Verify rows needed by context suffix/ngram drafts (anchor row + proposed tokens).
+fn spec_snap_width(cfg: &NgramConfig) -> usize {
+    if cfg.is_enabled() { (cfg.draft_max + 1).min(super::memory::MAX_VERIFY_NT) } else { 0 }
+}
+
+fn make_ngram(cfg: NgramConfig, tok: &Tokenizer, n_vocab: usize) -> Result<Option<NgramDrafter>> {
+    if !cfg.is_enabled() { return Ok(None); }
+    let mut cfg = cfg;
+    cfg.n_vocab = n_vocab;
+    Ok(Some(NgramDrafter::new(cfg, Some(tok))?))
+}
+
+fn snap_width_for(blk: usize, ngram_nt: usize) -> usize { snap_width(blk).max(ngram_nt) }
 
 // Match the committed suffix plus the pending anchor. Prefer recent ties.
 // Overlapping continuations repeat the known period ending at the anchor.
@@ -537,12 +737,14 @@ fn spec_decode(
     tok: &Tokenizer,
     smp: &mut Sampler,
     steer: &mut Steer,
+    ngram: &mut Option<NgramDrafter>,
     mut logits: Vec<f32>,
     n: usize,
     mut piece: impl FnMut(Part, &str) -> bool,
 ) -> Result<(Vec<u32>, bool, Drafted)> {
     use crate::deepseek::mat::dev;
     let eos = tok.eos_ids();
+    let ngram_cap = ngram.as_ref().map_or(0, |ng| ng.cfg.draft_max.min(snap.cap.saturating_sub(1)));
     let (mut parts, mut out) = (Parts::new(tok), Vec::new());
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
@@ -589,6 +791,7 @@ fn spec_decode(
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
     let copy_threshold = copy_min().filter(|_| pure_greedy && blk <= 4);
     let (mut copies, mut hits) = (0usize, 0usize);
+    let (mut suffix_rounds, mut suffix_proposed, mut suffix_hits) = (0usize, 0usize, 0usize);
     let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
 
@@ -627,10 +830,11 @@ fn spec_decode(
             if prof && fallback { crate::say!("dflash2: switching to plain after {rounds} rounds"); }
         }
         // Respect active steering constraints (forced tool calls, queued tokens, thinking budget cutoff, grammar).
-        let steer_plain = steer.needs_plain(parts.part, blk);
+        let steer_plain = steer.needs_plain(parts.part, blk.max(ngram_cap.saturating_add(1)));
         if k_eff == 0 || !can_spec || fallback || probe.active() || steer_plain || smp.limit.is_some() {
             let start = std::time::Instant::now();
             logits = single(m, df, next)?;
+            if let Some(ng) = ngram.as_mut() { ng.accept_plain(next); }
             if probe.active() && let Some(faster) = probe.record(start.elapsed().as_secs_f64()) {
                 fallback = faster;
                 if prof { crate::say!("dflash2: probe at {} tokens, plain {:.2} vs speculative {:.2} tok/s, fallback={fallback}",
@@ -645,9 +849,23 @@ fn spec_decode(
         }
 
         let t0 = std::time::Instant::now();
-        let copied = copy_threshold.filter(|_| room >= 3 && n - i >= 3)
-            .and_then(|min| copy_draft(&m.toks, next, min));
-        let (draft, _qdists) = if let Some(ids) = copied {
+        let suffix = match ngram.as_mut() {
+            Some(ng) if ngram_cap > 0 && room >= 1 && n - i >= 1 => {
+                let cap = ngram_cap.min(room).min(n - i);
+                ng.draft_with_order(next, cap)
+            }
+            _ => (Vec::new(), 0),
+        };
+        let suffix_used = !suffix.0.is_empty();
+        let copied = if suffix_used {
+            None
+        } else {
+            copy_threshold.filter(|_| room >= 3 && n - i >= 3)
+                .and_then(|min| copy_draft(&m.toks, next, min))
+        };
+        let (draft, _qdists) = if suffix_used {
+            (suffix.0, None)
+        } else if let Some(ids) = copied {
             (ids.to_vec(), None)
         } else {
             if std::env::var_os("STRATA_DFLASH_SHORT_SORT").is_some() { head_short.sort_unstable(); }
@@ -663,6 +881,7 @@ fn spec_decode(
             || (steer.json_obj_g.is_some() && steer.ids[2].is_some_and(|a| draft.contains(&a)))
         {
             logits = single(m, df, next)?;
+            if let Some(ng) = ngram.as_mut() { ng.accept(&[next]); }
             plain_steps += 1;
             next = match steer.next(i, parts.part, &mut logits) {
                 Some(t) => { smp.note(t as usize); t }
@@ -780,6 +999,8 @@ fn spec_decode(
                     let d_tok = draft[j];
                     let res = if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
                         smp.accept_filtered_dist(row, d_tok as usize, q_row)?
+                    } else if suffix_used {
+                        smp.accept_filtered(row, d_tok as usize)?
                     } else {
                         let pick = smp.pick_filtered(row)? as u32;
                         if pick == d_tok { None } else { Some(pick as usize) }
@@ -805,6 +1026,11 @@ fn spec_decode(
                         match smp.accept_topk_dist(row, d_tok as usize, q_row)? {
                             Some(r) => r,
                             None => anyhow::bail!("nemochonk: exact top-k acceptance fell back"),
+                        }
+                    } else if suffix_used {
+                        match smp.accept_topk(row, d_tok as usize)? {
+                            Some(r) => r,
+                            None => anyhow::bail!("nemochonk: exact suffix top-k acceptance fell back"),
                         }
                     } else {
                         let pick = smp.pick_topk(row)?.context("nemochonk: exact top-k pick fell back")? as u32;
@@ -865,6 +1091,8 @@ fn spec_decode(
                     }
                     let res = if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
                         smp.accept_dist(row, d_tok as usize, q_row)?
+                    } else if suffix_used {
+                        smp.accept(row, d_tok as usize)?
                     } else {
                         let pick = smp.pick(row)? as u32;
                         if pick == d_tok { None } else { Some(pick as usize) }
@@ -905,12 +1133,23 @@ fn spec_decode(
         }
         t_commit += t3.elapsed().as_secs_f64();
 
+        {
+            let mut accepted_tokens = Vec::with_capacity(n_match + 1);
+            accepted_tokens.push(next);
+            accepted_tokens.extend_from_slice(&draft[..n_match]);
+            if let Some(ng) = ngram.as_mut() { ng.accept(&accepted_tokens); }
+        }
         rounds += 1;
         tot_draft += k_eff;
         tot_acc += n_match;
         if copied.is_some() {
             copies += 1;
             hits += n_match;
+        }
+        if suffix_used {
+            suffix_rounds += 1;
+            suffix_proposed += k_eff;
+            suffix_hits += n_match;
         }
         if std::env::var_os("STRATA_DFLASH_TRACE").is_some() && rounds <= 8 {
             crate::say!("  round {rounds}: anchor={next:?} draft={draft:?} matched={n_match}/{k_eff} corr={corr:?}");
@@ -933,6 +1172,9 @@ fn spec_decode(
         let blk = if copies > 0 { 4 } else { blk };
         if copy_threshold.is_some() {
             crate::say!("dflash2: {copies} copy rounds, accepted {hits}/{} copy drafts", copies * 3);
+        }
+        if suffix_rounds > 0 {
+            crate::say!("dflash2: {suffix_rounds} suffix rounds, accepted {suffix_hits}/{suffix_proposed} suffix drafts");
         }
         let tot_ms = (t_draft + t_verify + t_rb + t_commit) * 1e3;
         crate::say!(
@@ -966,11 +1208,14 @@ fn spec_decode(
 pub(crate) fn supported_context(cfg: &super::NemoConfig) -> usize { super::memory::host_kv_rows(cfg) }
 
 /// `rustingstrata generate`: raw prompt (no template, BOS in front), sampled with `smp`, prints the continuation.
-pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Option<&Gguf>, mtp: Option<&Gguf>) -> Result<()> {
+pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Option<&Gguf>, mtp: Option<&Gguf>, ngram_cfg: NgramConfig) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = NemoModel::new_with_draft_mtp(g, draft.is_some(), draft.is_none() && mtp.is_some())?;
-    if draft.is_none() && let Some(mg) = mtp { m.attach_mtp(mg)?; }
+    let ngram_nt = spec_snap_width(&ngram_cfg);
+    let use_ngram = ngram_nt > 0;
+    let mut m = NemoModel::new_with_draft_mtp_spec(g, draft.is_some(), draft.is_none() && !use_ngram && mtp.is_some(), ngram_nt)?;
+    if draft.is_none() && !use_ngram && let Some(mg) = mtp { m.attach_mtp(mg)?; }
+    let mut ngram = make_ngram(ngram_cfg, &tok, m.cfg.n_vocab)?;
     let max_ctx = supported_context(&m.cfg);
     let ids = tok.encode_special(prompt, true)?;
     ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
@@ -1108,19 +1353,31 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
             return Ok(());
         }
         let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
-        let snap = m.init_verify_snap(snap_width(blk), df.target_layers.len())?;
+        let snap = m.init_verify_snap(snap_width_for(blk, ngram_nt), df.target_layers.len())?;
         let taps = df.target_layers.clone();
         let logits = m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_prompt(d, addr, nt, ids.len()))?;
-        let (out, _, _) = spec_decode(&mut m, &mut df, &snap, &mut 0, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
+        if let Some(ng) = ngram.as_mut() { ng.begin(&m.toks); }
+        let (out, _, _) = spec_decode(&mut m, &mut df, &snap, &mut 0, &tok, &mut smp, &mut Steer::default(), &mut ngram, logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
         out
     } else {
         let t0 = std::time::Instant::now();
         let logits = m.prefill(&ids);
         let tp = t0.elapsed().as_secs_f64() * 1e3;
+        let suffix_snap = if use_ngram { Some(m.init_verify_snap(ngram_nt, 1)?) } else { None };
         let t1 = std::time::Instant::now();
-        let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+        let (out, sfx_drafts) = if let (Some(ng), Some(sn)) = (ngram.as_mut(), suffix_snap.as_ref()) {
+            ng.begin(&m.toks);
+            let (out, _, d) = suffix_decode(&mut m, sn, ng, &mut 0, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
+            (out, Some(d))
+        } else {
+            let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+            (out, None)
+        };
         if std::env::var_os("STRATA_NEMO_MTP_TRACE").is_some() {
-            eprintln!("gen timing prefill={tp:.1}ms decode={:.1}ms tokens={} mtp={}", t1.elapsed().as_secs_f64() * 1e3, out.len(), m.has_mtp());
+            eprintln!("gen timing prefill={tp:.1}ms decode={:.1}ms tokens={} mtp={} ngram={}", t1.elapsed().as_secs_f64() * 1e3, out.len(), m.has_mtp(), use_ngram);
+        }
+        if let Some(d) = sfx_drafts && std::env::var_os("STRATA_NEMO_MTP_TRACE").is_some() {
+            eprintln!("suffix drafts: {:?}", d);
         }
         out
     };
@@ -1132,11 +1389,15 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
 
 /// `rustingstrata chat`: the first turn renders the template, later turns add the end of the reply and the next user
 /// turn to the cache. Reasoning prints dimmed in brackets; `budget` caps it.
-pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize, mtp: Option<&Gguf>) -> Result<()> {
+pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize, mtp: Option<&Gguf>, ngram_cfg: NgramConfig) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = NemoModel::new_with_draft_mtp(g, false, mtp.is_some())?;
-    if let Some(mg) = mtp { m.attach_mtp(mg)?; }
+    let ngram_nt = spec_snap_width(&ngram_cfg);
+    let use_ngram = ngram_nt > 0;
+    let mut m = NemoModel::new_with_draft_mtp_spec(g, false, !use_ngram && mtp.is_some(), ngram_nt)?;
+    if !use_ngram && let Some(mg) = mtp { m.attach_mtp(mg)?; }
+    let mut ngram = make_ngram(ngram_cfg, &tok, m.cfg.n_vocab)?;
+    let suffix_snap = if use_ngram { Some(m.init_verify_snap(ngram_nt, 1)?) } else { None };
     let max_ctx = supported_context(&m.cfg);
     let mut rng = smp.rng;
     let stdin = std::io::stdin();
@@ -1164,18 +1425,25 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
         let left = max_ctx - m.toks.len();
         // A fresh sampler a turn (the penalties count this reply only), the random state going on from the last one.
         let (mut turn, mut last) = (Sampler { rng, ..smp.clone() }, Part::Text);
-        decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), |p, s| {
-            if p != last {
+        let mut steer = Steer::new(&tok, budget);
+        let piece = |last: &mut Part, p: Part, s: &str| -> bool {
+            if p != *last {
                 let on = crate::term::out();
-                print!("{}", match (last, p) {
+                print!("{}", match (*last, p) {
                     (_, Part::Think) => if on { "\x1b[2m[" } else { "[" },
                     (Part::Think, _) => if on { "]\x1b[0m\n" } else { "]\n" },
                     _ => "\n",
                 });
-                last = p;
+                *last = p;
             }
             show(s)
-        });
+        };
+        if let (Some(ng), Some(sn)) = (ngram.as_mut(), suffix_snap.as_ref()) {
+            ng.begin(&m.toks);
+            suffix_decode(&mut m, sn, ng, &mut 0, &tok, &mut turn, &mut steer, logits, n.min(left), |p, s| piece(&mut last, p, s))?;
+        } else {
+            decode(&mut m, &tok, &mut turn, &mut steer, logits, n.min(left), |p, s| piece(&mut last, p, s));
+        }
         rng = turn.rng;
         if last == Part::Think { print!("{}", if crate::term::out() { "]\x1b[0m" } else { "]" }); }
         println!();
@@ -1401,22 +1669,25 @@ fn lcp_len(a: &[u32], b: &[u32]) -> usize {
 /// fast rollback, and preserves long sessions across short side requests. A `draft` model (`--draft-model`) proposes
 /// tokens with DFlash2; when the drafter drifts behind the target cache, the target cache is still preserved and the
 /// turn falls back to exact target decoding instead of re-prefilling.
-pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>, mtp: Option<&'a Gguf>) -> Result<crate::serve::Own<'a>> {
-    serve_with_stats(g, tok, name, smp, seed, budget, think_default, draft, mtp, None)
+pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>, mtp: Option<&'a Gguf>, ngram_cfg: NgramConfig) -> Result<crate::serve::Own<'a>> {
+    serve_with_stats(g, tok, name, smp, seed, budget, think_default, draft, mtp, None, ngram_cfg)
 }
 
 /// Like `serve`, also updating `stats` with live prefill progress and decode token counts for `/api/stats`.
 #[allow(clippy::too_many_arguments)]
-pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>, mtp: Option<&'a Gguf>, stats: Option<std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>>) -> Result<crate::serve::Own<'a>> {
+pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>, mtp: Option<&'a Gguf>, stats: Option<std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>>, ngram_cfg: NgramConfig) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
-    let mut m = NemoModel::new_with_draft_mtp(g, draft.is_some(), draft.is_none() && mtp.is_some())?;
+    let ngram_nt = spec_snap_width(&ngram_cfg);
+    let use_ngram = ngram_nt > 0;
+    let mut m = NemoModel::new_with_draft_mtp_spec(g, draft.is_some(), draft.is_none() && !use_ngram && mtp.is_some(), ngram_nt)?;
     // Compute the supported host K/V bound before the warm-up probe and cap/skip it, so a small
     // `--ctx` (for example 256 with the 512-token probe) cannot hit the prefill panic boundary.
     let max_ctx = supported_context(&m.cfg);
     crate::serve::warm_up_with_limit(tok, max_ctx, |ids| { m.prefill(ids); m.reset(); })?;
     m.hold_experts();
-    if draft.is_none() && let Some(mg) = mtp { m.attach_mtp(mg)?; }
+    if draft.is_none() && !use_ngram && let Some(mg) = mtp { m.attach_mtp(mg)?; }
+    let mut ngram = make_ngram(ngram_cfg, tok, m.cfg.n_vocab)?;
     // The drafter is loaded here with the target and lives as long as it: the target keeps advancing its context.
     let mut df = match draft {
         Some(dg) => {
@@ -1429,8 +1700,9 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
     let snap = match df.as_ref() {
         Some(d) => {
             let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, d.block_size);
-            Some(m.init_verify_snap(snap_width(blk), d.target_layers.len())?)
+            Some(m.init_verify_snap(snap_width_for(blk, ngram_nt), d.target_layers.len())?)
         }
+        None if use_ngram => Some(m.init_verify_snap(ngram_nt, 1)?),
         None => None,
     };
     let boot_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -1901,22 +2173,26 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
             }
         };
         let mut high_water = ids.len();
-        let (out, stopped, drafted) = if df_synced && let (Some(d), Some(sn)) = (df.as_mut(), snap.as_ref()) {
-            match spec_decode(&mut m, d, sn, &mut high_water, tok, &mut smp, &mut steer, logits, n, &mut piece) {
-                Ok((out, eof, dr)) => (out, eof, Some(dr)),
-                Err(e) => {
-                    restore_side(&mut m, &mut df, &mut pcache, side_backup, None);
-                    if sse_started {
-                        let err_b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}});
-                        let _ = write!(c, "data: {err_b}\n\ndata: [DONE]\n\n");
-                        return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "stop", drafts: None });
-                    }
-                    return Err(e);
-                }
-            }
+        if let Some(ng) = ngram.as_mut() { ng.begin(&m.toks); }
+        let decoded: Result<(Vec<u32>, bool, Option<Drafted>)> = if df_synced && let (Some(d), Some(sn)) = (df.as_mut(), snap.as_ref()) {
+            spec_decode(&mut m, d, sn, &mut high_water, tok, &mut smp, &mut steer, &mut ngram, logits, n, &mut piece).map(|(o, e, dr)| (o, e, Some(dr)))
+        } else if let (Some(ng), Some(sn)) = (ngram.as_mut(), snap.as_ref()) {
+            suffix_decode(&mut m, sn, ng, &mut high_water, tok, &mut smp, &mut steer, logits, n, &mut piece).map(|(o, e, dr)| (o, e, Some(dr)))
         } else {
             let (out, eof) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, &mut piece);
-            (out, eof, None)
+            Ok((out, eof, None))
+        };
+        let (out, stopped, drafted) = match decoded {
+            Ok(x) => x,
+            Err(e) => {
+                restore_side(&mut m, &mut df, &mut pcache, side_backup, None);
+                if sse_started {
+                    let err_b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}});
+                    let _ = write!(c, "data: {err_b}\n\ndata: [DONE]\n\n");
+                    return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "stop", drafts: None });
+                }
+                return Err(e);
+            }
         };
         let mut calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
         if let Some(batch) = &mut calls && let Some(lines) = page {
@@ -1934,7 +2210,13 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                 c
             }).collect()
         };
-        let drafted = drafted.filter(|(proposed, _)| *proposed > 0).map(|(proposed, accepted)| ("dflash2", proposed, accepted));
+        let kind = crate::serve::draft_kind(
+            if df.is_some() { crate::serve::DraftModel::DFlash }
+            else if m.has_mtp() { crate::serve::DraftModel::Mtp }
+            else { crate::serve::DraftModel::None },
+            crate::serve::ngram_enabled(ngram.as_ref()),
+        );
+        let drafted = drafted.filter(|(proposed, _)| *proposed > 0).map(|(proposed, accepted)| (kind, proposed, accepted));
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: drafted };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
@@ -2471,6 +2753,16 @@ mod tests {
         let ids = tok.encode(&full).unwrap();
         let a = anchor_prefix_len(&msgs, &[], "high", &tok, &ids);
         assert!(a >= 128 && a < ids.len(), "expected anchor in [128, {}), got {a}", ids.len());
+    }
+
+    #[test]
+    fn suffix_verify_width_tracks_draft_max_and_caps_at_max_verify_nt() {
+        let mut cfg = NgramConfig { types: vec![crate::ngram::SpecType::Suffix], ..NgramConfig::default() };
+        assert_eq!(spec_snap_width(&cfg), super::super::memory::MAX_VERIFY_NT);
+        cfg.draft_max = 3;
+        assert_eq!(spec_snap_width(&cfg), 4);
+        cfg.types.clear();
+        assert_eq!(spec_snap_width(&cfg), 0);
     }
 
     #[test]

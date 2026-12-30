@@ -581,6 +581,18 @@ impl Sampler {
         Ok(Some(Some(x)))
     }
 
+    /// Exact speculative `accept` against a complete GPU-filtered target candidate set when the proposal is
+    /// deterministic at `d` (`q(d)=1`): accept with probability p(d), else draw from p restricted to tokens other than d.
+    pub fn accept_filtered(&mut self, pairs: &[(u32, f32)], d: usize) -> anyhow::Result<Option<usize>> {
+        let c = self.cands_from_filtered(pairs).ok_or_else(|| anyhow::anyhow!("sampler: invalid filtered candidates"))?;
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let q = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
+        if self.rand() * c.iter().map(|x| x.1).sum::<f32>() < q { self.note(d); return Ok(None); }
+        let x = self.draw(&c.into_iter().filter(|x| x.0 != d).collect::<Vec<_>>())?;
+        self.note(x);
+        Ok(Some(x))
+    }
+
     /// In-place speculative sampling `accept` (zero logit-vector clone; identical math to `accept`).
     pub fn accept_mut(&mut self, logits: &mut [f32], d: usize) -> anyhow::Result<Option<usize>> {
         self.apply_penalties_mut(logits);
@@ -1004,6 +1016,21 @@ mod tests {
             assert_eq!(at.accept_topk_dist(topk, draft, &q).unwrap(), Some(want));
             assert_eq!(af.rng, at.rng);
             assert_eq!(af.hist, at.hist);
+        }
+    }
+
+    #[test]
+    fn filtered_accept_matches_full_for_deterministic_proposal() {
+        let logits: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.013).sin() * 4.0 + 2.0).collect();
+        let make_sampler = || Sampler { temp: 1.0, min_p: 0.1, rng: 12345, ..Sampler::greedy() };
+        let mut full = make_sampler();
+        let mut filtered = make_sampler();
+        let survivors: Vec<u32> = full.cands(&logits).iter().map(|x| x.0 as u32).collect();
+        let pairs: Vec<(u32, f32)> = survivors.iter().map(|&id| (id, logits[id as usize])).collect();
+        for d in [0usize, 7, 31, 250, 1000, 4095] {
+            assert_eq!(full.accept(&logits, d).unwrap(), filtered.accept_filtered(&pairs, d).unwrap());
+            assert_eq!(full.rng, filtered.rng);
+            assert_eq!(full.hist, filtered.hist);
         }
     }
 

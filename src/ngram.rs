@@ -1154,6 +1154,16 @@ impl NgramDrafter {
     }
 
     /// Record the tokens accepted in this step (`[sampled, accepted_drafts..]`) and notify the active drafter.
+    /// Advance history for one generated token from a plain (non-speculative) step without charging the previous
+    /// round's proposal as a rejection. Used when steering/fallback skips drafting around that token.
+    pub fn accept_plain(&mut self, token: u32) {
+        if self.short_cooldown > 0 { self.short_cooldown -= 1; }
+        self.last_used = None;
+        self.last_draft_len = 0;
+        self.last_matched_n = 0;
+        self.history.push(token);
+    }
+
     pub fn accept(&mut self, accepted_tokens: &[u32]) {
         let n_accepted_drafts = accepted_tokens.len().saturating_sub(1);
         if self.short_cooldown > 0 {
