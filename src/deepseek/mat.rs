@@ -326,7 +326,22 @@ pub(crate) mod dev {
         #[cfg(target_os = "linux")]
         {
             let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-            parse_mem_available(&s)
+            let mut available = parse_mem_available(&s)?;
+            // Respect nested cgroup v2 limits, including systemd slices. Host
+            // MemAvailable already accounts for resident and pinned allocations.
+            if let Ok(groups) = std::fs::read_to_string("/proc/self/cgroup")
+                && let Some(path) = groups.lines().find_map(|s| s.strip_prefix("0::/"))
+            {
+                let root = std::path::Path::new("/sys/fs/cgroup");
+                let path = root.join(path);
+                for dir in path.ancestors().take_while(|d| d.starts_with(root)) {
+                    let bytes = |name| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<usize>().ok();
+                    if let Some(limit) = bytes("memory.max") && let Some(used) = bytes("memory.current") {
+                        available = available.min(limit.saturating_sub(used));
+                    }
+                }
+            }
+            Some(available)
         }
         #[cfg(not(target_os = "linux"))]
         { None }

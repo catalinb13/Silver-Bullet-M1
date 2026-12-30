@@ -17,6 +17,7 @@ import argparse
 import collections
 import curses
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -33,7 +34,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 RUN_SCRIPT = ROOT / "run-nemochonk-q3.sh"
-BIN_PATH = ROOT / "target" / "release" / "rustingstrata"
+BIN_PATH = Path(os.environ.get("NEMO_BIN", ROOT / "target" / "release" / "rustingstrata")).resolve()
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "rustingstrata"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 PID_FILE = STATE_DIR / "nemo.pid"
@@ -90,22 +91,29 @@ def base_url(cfg: dict[str, Any]) -> str:
     return f"http://{cfg['addr']}"
 
 
+_child: subprocess.Popen | None = None
+
+
 def read_pid() -> int | None:
+    if _child is not None and _child.poll() is None:
+        return _child.pid
     if not PID_FILE.exists():
         return None
     try:
         pid = int(PID_FILE.read_text().strip())
+        if pid <= 1:
+            raise ValueError("invalid server PID")
         os.kill(pid, 0)
         # Verify it's actually rustingstrata (avoid stale recycled PID)
-        cmdline = Path(f"/proc/{pid}/cmdline").read_text() if Path(f"/proc/{pid}/cmdline").exists() else ""
-        if "rustingstrata" in cmdline or "run-nemochonk" in cmdline:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        # Accept the short-lived bash/taskset wrappers as well as the final engine.
+        if (args[:2] == [os.fsencode(BIN_PATH), b"serve"]
+                or args[1:3] == [os.fsencode(RUN_SCRIPT), b"serve"]
+                or args[1:5] == [b"-c", b"2-9", os.fsencode(BIN_PATH), b"serve"]):
             return pid
     except Exception:
         pass
-    try:
-        PID_FILE.unlink(missing_ok=True)
-    except Exception:
-        pass
+    # A concurrent start may already have published a new PID. Only stop removes it.
     return None
 
 
@@ -136,6 +144,7 @@ def http_get_json(url: str, timeout: float = 0.6) -> tuple[int, dict[str, Any] |
 
 def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env = os.environ.copy()
+    env["NEMO_BIN"] = str(BIN_PATH)
     env["STRATA_DS_GPU_FRACTION"] = str(cfg["gpu_fraction"])
     env["STRATA_DFLASH"] = "1" if cfg["dflash"] else "0"
     env["STRATA_DFLASH_BLOCK"] = str(cfg["dflash_block"])
@@ -148,7 +157,7 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     elif q == "q5":
         env["STRATA_DFLASH_Q5"] = "1"
     elif q == "q8":
-        pass
+        env["STRATA_DFLASH_Q4"] = "0"  # shell defaults to Q4 when unset
     else:
         env["STRATA_DFLASH_Q4"] = "1"
     env["STRATA_NEMO_CACHE_SLOTS"] = str(cfg["cache_slots"])
@@ -182,6 +191,31 @@ def build_cmd(cfg: dict[str, Any]) -> list[str]:
 
 
 def start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
+    # Serialize the PID check and publication across dashboard and CLI launches.
+    try:
+        fd = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _start_server(cfg)
+        finally:
+            os.close(fd)
+    except BlockingIOError:
+        return False, "Another launch is in progress"
+    except OSError as exc:
+        return False, f"Could not launch server: {exc}"
+
+
+def wait_for_pressure() -> int:
+    """Let pressure from a previous launch subside for at most 12 seconds."""
+    for tick in range(12):
+        mem = read_mem_psi()
+        if mem["psi_some"] <= 5 and mem["psi_full"] <= 2:
+            return tick
+        time.sleep(1)
+    return 12
+
+
+def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
     pid = read_pid()
     if pid is not None:
         return False, f"Already running (PID {pid})"
@@ -192,25 +226,35 @@ def start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
         return False, f"Missing {RUN_SCRIPT}"
     if not BIN_PATH.exists():
         return False, f"Missing {BIN_PATH} (run cargo build --release)"
+    waited = wait_for_pressure()
     env = build_env(cfg)
     cmd = build_cmd(cfg)
-    log_f = open(LOG_FILE, "a", buffering=1)
-    stamp = dt.datetime.now().strftime("%H:%M:%S")
-    log_f.write(
-        f"[{stamp}] launcher: starting chunk={cfg['chunk']} threads={cfg['threads']} ctx={cfg['ctx']} "
-        f"frac={cfg['gpu_fraction']} dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']})\n"
-    )
-    log_f.flush()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(ROOT),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    PID_FILE.write_text(f"{proc.pid}\n")
+    with open(LOG_FILE, "a", buffering=1) as log_f:
+        stamp = dt.datetime.now().strftime("%H:%M:%S")
+        log_f.write(
+            f"[{stamp}] launcher: starting chunk={cfg['chunk']} threads={cfg['threads']} ctx={cfg['ctx']} "
+            f"pressure_wait={waited}s frac={cfg['gpu_fraction']} dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']})\n"
+        )
+        log_f.flush()
+        global _child
+        proc = _child = subprocess.Popen(
+            cmd,
+            cwd=str(ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    tmp = PID_FILE.with_suffix(".new")
+    try:
+        tmp.write_text(f"{proc.pid}\n")
+        tmp.replace(PID_FILE)
+    except OSError:
+        proc.kill()
+        proc.wait()
+        tmp.unlink(missing_ok=True)
+        raise
     return True, f"Started server PID {proc.pid}"
 
 
@@ -231,7 +275,7 @@ def wait_port_free(addr: str, timeout: float = 5.0) -> bool:
         return True
     deadline = time.time() + timeout
     while time.time() < deadline:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(0.2)
             if s.connect_ex((host, port)) != 0:
                 return True
@@ -243,41 +287,46 @@ def stop_server(timeout: float = 8.0, addr: str | None = None) -> tuple[bool, st
     pid = read_pid()
     if pid is None:
         return False, "Server is not running"
-    try:
-        os.killpg(pid, signal.SIGTERM)
-    except Exception:
+    def exited(seconds: float) -> bool:
+        if _child is not None and _child.pid == pid:
+            try:
+                _child.wait(timeout=seconds)
+                return True
+            except subprocess.TimeoutExpired:
+                return False
+        deadline = time.monotonic() + seconds
+        while read_pid() == pid:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
+
+    for sig, seconds in ((signal.SIGTERM, timeout), (signal.SIGKILL, 2.0)):
         try:
-            os.kill(pid, signal.SIGTERM)
-        except Exception:
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+        except ProcessLookupError:
             pass
-    deadline = time.time() + timeout
-    stopped = False
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-            time.sleep(0.15)
-        except OSError:
-            PID_FILE.unlink(missing_ok=True)
-            stopped = True
-            break
-    if not stopped:
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except Exception:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except Exception:
-                pass
-        for _ in range(20):
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.1)
-            except OSError:
-                break
-        PID_FILE.unlink(missing_ok=True)
-    if addr:
-        wait_port_free(addr, timeout=5.0)
-    return True, (f"Stopped PID {pid}" if stopped else f"Force-stopped PID {pid}")
+        except OSError as exc:
+            return False, f"Could not stop PID {pid}: {exc}"
+        if exited(seconds):
+            if PID_FILE.exists() and PID_FILE.read_text().strip() == str(pid):
+                PID_FILE.unlink(missing_ok=True)
+            if addr and not wait_port_free(addr, timeout=5.0):
+                return False, f"Stopped PID {pid} but {addr} is still occupied"
+            action = "Stopped" if sig == signal.SIGTERM else "Force-stopped"
+            return True, f"{action} PID {pid}"
+    return False, f"PID {pid} is still running"
+
+
+def restart_server(cfg):
+    if read_pid() is not None:
+        ok, msg = stop_server(addr=cfg["addr"])
+        if not ok:
+            return ok, msg
+    return start_server(cfg)
 
 
 def read_mem_psi() -> dict[str, Any]:
@@ -348,7 +397,16 @@ class LogTailer:
                 return
             for ln in chunk.splitlines():
                 self.lines.append(ln)
-                if "zero-copy mapped" in ln:
+                if "launcher: starting" in ln:
+                    self.residency = ""
+                    self.sampling = ""
+                    self.last_accept = None
+                    self.draft_history.clear()
+                elif "expert coverage " in ln:
+                    m = re.search(r"expert coverage (\d+/\d+) layers \((\d+) staged\)", ln)
+                    if m:
+                        self.residency = f"{m[1]} layers covered, {m[2]} staged" + (" [degraded]" if int(m[2]) else "")
+                elif "zero-copy mapped" in ln:
                     m = re.search(r"(\d+ layers, \d+ MiB mapped)", ln)
                     if m:
                         self.residency = f"zc={m.group(1)}"
@@ -615,8 +673,7 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                     mon.refresh_cfg()
                     mon.flash("Restarting server...")
                     stdscr.refresh()
-                    stop_server(addr=mon.cfg["addr"])
-                    ok, msg = start_server(mon.cfg)
+                    ok, msg = restart_server(mon.cfg)
                     if ok:
                         mon.running_cfg = dict(mon.cfg)
                         dirty_restart = False
@@ -940,8 +997,7 @@ def main() -> int:
         print(msg)
         return 0 if ok else 1
     if args.cmd == "restart":
-        stop_server(addr=cfg["addr"])
-        ok, msg = start_server(cfg)
+        ok, msg = restart_server(cfg)
         print(msg)
         return 0 if ok else 1
     if args.cmd == "status":

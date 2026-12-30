@@ -114,6 +114,61 @@ pub fn parse_calls(bodies: &[String], tools: &[Json], parallel: bool) -> Option<
     (!calls.is_empty()).then_some(calls)
 }
 
+/// Vibe's line-based reader accepts offset/limit. Only supply a default
+/// for this shape, leaving explicit ranges and historical calls untouched.
+fn read_page_size(tools: &[Json], lines: usize) -> Option<usize> {
+    let f = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some("read_file"))?;
+    let params = f.get("parameters");
+    let props = params.get("properties");
+    let limit = props.get("limit");
+    if lines == 0 || !matches!(props.get("file_path"), Json::Obj(_)) || !matches!(props.get("offset"), Json::Obj(_))
+        || limit.get("type").as_str() != Some("integer")
+        || matches!(params.get("required"), Json::Arr(a) if a.iter().any(|v| v.as_str() == Some("limit")))
+        || matches!(limit.get("minimum"), Json::Num(n) if n.as_f64().is_none_or(|x| x > lines as f64))
+        || matches!(limit.get("exclusiveMinimum"), Json::Num(n) if n.as_f64().is_none_or(|x| x >= lines as f64))
+        || matches!(limit.get("maximum"), Json::Num(n) if n.as_f64().is_none_or(|x| x < lines as f64))
+        || matches!(limit.get("exclusiveMaximum"), Json::Num(n) if n.as_f64().is_none_or(|x| x <= lines as f64))
+        || ["enum", "const", "multipleOf", "anyOf", "oneOf", "allOf", "$ref"]
+            .iter().any(|k| !matches!(limit.get(k), Json::Null))
+    { return None; }
+    Some(lines)
+}
+
+fn paged_tools(tools: &[Json], lines: usize) -> Vec<Json> {
+    fn field<'a>(obj: &'a mut Json, name: &str) -> Option<&'a mut Json> {
+        let Json::Obj(fields) = obj else { return None };
+        fields.iter_mut().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+    let mut result = tools.to_vec();
+    for tool in &mut result {
+        let Some(f) = field(tool, "function") else { continue };
+        if f.get("name").as_str() != Some("read_file") { continue; }
+        if let Some(Json::Str(desc)) = field(f, "description") {
+            desc.push_str(&format!(" Read targeted line ranges. Omitted limit returns up to {lines} lines. Use offset to continue as needed."));
+        }
+        // Keep the advertised default consistent with the returned call.
+        if let Some(default) = field(f, "parameters").and_then(|p| field(p, "properties"))
+            .and_then(|p| field(p, "limit")).and_then(|l| field(l, "default"))
+        {
+            *default = Json::Num(lines.into());
+        }
+    }
+    result
+}
+
+fn page_reads(calls: &mut [(String, String)], lines: usize) {
+    for (name, args) in calls {
+        if name != "read_file" { continue; }
+        if let Ok(Json::Obj(mut fields)) = serde_json::from_str::<Json>(args)
+            && fields.iter().any(|(k, v)| k == "file_path" && v.as_str().is_some())
+            && !fields.iter().any(|(k, _)| k == "limit")
+        {
+            fields.push(("limit".into(), Json::Num(lines.into())));
+            *args = dump(&Json::Obj(fields));
+        }
+    }
+}
+
 /// A message's text as the template sees it: its text parts joined without a separator, else its content.
 fn msg_text(m: &Msg) -> String { m.texts.as_ref().map_or_else(|| m.content.clone(), |t| t.concat()) }
 
@@ -388,11 +443,30 @@ fn short_add(ids: &mut Vec<u32>, seen: &mut std::collections::HashSet<u32>, id: 
     ids.push(id);
 }
 
+#[derive(Default)]
+struct PlainProbe { reference: f64, steps: usize, seconds: f64 }
+
+impl PlainProbe {
+    fn candidate(context: usize, rate: f64, rounds: usize, accepted: usize) -> bool {
+        // The local plain baseline applies only within the dense window.
+        if context < super::dev::CTX { rate < 0.95 * 42.5 }
+        else { accepted * 100 < rounds * 46 }
+    }
+    fn active(&self) -> bool { self.reference > 0.0 && self.steps < 8 }
+    fn rate(&self) -> f64 { self.steps as f64 / self.seconds.max(1e-9) }
+    fn record(&mut self, elapsed: f64) -> Option<bool> {
+        self.steps += 1;
+        self.seconds += elapsed;
+        (self.steps == 8).then(|| self.reference < 0.95 * self.rate())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spec_decode(
     m: &mut NemoModel,
     df: &mut super::dflash::NemoDFlash,
     snap: &super::forward::VerifySnap,
+    high_water: &mut usize,
     tok: &Tokenizer,
     smp: &mut Sampler,
     steer: &mut Steer,
@@ -407,10 +481,10 @@ fn spec_decode(
     think_or_grammar(smp, tok, steer.think_open);
     let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
     let prof = std::env::var_os("STRATA_DFLASH_PROF").is_some();
-    // A measured local plain-decode rate makes the decision portable. Once we
-    // stop capturing taps, the draft KV is stale for the rest of this request.
     let plain_rate = std::env::var("STRATA_DFLASH_PLAIN_TPS").ok()
         .and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+    let auto = plain_rate.is_none() && blk == 2 && std::env::var("STRATA_DFLASH_ADAPT").as_deref() == Ok("1");
+    let mut probe = PlainProbe::default();
     let mut fallback = false;
     let mut plain_steps = 0usize;
     if prof {
@@ -451,6 +525,12 @@ fn spec_decode(
     let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
 
+    let single = |m: &mut NemoModel, df: &mut super::dflash::NemoDFlash, token| -> Result<Vec<f32>> {
+        ensure!(df.pos == m.toks.len(), "draft out of sync before plain step");
+        let logits = m.step_with_taps(token, snap, &df.target_layers)?;
+        df.commit_ctx_dev(&d_arc.lock().unwrap(), snap.taps_addr(), 1)?;
+        Ok(logits)
+    };
     let mut eof = false;
     let mut stopped = false;
     let mut stop_by_piece = false;
@@ -466,20 +546,29 @@ fn spec_decode(
 
         let room = df.kv_cap.saturating_sub(m.toks.len() + 1);
         let k_eff = (blk - 1).min(n - i).min(room);
-        // Compare complete rounds only. Require a 5% deficit to avoid switching
-        // on timing noise. The next anchor already belongs to the target.
-        if !fallback && rounds >= 16 && rounds % 8 == 0 && k_eff == blk - 1
-            && let Some(rate) = plain_rate {
+        // A short probe measures the actual single-token cost at this
+        // context length, including draft maintenance. Never probe twice.
+        if !fallback && rounds >= 16 && rounds % 8 == 0 && k_eff == blk - 1 {
             let elapsed = t_draft + t_verify + t_rb + t_commit;
-            fallback = ((rounds + tot_acc) as f64) < 0.95 * rate * elapsed;
-            if prof && fallback {
-                crate::say!("dflash2: switching to plain after {rounds} rounds (baseline {rate:.2} tok/s)");
+            let rate = (rounds + tot_acc) as f64 / elapsed.max(1e-9);
+            if let Some(plain) = plain_rate {
+                fallback = rate < 0.95 * plain;
+            } else if auto && rounds >= 32 && n - i >= 32 && probe.steps == 0
+                && PlainProbe::candidate(m.toks.len(), rate, rounds, tot_acc) {
+                probe.reference = rate;
             }
+            if prof && fallback { crate::say!("dflash2: switching to plain after {rounds} rounds"); }
         }
         // Respect active steering constraints (forced tool calls, queued tokens, thinking budget cutoff, grammar).
         let steer_plain = steer.needs_plain(parts.part, blk);
-        if k_eff == 0 || !can_spec || fallback || steer_plain || smp.limit.is_some() {
-            logits = m.step(next);
+        if k_eff == 0 || !can_spec || fallback || probe.active() || steer_plain || smp.limit.is_some() {
+            let start = std::time::Instant::now();
+            logits = single(m, df, next)?;
+            if probe.active() && let Some(faster) = probe.record(start.elapsed().as_secs_f64()) {
+                fallback = faster;
+                if prof { crate::say!("dflash2: probe at {} tokens, plain {:.2} vs speculative {:.2} tok/s, fallback={fallback}",
+                    m.toks.len(), probe.rate(), probe.reference); }
+            }
             plain_steps += 1;
             next = match steer.next(i, parts.part, &mut logits) {
                 Some(t) => { smp.note(t as usize); t }
@@ -506,7 +595,7 @@ fn spec_decode(
         if steer.ban.is_some_and(|ban| draft.contains(&ban))
             || (steer.json_obj_g.is_some() && steer.ids[2].is_some_and(|a| draft.contains(&a)))
         {
-            logits = m.step(next);
+            logits = single(m, df, next)?;
             plain_steps += 1;
             next = match steer.next(i, parts.part, &mut logits) {
                 Some(t) => { smp.note(t as usize); t }
@@ -520,6 +609,7 @@ fn spec_decode(
         vtoks.push(next);
         vtoks.extend_from_slice(&draft);
         let t1 = std::time::Instant::now();
+        *high_water = (*high_water).max(m.toks.len() + vtoks.len());
         let use_argmax = pure_greedy && matches!(vtoks.len(), 2 | 4) && steer.ban.is_none();
         let (p0, fused_argmax) = if use_argmax {
             m.verify_block_argmax(&vtoks, snap, &df.target_layers)?
@@ -797,6 +887,7 @@ fn spec_decode(
         crate::say!("dflash2: {plain_steps} plain steps, decode wall {:.2} tok/s (excluding initial token)",
             out.len().saturating_sub(1) as f64 / wall.max(1e-9));
     }
+    ensure!(df.pos == m.toks.len(), "draft and target positions diverged after decode");
     let _ = stop_by_piece;
     Ok((out, eof, (tot_draft, tot_acc)))
 }
@@ -952,7 +1043,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
         let snap = m.init_verify_snap(snap_width(blk), df.target_layers.len())?;
         let taps = df.target_layers.clone();
         let logits = m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_prompt(d, addr, nt, ids.len()))?;
-        let (out, _, _) = spec_decode(&mut m, &mut df, &snap, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
+        let (out, _, _) = spec_decode(&mut m, &mut df, &snap, &mut 0, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s))?;
         out
     } else {
         let logits = m.prefill(&ids);
@@ -1043,10 +1134,10 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
 /// One prefix checkpoint stored in host RAM. Its target attention KV rows `0..toks.len()` live in VRAM
 /// (zero-copy rollback while `m.kv_prefix_len() >= toks.len()`); only GDN state (~30 MiB) and optional DFlash2
 /// ring state are copied into RAM.
-struct CacheSlot {
-    toks: Vec<u32>,
-    gdn: super::forward::GdnSnap,
-    df: Option<super::dflash::DFlashSnap>,
+pub(super) struct CacheSlot {
+    pub(super) toks: Vec<u32>,
+    pub(super) gdn: super::forward::GdnSnap,
+    pub(super) df: Option<super::dflash::DFlashSnap>,
     last_logits: Option<Vec<f32>>,
     anchor: bool,
     last_used: u64,
@@ -1066,8 +1157,8 @@ impl CacheSlot {
 /// - anchor checkpoint at the `[SYSTEM_PROMPT] + [AVAILABLE_TOOLS] + [MODEL_SETTINGS]` boundary
 /// - rolling turn checkpoints for fast rollback when clients rewrite/trim history or strip thinking
 /// - short side-request backup/restore so title/smart-approve requests never wipe a 180k session
-struct PrefixCache {
-    slots: Vec<CacheSlot>,
+pub(super) struct PrefixCache {
+    pub(super) slots: Vec<CacheSlot>,
     max_slots: usize,
     max_bytes: usize,
     tick: u64,
@@ -1113,6 +1204,17 @@ impl PrefixCache {
             self.slots[idx].last_used = self.tick;
             idx
         })
+    }
+
+    // Only reuse a checkpoint on an exact hit. A fresh prefill of the same
+    // tokens may have followed a different numerical path.
+    fn touch_exact(&mut self, ids: &[u32], kv_valid: usize, draft: bool) -> bool {
+        if ids.len() > kv_valid { return false; }
+        let Some(slot) = self.slots.iter_mut().find(|s| s.toks == ids && s.last_logits.is_some()
+            && (!draft || s.df.as_ref().is_some_and(|d| d.pos == ids.len()))) else { return false; };
+        self.tick += 1;
+        slot.last_used = self.tick;
+        true
     }
 
     fn insert(&mut self, mut slot: CacheSlot) {
@@ -1192,693 +1294,23 @@ struct SideBackup {
     last_logits: Option<(Vec<u32>, Vec<f32>)>,
 }
 
-const PARK_MIN_TOKS: usize = 1024;
-const PARK_ANCHOR_MAX_TOKS: usize = 16384;
-const PARK_LONG_TOKS: usize = 10240;
-const PARK_KV_ROW_BYTES_F16: usize = 10_240;
-const PARK_KV_ROW_BYTES_F32: usize = 20_480;
-const PARK_HEADROOM_BYTES: usize = 2usize << 30;
-const PARK_DISK_HEADROOM_BYTES: u64 = 2u64 << 30;
-const PARK_MAGIC: &[u8; 8] = b"NMPARK01";
-const PARK_VERSION: u32 = 1;
+use super::parking::*;
 
-/// Full session state (target KV + GDN + optional DFlash2 ring) parked in host RAM (or spilled to NVMe)
-/// so switching between a long root agent and multiple concurrent subagents takes milliseconds instead of re-prefilling.
-struct ParkedSession {
-    toks: Vec<u32>,
-    kv: super::forward::KvBackup,
-    gdn: super::forward::GdnSnap,
-    df: Option<super::dflash::DFlashSnap>,
-    last_logits: Option<Vec<f32>>,
-    /// Optional earlier checkpoint (e.g. pre-decode prompt boundary) sharing the same `kv`.
-    /// Catches clients that re-serialize assistant replies or strip trailing thinking on the next turn.
-    fallback: Option<(usize, super::forward::GdnSnap, Option<super::dflash::DFlashSnap>)>,
-    anchor: bool,
-    last_used: u64,
-}
-
-impl ParkedSession {
-    fn byte_len(&self) -> usize {
-        self.toks.len() * 4
-            + self.kv.byte_len()
-            + self.gdn.byte_len()
-            + self.df.as_ref().map_or(0, |d| d.byte_len())
-            + self.last_logits.as_ref().map_or(0, |l| l.len() * 4)
-            + self.fallback.as_ref().map_or(0, |(_, g, d)| g.byte_len() + d.as_ref().map_or(0, |x| x.byte_len()))
-    }
-}
-
-/// Lightweight in-RAM index entry for a parked session spilled to NVMe.
-struct DiskParkedMeta {
-    path: std::path::PathBuf,
-    toks: Vec<u32>,
-    kv_rows: usize,
-    has_last_logits: bool,
-    fallback_len: Option<usize>,
-    disk_bytes: usize,
-    anchor: bool,
-    last_used: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ParkLoc {
-    Ram(usize),
-    Disk(usize),
-}
-
-/// Fast chunk-boundary-independent 64-bit streaming hash for parked-session disk checksums.
-struct FastHash64 {
-    h: u64,
-    len: u64,
-    tail: [u8; 8],
-    tail_len: usize,
-}
-
-impl FastHash64 {
-    fn new() -> Self {
-        Self { h: 0x243f6a8885a308d3, len: 0, tail: [0; 8], tail_len: 0 }
-    }
-    #[inline]
-    fn mix_word(&mut self, w: u64) {
-        let mut x = w.wrapping_add(0x9e3779b97f4a7c15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        self.h = (self.h ^ x).rotate_left(27).wrapping_mul(0x94d049bb133111eb);
-    }
-    fn update(&mut self, mut bytes: &[u8]) {
-        self.len = self.len.saturating_add(bytes.len() as u64);
-        if self.tail_len > 0 {
-            let take = (8 - self.tail_len).min(bytes.len());
-            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&bytes[..take]);
-            self.tail_len += take;
-            bytes = &bytes[take..];
-            if self.tail_len == 8 {
-                let w = u64::from_le_bytes(self.tail);
-                self.tail_len = 0;
-                self.mix_word(w);
-            }
-        }
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            self.mix_word(u64::from_le_bytes(c.try_into().unwrap()));
-        }
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            self.tail[..rem.len()].copy_from_slice(rem);
-            self.tail_len = rem.len();
-        }
-    }
-    fn finish(mut self) -> u64 {
-        if self.tail_len > 0 {
-            self.tail[self.tail_len..].fill(0);
-            self.mix_word(u64::from_le_bytes(self.tail));
-        }
-        self.mix_word(self.len);
-        self.h ^ (self.h >> 32)
-    }
-}
-
-struct HashWriter<W> {
-    inner: W,
-    hasher: FastHash64,
-}
-
-impl<W: std::io::Write> std::io::Write for HashWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        Ok(n)
-    }
-    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
-}
-
-struct HashReader<R> {
-    inner: R,
-    hasher: FastHash64,
-}
-
-impl<R: std::io::Read> std::io::Read for HashReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.hasher.update(&buf[..n]);
-        Ok(n)
-    }
-}
-
-fn write_u32_slice(w: &mut impl std::io::Write, s: &[u32]) -> std::io::Result<()> {
-    w.write_all(&(s.len() as u64).to_le_bytes())?;
-    let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) };
-    w.write_all(bytes)
-}
-
-fn read_u32_vec(r: &mut impl std::io::Read, max_len: usize) -> std::io::Result<Vec<u32>> {
-    let mut b8 = [0u8; 8];
-    r.read_exact(&mut b8)?;
-    let n = u64::from_le_bytes(b8) as usize;
-    if n > max_len { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "vec length exceeds cap")); }
-    let mut v = vec![0u32; n];
-    let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
-    r.read_exact(bytes)?;
-    Ok(v)
-}
-
-fn write_f32_slice(w: &mut impl std::io::Write, s: &[f32]) -> std::io::Result<()> {
-    w.write_all(&(s.len() as u64).to_le_bytes())?;
-    let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) };
-    w.write_all(bytes)
-}
-
-fn read_f32_vec(r: &mut impl std::io::Read, max_len: usize) -> std::io::Result<Vec<f32>> {
-    let mut b8 = [0u8; 8];
-    r.read_exact(&mut b8)?;
-    let n = u64::from_le_bytes(b8) as usize;
-    if n > max_len { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "logits length exceeds cap")); }
-    let mut v = vec![0f32; n];
-    let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
-    r.read_exact(bytes)?;
-    Ok(v)
-}
-
-fn write_parked_file(path: &std::path::Path, ps: &ParkedSession, compat_hash: u64) -> std::io::Result<usize> {
-    use std::io::Write;
-    let tmp = path.with_extension("park.tmp");
-    let res = (|| -> std::io::Result<usize> {
-        let f = std::fs::File::create(&tmp)?;
-        let mut hw = HashWriter { inner: std::io::BufWriter::with_capacity(1 << 20, f), hasher: FastHash64::new() };
-        hw.write_all(PARK_MAGIC)?;
-        hw.write_all(&PARK_VERSION.to_le_bytes())?;
-        hw.write_all(&compat_hash.to_le_bytes())?;
-        let flags = [
-            u8::from(ps.anchor),
-            u8::from(ps.df.is_some()),
-            u8::from(ps.last_logits.is_some()),
-            u8::from(ps.fallback.is_some()),
-        ];
-        hw.write_all(&flags)?;
-        hw.write_all(&(ps.kv.rows as u64).to_le_bytes())?;
-        write_u32_slice(&mut hw, &ps.toks)?;
-        ps.kv.write_to(&mut hw)?;
-        ps.gdn.write_to(&mut hw)?;
-        if let Some(d) = &ps.df { d.write_to(&mut hw)?; }
-        if let Some(lg) = &ps.last_logits { write_f32_slice(&mut hw, lg)?; }
-        if let Some((fb_len, fg, fd)) = &ps.fallback {
-            hw.write_all(&(*fb_len as u64).to_le_bytes())?;
-            fg.write_to(&mut hw)?;
-            hw.write_all(&[u8::from(fd.is_some())])?;
-            if let Some(d) = fd { d.write_to(&mut hw)?; }
-        }
-        let payload_len = hw.hasher.len;
-        let digest = hw.hasher.finish();
-        let mut w = hw.inner;
-        w.write_all(&payload_len.to_le_bytes())?;
-        w.write_all(&digest.to_le_bytes())?;
-        w.flush()?;
-        drop(w);
-        std::fs::rename(&tmp, path)?;
-        Ok(payload_len.saturating_add(16) as usize)
-    })();
-    if res.is_err() { let _ = std::fs::remove_file(&tmp); }
-    res
-}
-
-fn read_parked_file(path: &std::path::Path, expect_compat: u64, last_used: u64) -> std::io::Result<ParkedSession> {
-    use std::io::Read;
-    let f = std::fs::File::open(path)?;
-    let mut hr = HashReader { inner: std::io::BufReader::with_capacity(1 << 20, f), hasher: FastHash64::new() };
-    let mut magic = [0u8; 8];
-    hr.read_exact(&mut magic)?;
-    if &magic != PARK_MAGIC { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad park magic")); }
-    let mut b4 = [0u8; 4];
-    let mut b8 = [0u8; 8];
-    hr.read_exact(&mut b4)?;
-    if u32::from_le_bytes(b4) != PARK_VERSION {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unsupported park version"));
-    }
-    hr.read_exact(&mut b8)?;
-    if u64::from_le_bytes(b8) != expect_compat {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "park compatibility mismatch"));
-    }
-    let mut flags = [0u8; 4];
-    hr.read_exact(&mut flags)?;
-    let (anchor, has_df, has_logits, has_fb) = (flags[0] == 1, flags[1] == 1, flags[2] == 1, flags[3] == 1);
-    if flags.iter().any(|&v| v > 1) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid park flags"));
-    }
-    hr.read_exact(&mut b8)?;
-    let kv_rows_hdr = u64::from_le_bytes(b8) as usize;
-    let toks = read_u32_vec(&mut hr, 1 << 20)?;
-    let kv = super::forward::KvBackup::read_from(&mut hr)?;
-    if kv.rows != kv_rows_hdr || kv.rows < toks.len() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "inconsistent park kv rows"));
-    }
-    let gdn = super::forward::GdnSnap::read_from(&mut hr)?;
-    let df = if has_df { Some(super::dflash::DFlashSnap::read_from(&mut hr)?) } else { None };
-    let last_logits = if has_logits { Some(read_f32_vec(&mut hr, 1 << 20)?) } else { None };
-    let fallback = if has_fb {
-        hr.read_exact(&mut b8)?;
-        let fb_len = u64::from_le_bytes(b8) as usize;
-        let fg = super::forward::GdnSnap::read_from(&mut hr)?;
-        let mut b1 = [0u8; 1];
-        hr.read_exact(&mut b1)?;
-        let fd = match b1[0] {
-            0 => None,
-            1 => Some(super::dflash::DFlashSnap::read_from(&mut hr)?),
-            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid fallback df tag")),
-        };
-        if fb_len == 0 || fb_len > toks.len() || fb_len > kv.rows {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid fallback length"));
-        }
-        Some((fb_len, fg, fd))
-    } else {
-        None
-    };
-    let actual_len = hr.hasher.len;
-    let actual_digest = hr.hasher.finish();
-    let mut r = hr.inner;
-    r.read_exact(&mut b8)?;
-    let expect_len = u64::from_le_bytes(b8);
-    r.read_exact(&mut b8)?;
-    let expect_digest = u64::from_le_bytes(b8);
-    if actual_len != expect_len || actual_digest != expect_digest {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "park checksum mismatch"));
-    }
-    Ok(ParkedSession { toks, kv, gdn, df, last_logits, fallback, anchor, last_used })
-}
-
-fn default_park_base_dir() -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var_os("STRATA_NEMO_PARK_DIR").filter(|s| !s.is_empty()) {
-        return Some(std::path::PathBuf::from(p));
-    }
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
-        return Some(std::path::PathBuf::from(xdg).join("rustingstrata/park"));
-    }
-    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state/rustingstrata/park"))
-}
-
-fn prune_stale_park_dirs(base: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(base) else { return };
-    for e in entries.flatten() {
-        let name = e.file_name();
-        let Some(s) = name.to_str() else { continue };
-        let Some(rest) = s.strip_prefix("pid-") else { continue };
-        let Some((pid_s, _)) = rest.split_once('-') else { continue };
-        let Ok(pid) = pid_s.parse::<u32>() else { continue };
-        if pid == std::process::id() { continue; }
-        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
-        if !proc_dir.exists() {
-            let _ = std::fs::remove_dir_all(e.path());
-        }
-    }
-}
-
-fn disk_free_bytes(dir: &std::path::Path) -> Option<u64> {
-    let out = std::process::Command::new("df")
-        .args(["-B1", "--output=avail"])
-        .arg(dir)
-        .output()
-        .ok()?;
-    if !out.status.success() { return None; }
-    let txt = String::from_utf8_lossy(&out.stdout);
-    txt.lines().last()?.trim().parse::<u64>().ok()
-}
-
-fn park_compat_hash(
-    model_name: &str,
-    cfg: &super::NemoConfig,
-    max_ctx: usize,
-    kv_f16: Option<bool>,
-    df: Option<&super::dflash::NemoDFlash>,
-) -> u64 {
-    let mut h = FastHash64::new();
-    h.update(model_name.as_bytes());
-    for v in [
-        cfg.n_layer as u64, cfg.n_embd as u64, cfg.head_dim as u64,
-        cfg.idx_dim as u64, cfg.n_vocab as u64, max_ctx as u64,
-        kv_f16.map_or(2, u64::from),
-    ] {
-        h.update(&v.to_le_bytes());
-    }
-    if let Some(d) = df {
-        let (nl, ring, kv_w, df_f16) = d.compat_tag();
-        for v in [1u64, nl as u64, ring as u64, kv_w as u64, u64::from(df_f16)] {
-            h.update(&v.to_le_bytes());
-        }
-    } else {
-        h.update(&0u64.to_le_bytes());
-    }
-    h.finish()
-}
-
-/// Eviction tier for parked sessions: short non-anchors (0) < long root sessions (1) < anchors (2).
-fn park_tier_raw(anchor: bool, len: usize) -> u8 {
-    if anchor { 2 } else if len >= PARK_LONG_TOKS { 1 } else { 0 }
-}
-
-/// Two-tier bounded pool of parked sessions: hot host RAM with atomic, checksummed NVMe spillover.
-struct ParkedSessions {
-    ram: Vec<ParkedSession>,
-    disk: Vec<DiskParkedMeta>,
-    max_slots: usize,
-    max_bytes: usize,
-    disk_dir: Option<std::path::PathBuf>,
-    max_disk_slots: usize,
-    max_disk_bytes: usize,
-    compat_hash: u64,
-    tick: u64,
-    next_file_id: u64,
-}
-
-impl Drop for ParkedSessions {
-    fn drop(&mut self) {
-        if let Some(dir) = &self.disk_dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-impl ParkedSessions {
-    fn from_env(compat_hash: u64, boot_ns: u128) -> Self {
-        let max_slots = std::env::var("STRATA_NEMO_PARK_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-        let max_mb: usize = std::env::var("STRATA_NEMO_PARK_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
-        let max_disk_slots = std::env::var("STRATA_NEMO_PARK_DISK_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
-        let max_disk_gb: usize = std::env::var("STRATA_NEMO_PARK_DISK_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
-        let disk_dir = if max_disk_slots > 0 && max_disk_gb > 0 {
-            default_park_base_dir().and_then(|base| {
-                if std::fs::create_dir_all(&base).is_err() { return None; }
-                prune_stale_park_dirs(&base);
-                let run_dir = base.join(format!("pid-{}-{boot_ns:x}", std::process::id()));
-                std::fs::create_dir_all(&run_dir).ok()?;
-                Some(run_dir)
-            })
-        } else {
-            None
-        };
-        Self {
-            ram: Vec::new(),
-            disk: Vec::new(),
-            max_slots,
-            max_bytes: max_mb.saturating_mul(1 << 20),
-            disk_dir,
-            max_disk_slots,
-            max_disk_bytes: max_disk_gb.saturating_mul(1 << 30),
-            compat_hash,
-            tick: 0,
-            next_file_id: 0,
-        }
-    }
-
-    fn ram_enabled(&self) -> bool { self.max_slots > 0 && self.max_bytes > 0 }
-    fn disk_enabled(&self) -> bool { self.disk_dir.is_some() && self.max_disk_slots > 0 && self.max_disk_bytes > 0 }
-    fn enabled(&self) -> bool { self.ram_enabled() || self.disk_enabled() }
-
-    fn ram_bytes(&self) -> usize { self.ram.iter().map(ParkedSession::byte_len).sum() }
-    fn disk_bytes(&self) -> usize { self.disk.iter().map(|d| d.disk_bytes).sum() }
-    fn total_mb(&self) -> usize { self.ram_bytes() / (1 << 20) }
-    fn disk_mb(&self) -> usize { self.disk_bytes() / (1 << 20) }
-
-    fn has_anchor(&self, toks: &[u32]) -> bool {
-        self.ram.iter().any(|s| s.anchor && s.toks == toks)
-            || self.disk.iter().any(|s| s.anchor && s.toks == toks)
-    }
-
-    /// Longest prefix match across RAM and NVMe tiers (checking both full `toks` and `fallback`).
-    /// Never returns an exact-length match (`n == ids.len()`) unless `last_logits` is present.
-    /// Prefers longer match -> non-fallback -> RAM over Disk -> most recently used.
-    fn peek_best_match(&self, ids: &[u32]) -> Option<(ParkLoc, usize, bool)> {
-        let mut best: Option<(ParkLoc, usize, bool, bool, u64)> = None;
-        let consider = |best: &mut Option<(ParkLoc, usize, bool, bool, u64)>, loc: ParkLoc, len: usize, fb: bool, is_ram: bool, used: u64| {
-            let better = match *best {
-                None => true,
-                Some((_, blen, bfb, bram, bused)) => (len, !fb, is_ram, used) > (blen, !bfb, bram, bused),
-            };
-            if better { *best = Some((loc, len, fb, is_ram, used)); }
-        };
-        for (idx, s) in self.ram.iter().enumerate() {
-            let n = s.toks.len();
-            if n > 0 && n <= ids.len() && n <= s.kv.rows && (n < ids.len() || s.last_logits.is_some()) && ids[..n] == s.toks[..] {
-                consider(&mut best, ParkLoc::Ram(idx), n, false, true, s.last_used);
-            }
-            if let Some((fb_len, _, _)) = s.fallback.as_ref() {
-                let fn_ = *fb_len;
-                if fn_ > 0 && fn_ < ids.len() && fn_ <= s.kv.rows && fn_ <= s.toks.len() && ids[..fn_] == s.toks[..fn_] {
-                    consider(&mut best, ParkLoc::Ram(idx), fn_, true, true, s.last_used);
-                }
-            }
-        }
-        for (idx, d) in self.disk.iter().enumerate() {
-            let n = d.toks.len();
-            if n > 0 && n <= ids.len() && n <= d.kv_rows && (n < ids.len() || d.has_last_logits) && ids[..n] == d.toks[..] {
-                consider(&mut best, ParkLoc::Disk(idx), n, false, false, d.last_used);
-            }
-            if let Some(fn_) = d.fallback_len {
-                if fn_ > 0 && fn_ < ids.len() && fn_ <= d.kv_rows && fn_ <= d.toks.len() && ids[..fn_] == d.toks[..fn_] {
-                    consider(&mut best, ParkLoc::Disk(idx), fn_, true, false, d.last_used);
-                }
-            }
-        }
-        best.map(|(loc, len, fb, _, _)| (loc, len, fb))
-    }
-
-    fn touch(&mut self, loc: ParkLoc) {
-        self.tick += 1;
-        match loc {
-            ParkLoc::Ram(i) => self.ram[i].last_used = self.tick,
-            ParkLoc::Disk(i) => self.disk[i].last_used = self.tick,
-        }
-    }
-
-    fn remove_disk(&mut self, idx: usize) {
-        let meta = self.disk.remove(idx);
-        let _ = std::fs::remove_file(&meta.path);
-    }
-
-    fn spill_ram_idx_to_disk(&mut self, ram_idx: usize) -> bool {
-        if !self.disk_enabled() { return false; }
-        let ps = self.ram.remove(ram_idx);
-        let ok = self.insert_disk(ps);
-        if !ok {
-            crate::detail!("nemochonk cache: failed to spill evicted RAM session to NVMe");
-        }
-        ok
-    }
-
-    /// Free enough RAM parked sessions (spilling to NVMe if enabled) so live `MemAvailable` can cover `need_bytes`.
-    fn free_ram_for(&mut self, need_bytes: usize) {
-        if !self.disk_enabled() || self.ram.is_empty() { return; }
-        let target = need_bytes.saturating_add(PARK_HEADROOM_BYTES);
-        while !self.ram.is_empty() {
-            let Some(avail) = crate::deepseek::mat::dev::mem_available_opt() else { break };
-            if avail >= target { break; }
-            let Some((victim, _)) = self.ram.iter().enumerate()
-                .min_by_key(|(_, s)| (park_tier_raw(s.anchor, s.toks.len()), s.last_used))
-            else { break };
-            let vlen = self.ram[victim].toks.len();
-            let ps = self.ram.remove(victim);
-            if !self.insert_disk(ps) {
-                crate::say!("nemochonk cache: stopped spilling {vlen}-tok session to NVMe (disk unavailable/full)");
-                break;
-            }
-        }
-    }
-
-    /// Dry-run victim selection: returns `Some(indices_to_remove)` only if evicting eligible entries
-    /// frees enough slots and bytes for `add_bytes`; otherwise returns `None` without mutating anything.
-    fn plan_evictions(
-        items: &[(u8, u64, usize)], // (tier, last_used, byte_len)
-        max_slots: usize,
-        max_bytes: usize,
-        cur_bytes: usize,
-        add_bytes: usize,
-        allow_higher_tier: bool,
-        new_tier: u8,
-    ) -> Option<Vec<usize>> {
-        if add_bytes > max_bytes || max_slots == 0 { return None; }
-        let mut cur_slots = items.len();
-        let mut bytes = cur_bytes;
-        let mut order: Vec<usize> = items.iter().enumerate()
-            .filter(|(_, (t, _, _))| allow_higher_tier || *t <= new_tier)
-            .map(|(i, _)| i)
-            .collect();
-        order.sort_by_key(|&i| (items[i].0, items[i].1));
-        let mut victims = Vec::new();
-        for idx in order {
-            if cur_slots < max_slots && bytes.saturating_add(add_bytes) <= max_bytes { break; }
-            cur_slots -= 1;
-            bytes = bytes.saturating_sub(items[idx].2);
-            victims.push(idx);
-        }
-        if cur_slots < max_slots && bytes.saturating_add(add_bytes) <= max_bytes {
-            victims.sort_unstable_by(|a, b| b.cmp(a));
-            Some(victims)
-        } else {
-            None
-        }
-    }
-
-    fn insert_disk(&mut self, mut ps: ParkedSession) -> bool {
-        let Some(dir) = self.disk_dir.clone() else { return false };
-        if !self.disk_enabled() { return false; }
-        let sb = ps.byte_len();
-        if sb > self.max_disk_bytes { return false; }
-
-        if let Some(pos) = self.disk.iter().position(|s| s.toks == ps.toks) {
-            ps.anchor |= self.disk[pos].anchor;
-            self.remove_disk(pos);
-        }
-        if !ps.anchor {
-            let mut rm: Vec<usize> = self.disk.iter().enumerate()
-                .filter(|(_, s)| !s.anchor && ps.toks.len() > s.toks.len() && ps.toks.starts_with(&s.toks))
-                .map(|(i, _)| i)
-                .collect();
-            rm.sort_unstable_by(|a, b| b.cmp(a));
-            for i in rm { self.remove_disk(i); }
-        }
-
-        let new_tier = park_tier_raw(ps.anchor, ps.toks.len());
-        let meta_items: Vec<(u8, u64, usize)> = self.disk.iter()
-            .map(|d| (park_tier_raw(d.anchor, d.toks.len()), d.last_used, d.disk_bytes))
-            .collect();
-        let Some(victims) = Self::plan_evictions(
-            &meta_items, self.max_disk_slots, self.max_disk_bytes, self.disk_bytes(), sb, new_tier >= 1, new_tier,
-        ) else {
-            crate::say!("nemochonk cache: disk park pool full ({} MiB / {} MiB); skipping {}-tok session",
-                self.disk_mb(), self.max_disk_bytes / (1 << 20), ps.toks.len());
-            return false;
-        };
-        let free_reclaim: u64 = victims.iter().map(|&i| self.disk[i].disk_bytes as u64).sum();
-        if let Some(free) = disk_free_bytes(&dir)
-            && free.saturating_add(free_reclaim) < (sb as u64).saturating_add(PARK_DISK_HEADROOM_BYTES)
-        {
-            crate::say!("nemochonk cache: low disk space ({} MiB free); skipping spill of {}-tok session",
-                free / (1 << 20), ps.toks.len());
-            return false;
-        }
-        for i in victims { self.remove_disk(i); }
-
-        self.next_file_id += 1;
-        let path = dir.join(format!("s-{:06}.park", self.next_file_id));
-        let disk_bytes = match write_parked_file(&path, &ps, self.compat_hash) {
-            Ok(n) => n,
-            Err(e) => {
-                crate::say!("nemochonk cache: failed writing {} ({e}); skipping disk spill", path.display());
-                return false;
-            }
-        };
-        self.tick += 1;
-        let used = if ps.last_used > 0 { ps.last_used } else { self.tick };
-        self.disk.push(DiskParkedMeta {
-            path,
-            toks: ps.toks,
-            kv_rows: ps.kv.rows,
-            has_last_logits: ps.last_logits.is_some(),
-            fallback_len: ps.fallback.as_ref().map(|(l, _, _)| *l),
-            disk_bytes,
-            anchor: ps.anchor,
-            last_used: used,
-        });
-        true
-    }
-
-    fn insert(&mut self, mut ps: ParkedSession) -> bool {
-        if !self.enabled() { return false; }
-        let sb = ps.byte_len();
-
-        // Deduplicate exact match across both tiers.
-        if let Some(pos) = self.ram.iter().position(|s| s.toks == ps.toks) {
-            self.tick += 1;
-            ps.last_used = self.tick;
-            ps.anchor |= self.ram[pos].anchor;
-            self.ram[pos] = ps;
-            return true;
-        }
-        if let Some(pos) = self.disk.iter().position(|s| s.toks == ps.toks) {
-            ps.anchor |= self.disk[pos].anchor;
-            self.remove_disk(pos);
-        }
-        // Replace any strictly shorter non-anchor prefix of the same growing conversation across both tiers.
-        if !ps.anchor {
-            self.ram.retain(|s| s.anchor || !(ps.toks.len() > s.toks.len() && ps.toks.starts_with(&s.toks)));
-            let mut rm: Vec<usize> = self.disk.iter().enumerate()
-                .filter(|(_, s)| !s.anchor && ps.toks.len() > s.toks.len() && ps.toks.starts_with(&s.toks))
-                .map(|(i, _)| i)
-                .collect();
-            rm.sort_unstable_by(|a, b| b.cmp(a));
-            for i in rm { self.remove_disk(i); }
-        }
-
-        self.tick += 1;
-        ps.last_used = self.tick;
-
-        // If too large for RAM tier, spill directly to NVMe.
-        if !self.ram_enabled() || sb > self.max_bytes {
-            return self.insert_disk(ps);
-        }
-
-        let new_tier = park_tier_raw(ps.anchor, ps.toks.len());
-        let ram_items: Vec<(u8, u64, usize)> = self.ram.iter()
-            .map(|s| (park_tier_raw(s.anchor, s.toks.len()), s.last_used, s.byte_len()))
-            .collect();
-        // With disk spillover enabled, any LRU victim can safely spill to NVMe without data loss.
-        // Without disk, dry-run strictly prevents deleting anything unless eligible victims free enough bytes.
-        let allow_higher = self.disk_enabled();
-        let Some(victims) = Self::plan_evictions(
-            &ram_items, self.max_slots, self.max_bytes, self.ram_bytes(), sb, allow_higher, new_tier,
-        ) else {
-            return false;
-        };
-        for i in victims {
-            if self.disk_enabled() {
-                let _ = self.spill_ram_idx_to_disk(i);
-            } else {
-                self.ram.remove(i);
-            }
-        }
-        self.ram.push(ps);
-        true
-    }
-}
-
-/// Capture the full live model + optional DFlash2 state into a `ParkedSession` if RAM headroom allows.
-fn capture_parked(
-    m: &NemoModel,
-    df: Option<&super::dflash::NemoDFlash>,
-    pcache: Option<&PrefixCache>,
-    parked: Option<&mut ParkedSessions>,
-    last_logits: Option<Vec<f32>>,
-    anchor: bool,
-) -> Option<ParkedSession> {
-    if !m.can_prefix_cache() || m.toks.len() < PARK_MIN_TOKS || m.kv_prefix_len() < m.toks.len() {
-        return None;
-    }
-    let rows = m.toks.len();
-    let row_bytes = if m.kv_f16() == Some(false) { PARK_KV_ROW_BYTES_F32 } else { PARK_KV_ROW_BYTES_F16 };
-    let est_bytes = rows.saturating_mul(row_bytes) + (32 << 20) + usize::from(df.is_some()) * (48 << 20);
-    if let Some(pool) = parked {
-        pool.free_ram_for(est_bytes);
-    }
-    if let Some(avail) = crate::deepseek::mat::dev::mem_available_opt()
-        && avail < est_bytes.saturating_add(PARK_HEADROOM_BYTES)
+/// A partial upload must never leave a matching draft position behind.
+fn restore_draft(
+    draft: Option<&mut super::dflash::NemoDFlash<'_>>,
+    snap: Option<&super::dflash::DFlashSnap>,
+    pos: usize,
+) -> bool {
+    let Some(d) = draft else { return false };
+    if let Some(ds) = snap && ds.pos == pos
+        && let Some(dev) = crate::deepseek::mat::dev::get()
+        && d.restore_snap(&dev.lock().unwrap(), ds).is_ok()
     {
-        crate::say!("nemochonk cache: skipped parking {rows}-tok session (avail {} MiB, need {} MiB + 2 GiB headroom)",
-            avail / (1 << 20), est_bytes / (1 << 20));
-        return None;
+        return true;
     }
-    let gdn = m.save_gdn_snap()?;
-    let kv = m.save_kv_prefix(rows)?;
-    if kv.rows < rows { return None; }
-    let df_snap = if let Some(d) = df && d.pos == rows {
-        crate::deepseek::mat::dev::get().and_then(|arc| d.save_snap(&arc.lock().unwrap()).ok())
-    } else { None };
-    let fallback = if !anchor {
-        pcache.and_then(|pc| {
-            pc.slots.iter()
-                .filter(|s| s.toks.len() < rows && s.toks.len() >= 128 && m.toks.starts_with(&s.toks))
-                .max_by_key(|s| s.toks.len())
-                .map(|s| (s.toks.len(), s.gdn.clone(), s.df.clone()))
-        })
-    } else {
-        None
-    };
-    Some(ParkedSession { toks: m.toks.clone(), kv, gdn, df: df_snap, last_logits, fallback, anchor, last_used: 0 })
+    d.reset();
+    false
 }
 
 /// Common prefix length of two token slices.
@@ -1927,19 +1359,26 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
     let boot_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let mut pcache = PrefixCache::from_env();
     let compat = park_compat_hash(name, &m.cfg, max_ctx, m.kv_f16(), df.as_ref());
-    let mut parked = ParkedSessions::from_env(compat, boot_ns);
+    let parked = ParkedSessions::from_env(compat, boot_ns);
     if parked.disk_enabled() {
         crate::say!("nemochonk cache: parked sessions RAM={} MiB (slots={}), NVMe={} GiB (slots={}, dir={})",
             parked.max_bytes / (1 << 20), parked.max_slots,
             parked.max_disk_bytes / (1 << 30), parked.max_disk_slots,
             parked.disk_dir.as_ref().unwrap().display());
     }
+    let read_lines = std::env::var("STRATA_NEMO_READ_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let profile_tools = std::env::var("STRATA_NEMO_TOOL_PROF").as_deref() == Ok("1");
+    let parking_enabled = parked.enabled();
+    let mut writer = SessionWriter { pool: std::sync::Arc::new(std::sync::Mutex::new(parked)), job: None };
     let mut req_seq: u64 = 0;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
         let mut steer = Steer::for_request(tok, q, budget)?;
         let eff = effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref());
-        let text = render(&q.messages, &q.tools, eff)?;
+        let page = read_page_size(&q.tools, read_lines);
+        let paged = page.map(|lines| paged_tools(&q.tools, lines));
+        let definitions = paged.as_deref().unwrap_or(&q.tools);
+        let text = render(&q.messages, definitions, eff)?;
         steer.think_open = continues_thinking(&q.messages);
         let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
@@ -1948,11 +1387,34 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let t = std::time::Instant::now();
 
+        if profile_tools {
+            // Profile only the latest batch. Never log paths, arguments or output.
+            let count = q.messages.iter().rev().take_while(|m| m.role == "tool").count();
+            let start = q.messages.len() - count;
+            if count > 0 && let Some(prev) = start.checked_sub(1).map(|i| &q.messages[i]) {
+                for (i, msg) in q.messages[start..].iter().enumerate() {
+                    let name = prev.calls.get(i).filter(|_| prev.calls.len() == count).map_or("unknown", |c| c.name.as_str());
+                    let body = msg_text(msg);
+                    if let Ok(tokens) = tok.encode(&body) {
+                        crate::say!("nemochonk tool result: tool={name:?} bytes={} tokens={}", body.len(), tokens.len());
+                    }
+                }
+            }
+        }
+        let mut pending = None;
+        let mut admit = |pool: &mut ParkedSessions, ps: ParkedSession| {
+            // Defer only work that can require disk I/O. No extra snapshot copy.
+            if pool.disk_enabled() && (pool.ram.len() >= pool.max_slots
+                || pool.ram_bytes().saturating_add(ps.byte_len()) > pool.max_bytes) {
+                pending = Some(ps);
+                true
+            } else { pool.insert(ps) }
+        };
         // Check if this is a short side request (e.g. Vibe title / smart_approve / prompt_suggestion)
         // that does not share a prefix with a much longer live session. Back up only the KV rows it will
         // touch so the 180k session stays warm in VRAM.
         let lcp_live = lcp_len(&m.toks, &ids);
-        let max_gen = q.max_tokens.unwrap_or(1024).min(max_ctx - ids.len());
+        let max_gen = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let mut side_backup: Option<SideBackup> = None;
         if pcache.side_enabled
             && m.can_prefix_cache()
@@ -1965,7 +1427,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
             if backup_rows <= 12288 {
                 let row_bytes = if m.kv_f16() == Some(false) { PARK_KV_ROW_BYTES_F32 } else { PARK_KV_ROW_BYTES_F16 };
                 let est_bytes = backup_rows * row_bytes + (32 << 20) + (48 << 20);
-                let room_ok = crate::deepseek::mat::dev::mem_available_opt().is_none_or(|a| a > est_bytes.saturating_add(1 << 30));
+                let room_ok = room_for(est_bytes);
                 if room_ok && let (Some(gdn), Some(kv)) = (m.save_gdn_snap(), m.save_kv_prefix(backup_rows)) {
                     let df_snap = if let Some(d) = df.as_ref() && d.pos == m.toks.len() {
                         crate::deepseek::mat::dev::get().and_then(|arc| d.save_snap(&arc.lock().unwrap()).ok())
@@ -1997,34 +1459,42 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
             let sync = df.as_ref().is_some_and(|d| d.pos == m.toks.len());
             (m.toks.len(), None, sync)
         } else {
+            writer.join();
+            let mut parked = writer.pool.lock().unwrap();
             let pc_best = pcache.best_match(&ids, m.kv_prefix_len()).map(|i| (i, pcache.slots[i].toks.len()));
-            let pk_best = if parked.enabled() { parked.peek_best_match(&ids) } else { None };
+            let pk_best = parked.peek_best_match(&ids).filter(|(loc, _, _)| match *loc {
+                ParkLoc::Ram(_) => true,
+                ParkLoc::Disk(i) => room_for(parked.disk[i].staging_bytes),
+            });
             let pc_len = pc_best.map_or(0, |(_, l)| l);
             let pk_len = pk_best.map_or(0, |(_, l, _)| l);
             let prev_len = m.toks.len();
             let live_logits = || pcache.last_logits.as_ref().filter(|(t, _)| t == &m.toks).map(|(_, l)| l.clone());
 
             if let Some((pk_loc, match_len, use_fb)) = pk_best && pk_len > pc_len {
-                // Capture outgoing live session before VRAM KV rows are overwritten.
-                let ps_out = if parked.enabled() && prev_len >= PARK_MIN_TOKS {
-                    capture_parked(&m, df.as_ref(), Some(&pcache), Some(&mut parked), live_logits(), false)
+                // Do not give capture mutable access to either tier while pk_loc is live.
+                // Under pressure skip outgoing capture rather than evict the selected prefix.
+                let reserve = match pk_loc { ParkLoc::Disk(i) => parked.disk[i].staging_bytes, _ => 0 };
+                let ps_out = if prev_len >= PARK_MIN_TOKS && room_for(reserve.saturating_add(park_estimate(&m, df.is_some()))) {
+                    capture_parked(&m, df.as_ref(), Some(&pcache), None, live_logits(), false)
                 } else {
                     None
                 };
                 // Load from NVMe if needed (verifies magic, version, compat hash, and checksum).
+                let mut deferred = false;
                 let disk_loaded = match pk_loc {
                     ParkLoc::Ram(_) => None,
                     ParkLoc::Disk(d_idx) => {
                         let path = parked.disk[d_idx].path.clone();
                         let used = parked.disk[d_idx].last_used;
-                        match read_parked_file(&path, parked.compat_hash, used) {
+                        if !room_for(parked.disk[d_idx].staging_bytes) { deferred = true; None }
+                        else { match read_snapshot(&path, parked.compat_hash, used, Some(&m)) {
                             Ok(ps) => Some(ps),
                             Err(e) => {
                                 crate::say!("nemochonk cache: dropping corrupt/incompatible disk entry {} ({e})", path.display());
-                                parked.remove_disk(d_idx);
                                 None
                             }
-                        }
+                        } }
                     }
                 };
                 let (ok, sync, lg, chosen_anchor, src_lbl) = match (pk_loc, disk_loaded.as_ref()) {
@@ -2040,7 +1510,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                         } else {
                             match_len <= ps.kv.rows && match_len <= ps.toks.len()
                         };
-                        if !valid_fb {
+                        if !valid_fb || ps.toks[..match_len] != ids[..match_len] {
                             (false, false, None, ps.anchor, src_lbl)
                         } else {
                             let (gdn_ref, df_ref) = if use_fb {
@@ -2049,19 +1519,11 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                             } else {
                                 (&ps.gdn, ps.df.as_ref())
                             };
-                            let ok = m.finish_restore(gdn_ref, &ps.kv, &ps.toks[..match_len], match_len);
-                            let sync = if ok {
-                                match (df.as_mut(), df_ref) {
-                                    (Some(d), Some(ds)) if ds.pos == match_len => {
-                                        crate::deepseek::mat::dev::get()
-                                            .is_some_and(|arc| d.restore_snap(&arc.lock().unwrap(), ds).is_ok())
-                                    }
-                                    (Some(d), _) => { d.reset(); false }
-                                    (None, _) => false,
-                                }
-                            } else {
-                                false
+                            let ok = match loc {
+                                ParkLoc::Disk(_) => m.finish_staged(gdn_ref, &ids[..match_len], match_len),
+                                ParkLoc::Ram(_) => m.finish_restore(gdn_ref, &ps.kv, &ids[..match_len], match_len),
                             };
+                            let sync = ok && restore_draft(df.as_mut(), df_ref, match_len);
                             let lg = (!use_fb && match_len == ids.len()).then(|| ps.last_logits.clone()).flatten();
                             (ok, sync, lg, ps.anchor, src_lbl)
                         }
@@ -2082,11 +1544,11 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                             }
                         }
                     }
-                    let did_park = ps_out.is_some_and(|p| parked.insert(p));
+                    let did_park = ps_out.is_some_and(|p| admit(&mut parked, p));
                     let fb_tag = if use_fb { " fallback" } else { "" };
                     let disk_tag = if parked.disk_mb() > 0 { format!(" + {} MiB NVMe", parked.disk_mb()) } else { String::new() };
                     if did_park {
-                        crate::say!("nemochonk cache: parked {prev_len}-tok session, restored {match_len}/{} tokens from {src_lbl} ({} MiB RAM{disk_tag}{fb_tag}, df_synced={sync})",
+                        crate::say!("nemochonk cache: captured {prev_len}-tok session, restored {match_len}/{} tokens from {src_lbl} ({} MiB RAM{disk_tag}{fb_tag}, df_synced={sync})",
                             ids.len(), parked.total_mb());
                     } else {
                         crate::say!("nemochonk cache: restored {match_len}/{} tokens from {src_lbl} ({} MiB RAM{disk_tag}{fb_tag}, df_synced={sync})",
@@ -2097,7 +1559,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                     crate::say!("nemochonk cache: {src_lbl} restore failed for {match_len}-tok session; resetting cache");
                     match pk_loc {
                         ParkLoc::Ram(r_idx) if !chosen_anchor => { parked.ram.remove(r_idx); }
-                        ParkLoc::Disk(d_idx) if !chosen_anchor && d_idx < parked.disk.len() => { parked.remove_disk(d_idx); }
+                        ParkLoc::Disk(d_idx) if !deferred => { parked.remove_disk(d_idx); }
                         _ => {}
                     }
                     if let Some(p) = ps_out { let _ = parked.insert(p); }
@@ -2116,23 +1578,17 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                     && lcp_live <= cp_len.saturating_add(64);
                 let did_park = if park_outgoing {
                     capture_parked(&m, df.as_ref(), Some(&pcache), Some(&mut parked), live_logits(), false)
-                        .is_some_and(|p| parked.insert(p))
+                        .is_some_and(|p| admit(&mut parked, p))
                 } else {
                     false
                 };
                 let cp = &pcache.slots[slot_idx];
                 if m.rollback_to_prefix(&cp.gdn, &cp.toks) {
-                    let sync = match (df.as_mut(), cp.df.as_ref()) {
-                        (Some(d), Some(ds)) if ds.pos == cp_len => {
-                            crate::deepseek::mat::dev::get().is_some_and(|arc| d.restore_snap(&arc.lock().unwrap(), ds).is_ok())
-                        }
-                        (Some(d), _) => { d.reset(); false }
-                        (None, _) => false,
-                    };
+                    let sync = restore_draft(df.as_mut(), cp.df.as_ref(), cp_len);
                     let lg = (cp_len == ids.len()).then(|| cp.last_logits.clone()).flatten();
                     if did_park {
                         let disk_tag = if parked.disk_mb() > 0 { format!(" + {} MiB NVMe", parked.disk_mb()) } else { String::new() };
-                        crate::say!("nemochonk cache: parked {prev_len}-tok session before rollback to {cp_len}/{} tokens ({} MiB RAM{disk_tag}, df_synced={sync})",
+                        crate::say!("nemochonk cache: captured {prev_len}-tok session before rollback to {cp_len}/{} tokens ({} MiB RAM{disk_tag}, df_synced={sync})",
                             ids.len(), parked.total_mb());
                     } else {
                         crate::detail!("nemochonk cache: restored checkpoint at {cp_len}/{} tokens (df_synced={sync})", ids.len());
@@ -2149,14 +1605,14 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
             } else {
                 let did_park = if parked.enabled() && prev_len >= PARK_MIN_TOKS {
                     capture_parked(&m, df.as_ref(), Some(&pcache), Some(&mut parked), live_logits(), false)
-                        .is_some_and(|p| parked.insert(p))
+                        .is_some_and(|p| admit(&mut parked, p))
                 } else {
                     false
                 };
                 if prev_len >= 512 {
                     if did_park {
                         let disk_tag = if parked.disk_mb() > 0 { format!(" + {} MiB NVMe", parked.disk_mb()) } else { String::new() };
-                        crate::say!("nemochonk cache: miss (diverged at token {lcp_live}/{prev_len}, new prompt {} tokens; parked {prev_len}-tok session, {} MiB RAM{disk_tag})",
+                        crate::say!("nemochonk cache: miss (diverged at token {lcp_live}/{prev_len}, new prompt {} tokens; captured {prev_len}-tok session, {} MiB RAM{disk_tag})",
                             ids.len(), parked.total_mb());
                     } else {
                         crate::say!("nemochonk cache: miss (diverged at token {lcp_live}/{prev_len}, new prompt {} tokens)", ids.len());
@@ -2172,7 +1628,16 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
 
         let sse_started = q.stream;
         if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let restore_side = |m: &mut NemoModel, df: &mut Option<super::dflash::NemoDFlash>, pcache: &mut PrefixCache, sb: Option<SideBackup>| {
+        // Verification may write past the accepted tokens. Unknown high-water marks
+        // (including errors) must invalidate all dependent state.
+        let restore_side = |m: &mut NemoModel, df: &mut Option<super::dflash::NemoDFlash>, pcache: &mut PrefixCache, sb: Option<SideBackup>, written: Option<usize>| {
+            if written.is_none_or(|rows| sb.as_ref().is_some_and(|x| rows > x.kv.rows)) {
+                m.reset();
+                if let Some(d) = df.as_mut() { d.reset(); }
+                pcache.slots.clear();
+                pcache.last_logits = None;
+                return;
+            }
             if let Some(sb) = sb {
                 if !m.finish_restore(&sb.gdn, &sb.kv, &sb.toks, sb.dev_rows) {
                     crate::say!("nemochonk cache: side-request restore failed; resetting cache");
@@ -2182,13 +1647,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                     pcache.last_logits = None;
                     return;
                 }
-                if let (Some(d), Some(ds)) = (df.as_mut(), sb.df.as_ref()) {
-                    if let Some(arc) = crate::deepseek::mat::dev::get() {
-                        if d.restore_snap(&arc.lock().unwrap(), ds).is_err() { d.reset(); }
-                    }
-                } else if let Some(d) = df.as_mut() {
-                    d.reset();
-                }
+                restore_draft(df.as_mut(), sb.df.as_ref(), sb.toks.len());
                 pcache.last_logits = sb.last_logits;
             }
         };
@@ -2207,15 +1666,19 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
 
         // Run prefill (if not already an exact cache hit), snapshotting the system+tools anchor on first sight
         // and cancelling promptly at chunk boundaries if the client disconnects.
-        let anchor_len = if side_backup.is_none() && (pcache.max_slots > 0 || parked.enabled()) {
-            anchor_prefix_len(&q.messages, &q.tools, eff, tok, &ids)
+        let anchor_len = if side_backup.is_none() && (pcache.max_slots > 0 || parking_enabled) {
+            anchor_prefix_len(&q.messages, definitions, eff, tok, &ids)
         } else { 0 };
         let need_pc_anchor = pcache.max_slots > 0 && anchor_len > keep && !pcache.has_anchor(&ids[..anchor_len]);
-        let need_pk_anchor = parked.enabled()
+        let need_pk_anchor = parking_enabled
             && (PARK_MIN_TOKS..=PARK_ANCHOR_MAX_TOKS).contains(&anchor_len)
             && anchor_len > keep
-            && !parked.has_anchor(&ids[..anchor_len]);
+            && {
+                writer.join();
+                !writer.pool.lock().unwrap().has_anchor(&ids[..anchor_len])
+            };
         let need_anchor = need_pc_anchor || need_pk_anchor;
+        if let Some(ps) = pending { writer.submit(ps); }
         let mut cancelled = false;
         if let Some(st) = &stats {
             st.lock().unwrap().start_prefill(ids.len().saturating_sub(keep));
@@ -2251,6 +1714,8 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                             crate::detail!("nemochonk cache: saved anchor checkpoint at {} tokens (df_synced={})", m.toks.len(), d_ref.is_some());
                             pcache.insert(slot);
                         }
+                        writer.join();
+                        let mut parked = writer.pool.lock().unwrap();
                         if parked.enabled()
                             && (PARK_MIN_TOKS..=PARK_ANCHOR_MAX_TOKS).contains(&m.toks.len())
                             && !parked.has_anchor(&m.toks)
@@ -2272,7 +1737,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                     vec![]
                 }
                 Err(e) => {
-                    restore_side(&mut m, &mut df, &mut pcache, side_backup);
+                    restore_side(&mut m, &mut df, &mut pcache, side_backup, None);
                     if sse_started {
                         let err_b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}});
                         let _ = write!(c, "data: {err_b}\n\ndata: [DONE]\n\n");
@@ -2288,7 +1753,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         }
         if cancelled {
             let done_prompt = m.toks.len();
-            restore_side(&mut m, &mut df, &mut pcache, side_backup);
+            restore_side(&mut m, &mut df, &mut pcache, side_backup, Some(ids.len()));
             crate::say!("nemochonk: request {resp_id} cancelled during prefill (kept {done_prompt}/{} tokens)", ids.len());
             return Ok(crate::serve::Done { prompt: done_prompt, cached: keep, completion: 0, prefill_s, finish: "cancelled", drafts: None });
         }
@@ -2296,7 +1761,9 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         // Save exact prompt logits and turn checkpoint (for main session requests) before decoding.
         if side_backup.is_none() {
             pcache.last_logits = Some((ids.clone(), logits.clone()));
-            if pcache.max_slots > 0 && ids.len() >= 128 {
+            if pcache.max_slots > 0 && ids.len() >= 128
+                && !(keep == ids.len() && pcache.touch_exact(&ids, m.kv_prefix_len(), df_synced))
+            {
                 let d_ref = df_synced.then_some(df.as_ref()).flatten();
                 if let Some(slot) = capture_slot(&m, d_ref, Some(logits.clone()), false) {
                     pcache.insert(slot);
@@ -2356,11 +1823,12 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                 }
             }
         };
+        let mut high_water = ids.len();
         let (out, stopped, drafted) = if df_synced && let (Some(d), Some(sn)) = (df.as_mut(), snap.as_ref()) {
-            match spec_decode(&mut m, d, sn, tok, &mut smp, &mut steer, logits, n, &mut piece) {
+            match spec_decode(&mut m, d, sn, &mut high_water, tok, &mut smp, &mut steer, logits, n, &mut piece) {
                 Ok((out, eof, dr)) => (out, eof, Some(dr)),
                 Err(e) => {
-                    restore_side(&mut m, &mut df, &mut pcache, side_backup);
+                    restore_side(&mut m, &mut df, &mut pcache, side_backup, None);
                     if sse_started {
                         let err_b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}});
                         let _ = write!(c, "data: {err_b}\n\ndata: [DONE]\n\n");
@@ -2373,7 +1841,10 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
             let (out, eof) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, &mut piece);
             (out, eof, None)
         };
-        let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
+        let mut calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
+        if let Some(batch) = &mut calls && let Some(lines) = page {
+            page_reads(batch, lines);
+        }
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();
         if calls.is_none() && !bodies.is_empty() { tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>()); }
@@ -2413,9 +1884,9 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         // Restore the main 180k session after finishing a short side request, provided the side request
         // stayed within the backed-up KV rows. Otherwise keep the new conversation and drop stale checkpoints.
         if let Some(sb) = side_backup {
-            let written = m.toks.len().max(ids.len() + out.len());
+            let written = m.toks.len().max(ids.len() + out.len()).max(high_water);
             if written <= sb.kv.rows {
-                restore_side(&mut m, &mut df, &mut pcache, Some(sb));
+                restore_side(&mut m, &mut df, &mut pcache, Some(sb), Some(written));
             } else {
                 crate::detail!("nemochonk cache: side request wrote {written} rows > {} backup; switching to new session", sb.kv.rows);
                 pcache.slots.clear();
@@ -2836,6 +2307,41 @@ mod tests {
     }
 
     #[test]
+    fn read_pages_preserve_explicit_limits_and_other_tools() {
+        let t = tools(r#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer","exclusiveMinimum":0,"maximum":512,"default":400}}}}}]"#);
+        assert_eq!(read_page_size(&t, 256), Some(256));
+        assert_eq!(read_page_size(&t, 0), None);
+        assert_eq!(read_page_size(&t, 513), None);
+        assert!(dump(&paged_tools(&t, 256)[0]).contains("256 lines"));
+        assert!(!dump(&t[0]).contains("256 lines"));
+        assert!(!dump(&paged_tools(&t, 256)[0]).contains("400"));
+        assert_eq!(read_page_size(&[], 256), None);
+        let mut calls = vec![
+            ("read_file".into(), r#"{"file_path":"a","offset":301}"#.into()),
+            ("read_file".into(), r#"{"file_path":"a","limit":700}"#.into()),
+            ("other".into(), r#"{"file_path":"a"}"#.into()),
+        ];
+        let before = calls.clone();
+        page_reads(&mut calls, 256);
+        assert_eq!(calls[0].1, r#"{"file_path": "a", "offset": 301, "limit": 256}"#);
+        assert_eq!(calls[1..], before[1..]);
+    }
+
+    #[test]
+    fn adaptive_plain_requires_a_local_win() {
+        assert!(PlainProbe::candidate(100, 39., 32, 13));
+        assert!(!PlainProbe::candidate(100, 45., 32, 13));
+        assert!(!PlainProbe::candidate(80000, 31., 32, 17));
+        assert!(PlainProbe::candidate(80000, 31., 32, 13));
+        for (rate, expected) in [(31., false), (32., false), (35., true)] {
+            let mut probe = PlainProbe { reference: 31., ..Default::default() };
+            for _ in 0..7 { assert_eq!(probe.record(1. / rate), None); }
+            assert_eq!(probe.record(1. / rate), Some(expected));
+            assert!(!probe.active());
+        }
+    }
+
+    #[test]
     fn prefix_cache_anchor_and_eviction() {
         let empty_gdn = || super::super::forward::GdnSnap::empty_for_test();
         let slot = |toks: Vec<u32>, anchor: bool| CacheSlot { toks, gdn: empty_gdn(), df: None, last_logits: None, anchor, last_used: 0 };
@@ -2853,6 +2359,17 @@ mod tests {
         pc.invalidate_after(3);
         assert_eq!(pc.slots.len(), 1);
         assert!(pc.has_anchor(&[1, 2, 3]));
+        let ids = [1, 2, 3];
+        assert!(!pc.touch_exact(&ids, 3, false));
+        pc.slots[0].last_logits = Some(vec![1.0]);
+        assert!(!pc.touch_exact(&ids, 2, false));
+        assert!(!pc.touch_exact(&[1, 2, 4], 3, false));
+        assert!(!pc.touch_exact(&ids, 3, true));
+        pc.slots[0].df = Some(super::super::dflash::DFlashSnap::fake_for_test(3, 0));
+        let tick = pc.tick;
+        assert!(pc.touch_exact(&ids, 3, true));
+        assert_eq!(pc.slots[0].last_used, tick + 1);
+        assert!(pc.has_anchor(&ids));
         assert_eq!(lcp_len(&[1, 2, 3, 9], &[1, 2, 4, 9]), 2);
     }
 
@@ -2894,170 +2411,4 @@ mod tests {
         assert!(seen.contains(&(HEAD_SHORT_CAP as u32 + 1)));
     }
 
-    #[test]
-    fn parked_sessions_match_fallback_and_tier_eviction() {
-        let mk = |toks: Vec<u32>, anchor: bool, fb_len: Option<usize>, payload: usize| ParkedSession {
-            kv: super::super::forward::KvBackup::fake_for_test(toks.len(), payload),
-            gdn: super::super::forward::GdnSnap::empty_for_test(),
-            df: None,
-            last_logits: Some(vec![1.0; 4]),
-            fallback: fb_len.map(|n| (n, super::super::forward::GdnSnap::empty_for_test(), None)),
-            toks,
-            anchor,
-            last_used: 0,
-        };
-        let mut pool = ParkedSessions {
-            ram: vec![], disk: vec![], max_slots: 3, max_bytes: 1 << 20,
-            disk_dir: None, max_disk_slots: 0, max_disk_bytes: 0, compat_hash: 42, tick: 0, next_file_id: 0,
-        };
-        let anchor: Vec<u32> = (0..2000).collect();
-        let long_root: Vec<u32> = (0..12000).collect();
-        let mut sub1: Vec<u32> = (0..2000).collect();
-        sub1.extend(10000..11000);
-        let mut sub2: Vec<u32> = (0..2000).collect();
-        sub2.extend(20000..21000);
-
-        assert!(pool.insert(mk(anchor.clone(), true, None, 100)));
-        assert!(pool.insert(mk(long_root.clone(), false, Some(11500), 100)));
-        assert!(pool.insert(mk(sub1.clone(), false, None, 100)));
-        // Inserting a 4th session (sub2, tier 0) evicts sub1 (tier 0), preserving anchor (tier 2) and long_root (tier 1).
-        assert!(pool.insert(mk(sub2.clone(), false, None, 100)));
-        assert_eq!(pool.ram.len(), 3);
-        assert!(pool.has_anchor(&anchor));
-        assert!(pool.peek_best_match(&long_root).is_some_and(|(loc, len, fb)| loc == ParkLoc::Ram(1) && len == 12000 && !fb));
-
-        // If client alters the tail of long_root past token 11500, fallback still catches the pre-decode boundary.
-        let mut altered_root = long_root[..11500].to_vec();
-        altered_root.extend([99999, 99998]);
-        assert!(pool.peek_best_match(&altered_root).is_some_and(|(_, len, fb)| len == 11500 && fb));
-
-        // BUG #1 regression: a tight RAM-only pool must NOT evict sub1 and THEN fail to insert huge_root.
-        let anchor_b = anchor.len() * 4 + 16 + 100;
-        let sub1_b = sub1.len() * 4 + 16 + 100;
-        let mut nodestroy = ParkedSessions {
-            ram: vec![], disk: vec![], max_slots: 4, max_bytes: anchor_b + sub1_b + 500,
-            disk_dir: None, max_disk_slots: 0, max_disk_bytes: 0, compat_hash: 42, tick: 0, next_file_id: 0,
-        };
-        assert!(nodestroy.insert(mk(anchor.clone(), true, None, 100)));
-        assert!(nodestroy.insert(mk(sub1.clone(), false, None, 100)));
-        assert!(!nodestroy.insert(mk(long_root.clone(), false, None, 100)));
-        // sub1 MUST still be present (dry-run prevented destructive partial eviction).
-        assert_eq!(nodestroy.ram.len(), 2);
-        assert!(nodestroy.has_anchor(&anchor));
-        assert!(nodestroy.peek_best_match(&sub1).is_some());
-
-        // BUG #9 regression: exact-length match WITHOUT last_logits must NOT be returned.
-        let mut nolog = ParkedSessions {
-            ram: vec![], disk: vec![], max_slots: 4, max_bytes: 1 << 20,
-            disk_dir: None, max_disk_slots: 0, max_disk_bytes: 0, compat_hash: 42, tick: 0, next_file_id: 0,
-        };
-        let mut ps_nolg = mk(sub1.clone(), false, None, 10);
-        ps_nolg.last_logits = None;
-        assert!(nolog.insert(ps_nolg));
-        assert!(nolog.peek_best_match(&sub1).is_none());
-        let mut longer_sub1 = sub1.clone();
-        longer_sub1.push(777);
-        assert!(nolog.peek_best_match(&longer_sub1).is_some_and(|(_, len, fb)| len == sub1.len() && !fb));
-
-        // A growing non-anchor session replaces its strictly shorter prefix instead of duplicating it.
-        let mut grow = ParkedSessions {
-            ram: vec![], disk: vec![], max_slots: 4, max_bytes: 1 << 20,
-            disk_dir: None, max_disk_slots: 0, max_disk_bytes: 0, compat_hash: 42, tick: 0, next_file_id: 0,
-        };
-        let short_r: Vec<u32> = (0..12000).collect();
-        let long_r: Vec<u32> = (0..12500).collect();
-        assert!(grow.insert(mk(anchor.clone(), true, None, 10)));
-        assert!(grow.insert(mk(short_r, false, None, 10)));
-        assert!(grow.insert(mk(long_r.clone(), false, None, 10)));
-        assert_eq!(grow.ram.len(), 2);
-        assert!(grow.has_anchor(&anchor));
-        assert!(grow.peek_best_match(&long_r).is_some_and(|(_, len, _)| len == 12500));
-    }
-
-    #[test]
-    fn parked_sessions_nvme_spillover_roundtrip_and_integrity() {
-        let dir = std::env::temp_dir().join(format!("strata-park-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let mk = |toks: Vec<u32>, anchor: bool, fb_len: Option<usize>, payload: usize, val: f32| ParkedSession {
-            kv: super::super::forward::KvBackup::fake_for_test(toks.len(), payload),
-            gdn: super::super::forward::GdnSnap::fake_for_test(val),
-            df: Some(super::super::dflash::DFlashSnap::fake_for_test(toks.len(), 0x33)),
-            last_logits: Some(vec![val, val + 1.0, val + 2.0, val + 3.0]),
-            fallback: fb_len.map(|n| (n, super::super::forward::GdnSnap::fake_for_test(val * 0.5), Some(super::super::dflash::DFlashSnap::fake_for_test(n, 0x77)))),
-            toks,
-            anchor,
-            last_used: 0,
-        };
-
-        let anchor: Vec<u32> = (0..1500).collect();
-        let root: Vec<u32> = (0..12000).collect();
-        let mut sub1: Vec<u32> = (0..1500).collect();
-        sub1.extend(5000..6500);
-        let mut sub2: Vec<u32> = (0..1500).collect();
-        sub2.extend(8000..9500);
-
-        {
-            // Small RAM budget (64 KiB) forces spillover to disk immediately.
-            let mut pool = ParkedSessions {
-                ram: vec![], disk: vec![], max_slots: 2, max_bytes: 64 * 1024,
-                disk_dir: Some(dir.clone()), max_disk_slots: 8, max_disk_bytes: 64 << 20,
-                compat_hash: 0xDEADBEEF, tick: 0, next_file_id: 0,
-            };
-            assert!(pool.insert(mk(anchor.clone(), true, None, 1024, 1.0)));
-            assert!(pool.insert(mk(sub1.clone(), false, Some(2000), 1024, 2.0)));
-            // root (12000*4 + ~1KiB) is ~50 KiB; inserting it spills anchor/sub1 to disk instead of dropping anything!
-            assert!(pool.insert(mk(root.clone(), false, Some(11500), 2048, 3.0)));
-            assert!(pool.insert(mk(sub2.clone(), false, None, 1024, 4.0)));
-
-            // ALL 4 sessions must still be findable across RAM + Disk!
-            assert!(pool.has_anchor(&anchor));
-            assert!(pool.peek_best_match(&root).is_some_and(|(_, len, fb)| len == 12000 && !fb));
-            assert!(pool.peek_best_match(&sub1).is_some_and(|(_, len, fb)| len == sub1.len() && !fb));
-            assert!(pool.peek_best_match(&sub2).is_some_and(|(_, len, fb)| len == sub2.len() && !fb));
-
-            // Confirm disk fallback match & full binary roundtrip integrity.
-            let mut altered_sub1 = sub1[..2000].to_vec();
-            altered_sub1.push(999999);
-            let (loc, mlen, fb) = pool.peek_best_match(&altered_sub1).unwrap();
-            assert_eq!((mlen, fb), (2000, true));
-            let path = match loc {
-                ParkLoc::Disk(i) => pool.disk[i].path.clone(),
-                ParkLoc::Ram(_) => panic!("expected sub1 on disk"),
-            };
-            let rt = read_parked_file(&path, 0xDEADBEEF, 7).unwrap();
-            assert_eq!(rt.toks, sub1);
-            assert_eq!(rt.last_logits.as_deref(), Some(&[2.0, 3.0, 4.0, 5.0][..]));
-            assert_eq!(rt.fallback.as_ref().unwrap().0, 2000);
-            assert_eq!(rt.df.as_ref().unwrap().pos, sub1.len());
-
-            // Wrong compat_hash must be rejected.
-            assert!(read_parked_file(&path, 0xBAD0BEEF, 7).is_err());
-
-            // Single-bit corruption must fail checksum verification.
-            let mut raw = std::fs::read(&path).unwrap();
-            let mid = raw.len() / 2;
-            raw[mid] ^= 0x01;
-            let bad_path = dir.join("corrupt.park");
-            std::fs::write(&bad_path, &raw).unwrap();
-            assert!(read_parked_file(&bad_path, 0xDEADBEEF, 7).is_err());
-
-            // Truncated file must be rejected.
-            let trunc_path = dir.join("trunc.park");
-            std::fs::write(&trunc_path, &raw[..raw.len() - 10]).unwrap();
-            assert!(read_parked_file(&trunc_path, 0xDEADBEEF, 7).is_err());
-
-            // Streaming hash must be invariant across chunk splits.
-            let data: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
-            let mut h1 = FastHash64::new();
-            h1.update(&data);
-            let mut h2 = FastHash64::new();
-            for c in data.chunks(13) { h2.update(c); }
-            assert_eq!(h1.finish(), h2.finish());
-
-            // Drop cleans up disk_dir automatically.
-        }
-        assert!(!dir.exists(), "ParkedSessions::drop must clean up disk_dir");
-    }
 }

@@ -2449,8 +2449,10 @@ mod tests {
         let name = "dflash.blk.0.ffn_gate.weight";
         let gate = m.w.get(name).unwrap();
         m.w.built.insert(name.into(), Tensor { ty: crate::quant::GgmlType::MXFP4, ..gate });
+        crate::gpu_model::dflash_check(&m, df, "cuda").unwrap();
+        m.w.built.insert(name.into(), Tensor { ty: crate::quant::GgmlType::Q8_1, ..gate });
         let err = crate::gpu_model::dflash_check(&m, df, "cuda").unwrap_err().to_string();
-        assert!(err.contains(name) && err.contains("MXFP4"), "{err}");
+        assert!(err.contains(name) && err.contains("Q8_1"), "{err}");
 
         // Same llama.cpp unprefixed DFlash2 draft must also override a target carrying a built-in MTP head (n_nextn > 0).
         let mut mtp_kvs = Vec::new();

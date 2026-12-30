@@ -3,14 +3,15 @@
 # keeps the routed experts resident within the weight budget, and enables NemoChonk's grouped Vulkan decode path.
 # Usage: ./run-nemochonk-q3.sh bench --model "$MODEL" --gpu --backend vulkan --ctx 2048 --pp 64 --tg 16
 set -euo pipefail
-ROOT="~/Projects/rusting-strata"
+ROOT="$(cd -- "$(dirname -- "$0")" && pwd)"
+BIN="${NEMO_BIN:-$ROOT/target/release/rustingstrata}"
 MODEL="${NEMO_MODEL:-~/Projects/nemochonk-aurora/runtime-nocow/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf}"
 export STRATA_PRELOAD=0
 export STRATA_NEMO_FAST=1
 export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
 if [[ -z ${STRATA_VK_PRIORITY+x} ]] && command -v getcap >/dev/null 2>&1 \
-    && getcap "$ROOT/target/release/rustingstrata" 2>/dev/null | grep -q cap_sys_nice; then
+    && getcap "$BIN" 2>/dev/null | grep -q cap_sys_nice; then
     export STRATA_VK_PRIORITY=high
 fi
 # On UMA an absolute weight budget can exceed available desktop memory.
@@ -57,6 +58,12 @@ if [[ ${1:-} == generate || ${1:-} == serve ]]; then
     export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-2}"
     if [[ ${1:-} == serve ]]; then
         export STRATA_DFLASH_HEAD_ROWS="${STRATA_DFLASH_HEAD_ROWS:-131072}"
+        export STRATA_DFLASH_ADAPT="${STRATA_DFLASH_ADAPT:-1}"
+        export STRATA_NEMO_READ_LINES="${STRATA_NEMO_READ_LINES:-256}"
+        # Under pressure uploads can shrink to one expert. Pace those
+        # transfers briefly, then recheck the same admission limits.
+        export STRATA_NEMO_PACE_MS="${STRATA_NEMO_PACE_MS:-1}"
+        export STRATA_NEMO_PRELOAD_RETRY_MS="${STRATA_NEMO_PRELOAD_RETRY_MS:-2000}"
     else
         export STRATA_DFLASH_HEAD_ROWS="${STRATA_DFLASH_HEAD_ROWS:-65536}"
     fi
@@ -76,8 +83,9 @@ fi
 # Inject the default model unless the caller passed one.
 has_model=0
 for a in "$@"; do case "$a" in --model|--model=*) has_model=1;; esac; done
-if [ "$#" -ge 1 ] && [ "${1#-}" = "$1" ] && [ "$has_model" -eq 0 ]; then
+if [ "$#" -ge 1 ] && [ "${1#-}" = "$1" ]; then
     sub="$1"; shift
-    exec taskset -c 2-9 "$ROOT/target/release/rustingstrata" "$sub" --model "$MODEL" "${extra_args[@]}" "$@"
+    if (( ! has_model )); then extra_args+=(--model "$MODEL"); fi
+    exec taskset -c 2-9 "$BIN" "$sub" "${extra_args[@]}" "$@"
 fi
-exec taskset -c 2-9 "$ROOT/target/release/rustingstrata" "${extra_args[@]}" "$@"
+exec taskset -c 2-9 "$BIN" "${extra_args[@]}" "$@"

@@ -18,15 +18,39 @@ fn file(root: &Path, dir: &str, id: &str) -> R<PathBuf> {
 fn io(e: std::io::Error) -> Fail { ("500 Internal Server Error", e.to_string()) }
 
 /// Every object in `dir`, whole, with `id` from its file name, newest first; with `q`, only files that hold it (any case).
-fn all(root: &Path, dir: &str, q: Option<&str>) -> Vec<Value> {
+fn all(root: &Path, dir: &str, q: Option<&str>, summary: bool) -> Vec<Value> {
     let q = q.map(str::to_lowercase).filter(|q| !q.is_empty());
     let mut out: Vec<Value> = std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten().filter_map(|e| {
         let id = e.file_name().to_str()?.strip_suffix(".json")?.to_string();
         if !chat_ok(&id) || !e.file_type().ok()?.is_file() { return None; }
-        let t = std::fs::read_to_string(e.path()).ok()?;
+        // Keep only small summaries across requests. File identity invalidates
+        // cached rows on atomic replacement even at identical size and mtime.
+        type Index = std::collections::HashMap<PathBuf, (std::time::SystemTime, u64, u64, Value)>;
+        static INDEX: std::sync::LazyLock<std::sync::Mutex<Index>> = std::sync::LazyLock::new(Default::default);
+        let path = e.path();
+        let fingerprint = if summary && q.is_none() {
+            let m = e.metadata().ok()?;
+            #[cfg(unix)]
+            let inode = std::os::unix::fs::MetadataExt::ino(&m);
+            #[cfg(not(unix))]
+            let inode = 0;
+            Some((m.modified().ok()?, m.len(), inode))
+        } else { None };
+        if let Some(key) = fingerprint
+            && let Some((t, len, ino, row)) = INDEX.lock().unwrap().get(&path)
+            && (*t, *len, *ino) == key { return Some(row.clone()); }
+        let t = std::fs::read_to_string(&path).ok()?;
         if let Some(q) = &q && !t.to_lowercase().contains(q.as_str()) { return None; }
         let mut v: Value = serde_json::from_str(&t).ok()?;
         v.as_object_mut()?.insert("id".into(), id.into());
+        if summary {
+            v = json!({"id": v["id"], "title": v["title"], "at": v["at"], "project": v["project"]});
+            if let Some((time, size, ino)) = fingerprint && v.to_string().len() <= 4096 {
+                let mut index = INDEX.lock().unwrap();
+                if index.len() >= 8192 { index.clear(); }
+                index.insert(path, (time, size, ino, v.clone()));
+            }
+        }
         Some(v)
     }).collect();
     out.sort_by(|a, b| b["at"].as_f64().unwrap_or(0.).total_cmp(&a["at"].as_f64().unwrap_or(0.)));
@@ -35,11 +59,11 @@ fn all(root: &Path, dir: &str, q: Option<&str>) -> Vec<Value> {
 
 /// `{id, title, at, project}` of each chat, newest first; with `q`, only chats whose file holds it (any case).
 pub fn list(root: &Path, q: Option<&str>) -> Vec<Value> {
-    all(root, CHATS, q).into_iter().map(|v| json!({"id": v["id"], "title": v["title"], "at": v["at"], "project": v["project"]})).collect()
+    all(root, CHATS, q, true)
 }
 
 /// Every project, whole, newest first.
-pub fn projects(root: &Path) -> Vec<Value> { all(root, PROJECTS, None) }
+pub fn projects(root: &Path) -> Vec<Value> { all(root, PROJECTS, None, false) }
 
 pub fn read(root: &Path, dir: &str, id: &str) -> R<Value> {
     let t = std::fs::read_to_string(file(root, dir, id)?).map_err(|_| ("404 Not Found", format!("no {} {id}", &dir[..dir.len() - 1])))?;
@@ -84,7 +108,7 @@ pub fn project_write(root: &Path, p: &Value) -> R<()> {
 /// computer is never touched.
 pub fn project_delete(root: &Path, id: &str) -> R<()> {
     delete(root, PROJECTS, id)?;
-    for mut c in all(root, CHATS, None).into_iter().filter(|c| c["project"] == id) {
+    for mut c in all(root, CHATS, None, false).into_iter().filter(|c| c["project"] == id) {
         c.as_object_mut().unwrap().remove("project");
         write(root, CHATS, &c)?;
     }

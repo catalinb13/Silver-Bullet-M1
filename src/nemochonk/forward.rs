@@ -178,6 +178,8 @@ impl GdnSnap {
         let n = u32::from_le_bytes(b4) as usize;
         if n > 256 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "gdn layer count too large")); }
         let mut layers = Vec::with_capacity(n);
+        // Bound aggregate allocation before the snapshot checksum has been verified.
+        let mut remaining_floats = 64 << 20;
         for _ in 0..n {
             r.read_exact(&mut b1)?;
             if b1[0] == 0 {
@@ -187,9 +189,10 @@ impl GdnSnap {
                 let cl = u64::from_le_bytes(b8) as usize;
                 r.read_exact(&mut b8)?;
                 let sl = u64::from_le_bytes(b8) as usize;
-                if cl > 64 << 20 || sl > 64 << 20 {
+                if cl > remaining_floats || sl > remaining_floats - cl {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "gdn blob too large"));
                 }
+                remaining_floats -= cl + sl;
                 let mut c = vec![0f32; cl];
                 let mut s = vec![0f32; sl];
                 let cb = unsafe { std::slice::from_raw_parts_mut(c.as_mut_ptr() as *mut u8, cl * 4) };
@@ -244,6 +247,14 @@ impl KvBackup {
         Ok(())
     }
     pub fn read_from(r: &mut impl std::io::Read) -> std::io::Result<Self> {
+        Self::read_staged(r, None)
+    }
+
+    /// When a target is supplied, stage KV into device buffers in bounded chunks.
+    /// The caller must reset on any error and only publish after checksum validation.
+    pub(super) fn read_staged(r: &mut impl std::io::Read, target: Option<&NemoModel>) -> std::io::Result<Self> {
+        use std::io::Error;
+        let invalid = || Error::new(std::io::ErrorKind::InvalidData, "incompatible KV geometry");
         let mut b1 = [0u8; 1];
         let mut b4 = [0u8; 4];
         let mut b8 = [0u8; 8];
@@ -260,8 +271,16 @@ impl KvBackup {
         if n > 256 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "kv layer count too large")); }
         let mut layers = Vec::with_capacity(n);
         let mut total = 0usize;
-        for _ in 0..n {
+        let mut scratch = Vec::new();
+        if let Some(m) = target {
+            let nd = m.ndev.as_ref().ok_or_else(invalid)?;
+            if rows > m.ctx_limit() || nd.f16_kv != f16_kv || n != nd.layers.len() { return Err(invalid()); }
+            scratch.resize(4 << 20, 0u8);
+        }
+        for layer in 0..n {
             r.read_exact(&mut b1)?;
+            let dst = target.and_then(|m| m.ndev.as_ref()?.layers[layer].kv.as_ref());
+            if target.is_some() && dst.is_some() != (b1[0] == 1) { return Err(invalid()); }
             if b1[0] == 0 {
                 layers.push(None);
             } else if b1[0] == 1 {
@@ -272,6 +291,21 @@ impl KvBackup {
                 r.read_exact(&mut b8)?;
                 let il = u64::from_le_bytes(b8) as usize;
                 total = total.saturating_add(kl).saturating_add(vl).saturating_add(il);
+                if let (Some(m), Some(kv)) = (target, dst) {
+                    let bytes = rows * if f16_kv { 2 } else { 4 };
+                    if kl != bytes * m.cfg.head_dim || vl != kl || il != bytes * m.cfg.idx_dim { return Err(invalid()); }
+                    let dev = crate::deepseek::mat::dev::get().ok_or_else(invalid)?;
+                    for (len, buf) in [(kl, &kv.kc), (vl, &kv.vc), (il, &kv.ic)] {
+                        if len > buf.len() { return Err(invalid()); }
+                        for at in (0..len).step_by(scratch.len()) {
+                            let size = (len - at).min(scratch.len());
+                            r.read_exact(&mut scratch[..size])?;
+                            dev.lock().unwrap().parts[0].be.put(&scratch[..size], buf, at)
+                                .map_err(|e| Error::other(e.to_string()))?;
+                        }
+                    }
+                    continue;
+                }
                 if total > 4usize << 30 {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "kv backup too large"));
                 }
@@ -1380,6 +1414,9 @@ impl<'a> NemoModel<'a> {
                 }
                 _ => None,
             }).count();
+            let moe_layers = total / n_expert_pre.max(1);
+            crate::say!("nemochonk: expert coverage {}/{} layers ({} staged)",
+                moe_layers.saturating_sub(missing_bulk), moe_layers, missing_bulk);
             let runtime_cache = std::env::var("STRATA_NEMO_RUNTIME_CACHE").as_deref() != Ok("0")
                 && (missing_bulk == 0 || std::env::var("STRATA_NEMO_RUNTIME_CACHE").as_deref() == Ok("1"));
             dev.set_deny_expert_fill(missing_bulk > 0 && !runtime_cache);
@@ -1515,6 +1552,10 @@ impl<'a> NemoModel<'a> {
     /// Restore `self.dev_rows` and `self.toks` after `restore_kv_prefix` and `restore_gdn_snap`.
     pub fn finish_restore(&mut self, gdn: &GdnSnap, kv_bk: &KvBackup, toks: &[u32], dev_rows: usize) -> bool {
         if !self.restore_kv_prefix(kv_bk) { return false; }
+        self.finish_staged(gdn, toks, dev_rows)
+    }
+
+    pub(super) fn finish_staged(&mut self, gdn: &GdnSnap, toks: &[u32], dev_rows: usize) -> bool {
         if !self.restore_gdn_snap(gdn) { return false; }
         self.toks.clear();
         self.toks.extend_from_slice(toks);
@@ -2002,6 +2043,7 @@ impl<'a> NemoModel<'a> {
             "nemochonk: GPU device path required for prefill_with_taps (recurrent device state or all-device attention path unavailable)");
         let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).min(4096).max(1);
         let n = self.cfg.n_embd;
+        let chunk = chunk.min(toks.len().max(1));
         let n_taps = tap_layers.len();
         let (taps_dev, tap_tmp, ones) = {
             let d = dev::get().unwrap().lock().unwrap();
@@ -2853,7 +2895,7 @@ impl<'a> NemoModel<'a> {
             || (fast() && std::env::var("STRATA_NEMO_SPARSE_STREAMS").as_deref() == Ok("1"))) {
             self.rec_to_device();
             if p0 < super::dev::CTX || sparse_decode { self.kv_to_device(p0); } else { self.kv_to_host(); }
-            return self.forward_dev(toks[0], want, p0, t0);
+            return self.forward_dev(toks[0], want, p0, t0, None);
         }
         if gpu_chunk && self.ndev.is_some() && std::env::var_os("STRATA_NEMO_NODEV_PREFILL").is_none() {
             self.rec_to_device();
@@ -2943,7 +2985,29 @@ impl<'a> NemoModel<'a> {
 
     /// One token with GPU streams. Sparse attention reads its mixer input back
     /// while the recurrent layers and resident experts stay on device.
-    fn forward_dev(&mut self, tok: u32, want: bool, p0: usize, t0: std::time::Instant) -> Vec<f32> {
+    /// Keep the draft synchronized during single-token decoding. Reuse the
+    /// normalized mixer inputs and final head input already computed by the GPU.
+    pub fn step_with_taps(&mut self, tok: u32, snap: &VerifySnap, layers: &[usize]) -> anyhow::Result<Vec<f32>> {
+        let p0 = self.toks.len();
+        if self.ndev.is_none() || self.gdev.is_empty() || self.force_host || self.dumping()
+            || std::env::var("STRATA_NEMO_TAP_MODE").is_ok_and(|v| v != "0")
+            || (p0 >= super::dev::CTX && self.ndev.as_ref().unwrap().sparse_work.is_none())
+        {
+            let mut emb = vec![0f32; self.cfg.n_embd];
+            self.embed_tok(tok, &mut emb);
+            self.rec_to_device();
+            self.toks.push(tok);
+            return Ok(self.forward_prefill_dev_ex(&emb.repeat(3), 1, p0, true, std::time::Instant::now(),
+                None, Some((layers, &snap.taps_dev, &snap.tap_tmp, &snap.ones)), None, false));
+        }
+        self.rec_to_device();
+        self.kv_to_device(p0);
+        self.toks.push(tok);
+        Ok(self.forward_dev(tok, true, p0, std::time::Instant::now(), Some((snap, layers))))
+    }
+
+    fn forward_dev(&mut self, tok: u32, want: bool, p0: usize, t0: std::time::Instant,
+                   taps: Option<(&VerifySnap, &[usize])>) -> Vec<f32> {
         use crate::deepseek::mat::dev;
         enum Fin { Host(Vec<f32>, Option<Vec<f32>>), Dev(u64, u64, u64), DenseDev(u64) }
         let cfg = &self.cfg;
@@ -2955,6 +3019,12 @@ impl<'a> NemoModel<'a> {
         nd.embed(&lock(), &emb).expect("nemochonk: embed");
         let (mut t_mix, mut t_ffn) = (0f64, 0f64);
         let fuse_wr = fast() && self.chk.is_empty() && self.chk_mid.is_empty();
+        let capture = |d: &dev::Dev, layer: usize| {
+            if let Some((snap, layers)) = taps && let Some(i) = layers.iter().position(|&l| l == layer) {
+                d.parts[0].be.dflash_capture(&nd.cur, &snap.taps_dev, &snap.tap_tmp, &snap.tap_tmp,
+                    nd.n, 0, 1, i, layers.len()).expect("nemochonk: decode tap");
+            }
+        };
         let mut pending_ffn: Option<(usize, u64, u64, bool)> = None;
         for il in 0..cfg.n_layer {
             let t1 = std::time::Instant::now();
@@ -2968,6 +3038,7 @@ impl<'a> NemoModel<'a> {
                 } else {
                     nd.read_mixer_and_route(&d, il, want_route, cfg.eps).expect("nemochonk: mixer+router input");
                 }
+                if il > 0 && taps.is_some() { capture(&d, il - 1); }
                 let defer_write = fuse_wr && (l.ffn.is_some() || il + 1 < cfg.n_layer);
                 match &l.mixer {
                     Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
@@ -3146,7 +3217,12 @@ impl<'a> NemoModel<'a> {
             }
         }
         if self.kv_dev { self.dev_rows = p0 + 1; }
-        let logits = if want { nd.head(&lock(), &self.out_w, cfg.eps).expect("nemochonk: head") } else { vec![] };
+        let logits = if want {
+            let d = lock();
+            let logits = nd.head(&d, &self.out_w, cfg.eps).expect("nemochonk: head");
+            if taps.is_some() { capture(&d, cfg.n_layer - 1); }
+            logits
+        } else { vec![] };
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF 1 at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips [device streams]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,

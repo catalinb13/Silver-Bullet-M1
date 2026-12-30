@@ -2993,7 +2993,10 @@ impl Backend for Vk {
     }
     fn small_tile_bm(&self, nt: usize) -> Option<usize> { self.0.coop8.then(|| if nt <= 160 { 8 } else { 32 }) }
     fn gemm_dense(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
-        if w.soa && w.ty == GgmlType::MXFP4 && act == 0 {
+        // Small F32 projections can stay in full precision without tiling the inputs as F16.
+        let small_f32 = w.ty == GgmlType::F32 && act & !SAME_X == 0
+            && w.cols.is_multiple_of(64) && w.cols <= 256 && w.rows <= 256;
+        if small_f32 || (w.soa && w.ty == GgmlType::MXFP4 && act == 0) {
             let x_stride = if x_stride == 0 { w.cols } else { x_stride };
             let y_stride = if y_stride == 0 { w.rows } else { y_stride };
             for i in (0..n).step_by(crate::cpu_worker::TMAX) {

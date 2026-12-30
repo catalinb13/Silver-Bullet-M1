@@ -607,12 +607,14 @@ impl<'a> NemoDFlash<'a> {
 
     /// Restore a snapshot saved by `save_snap` into both halves of the mirrored KV ring.
     pub fn restore_snap(&mut self, d: &Dev, snap: &DFlashSnap) -> Result<()> {
-        ensure!(snap.f16_kv == self.f16_kv && snap.used <= self.ring, "dflash snap incompatible with ring");
+        ensure!(snap.f16_kv == self.f16_kv && snap.used == snap.pos.min(self.ring), "dflash snap incompatible with ring");
         let row_bytes = (if self.f16_kv { 2 } else { 4 }) * self.n_head_kv * self.head_dim;
         let mirror = self.ring * row_bytes;
         let b = &*d.parts[0].be;
         if snap.used > 0 {
             ensure!(snap.layers.len() == self.layers.len(), "dflash snap layer count mismatch");
+            let bytes = snap.used * row_bytes;
+            ensure!(snap.layers.iter().all(|(k, v)| k.len() == bytes && v.len() == bytes), "dflash snap row size mismatch");
             for (dl, (k, v)) in self.layers.iter().zip(&snap.layers) {
                 b.put(k, &dl.kc, 0)?;
                 b.put(k, &dl.kc, mirror)?;

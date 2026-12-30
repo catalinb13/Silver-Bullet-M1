@@ -1846,9 +1846,9 @@ impl Backend for Gpu {
     /// device reads, and unregistered when the last `Gpu` drops (before the mapping goes).
     fn pin_cold_only(&self) -> bool { true }
     fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> {
-        const PAGE: usize = 4096;
+        let page = host_page_size();
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
-        let (pa, pb) = (a.div_ceil(PAGE) * PAGE, b & !(PAGE - 1));
+        let (pa, pb) = (a.div_ceil(page) * page, b & !(page - 1));
         if pb <= pa { return Ok(false); }
         // Held through the registration, so two devices handed the same range cannot both register (or remap) it.
         let mut reg = PINNED_FILE.lock().unwrap();
@@ -1884,9 +1884,9 @@ impl Backend for Gpu {
     /// Portable only: these pages take a device copy into them, so the read-only registration `pin_host` tries first
     /// would refuse the write. Pages that cannot be registered go through pageable memory, as in `pin_host`.
     fn pin_host_rw(&self, data: &[u8]) -> anyhow::Result<bool> {
-        const PAGE: usize = 4096;
+        let page = host_page_size();
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
-        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
+        let (pa, pb) = (a & !(page - 1), b.div_ceil(page) * page);
         if pb <= pa { return Ok(false); }
         let len = pb - pa;
         self.ctx.bind_to_thread()?;
@@ -1901,9 +1901,9 @@ impl Backend for Gpu {
         Ok(false)
     }
     fn unpin_host(&self, data: &[u8]) {
-        const PAGE: usize = 4096;
+        let page = host_page_size();
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
-        let (pa, pb) = (a & !(PAGE - 1), b.div_ceil(PAGE) * PAGE);
+        let (pa, pb) = (a & !(page - 1), b.div_ceil(page) * page);
         if pb <= pa { return; }
         let len = pb - pa;
         let mut reg = self.pinned.lock().unwrap();
@@ -3088,19 +3088,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn remap_anon_keeps_bytes_and_addresses() {
-        const PAGE: usize = 4096;
+        let page = host_page_size();
         let path = std::env::temp_dir().join(format!("strata_remap_{}", std::process::id()));
-        let data: Vec<u8> = (0..4 * PAGE).map(|i| (i * 7 % 251) as u8).collect();
+        let data: Vec<u8> = (0..4 * page).map(|i| (i * 7 % 251) as u8).collect();
         std::fs::write(&path, &data).unwrap();
         let f = std::fs::File::open(&path).unwrap();
         let map = unsafe { memmap2::Mmap::map(&f) }.unwrap();
         let base = map.as_ptr() as usize;
         // The two middle pages, as `pin_host` would take them from a tensor spanning the file.
-        assert!(super::remap_anon(base + PAGE, 2 * PAGE));
+        assert!(super::remap_anon(base + page, 2 * page));
         assert_eq!(map.as_ptr() as usize, base);
         assert_eq!(&map[..], &data[..]);
-        unsafe { *((base + PAGE) as *mut u8) ^= 0xff };
-        assert_eq!(map[PAGE], data[PAGE] ^ 0xff);
+        unsafe { *((base + page) as *mut u8) ^= 0xff };
+        assert_eq!(map[page], data[page] ^ 0xff);
         assert_eq!(std::fs::read(&path).unwrap(), data, "the file itself is untouched");
         drop(map);
         std::fs::remove_file(&path).unwrap();
@@ -3704,8 +3704,9 @@ mod tests {
     fn kernel_names() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 615 + extra);
-        assert_eq!(sm70.len(), 540 + extra);
+        assert_eq!(sm80.len(), 616 + extra);
+        assert_eq!(sm70.len(), 541 + extra);
+        assert!(sm70.contains(&"hy4_attn".to_string()));
         assert!(sm70.contains(&"moe_gemv_mxfp4".to_string()));
         assert!(sm80.contains(&"gemmd_mxfp4".to_string()));
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
@@ -3723,7 +3724,7 @@ mod tests {
     fn kernel_names_tu11x_dp4a() {
         let extra = usize::from(cfg!(feature = "cvec"));
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 590 + extra);
+        assert_eq!(tu11x.len(), 591 + extra);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),
@@ -4185,4 +4186,14 @@ impl Drop for Gpu {
             }
         }
     }
+}
+
+fn host_page_size() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf takes a constant selector and no pointers.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if size > 0 { return size as usize; }
+    }
+    4096
 }
