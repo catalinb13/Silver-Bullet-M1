@@ -405,6 +405,9 @@ pub struct NemoModel<'a> {
     rows: Vec<Vec<f32>>,
     /// Verify buffers for the MTP pair (`mtp.rs`), allocated on first use.
     mtp_vsnap: Option<VerifySnap>,
+    /// How often the prompt's chunks used each expert (`[layer][expert]`), in tokens, and the tokens counted; older
+    /// chunks count half (`reseed_experts`).
+    uses: std::sync::Mutex<(Vec<f32>, f32)>,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -1338,6 +1341,7 @@ impl<'a> NemoModel<'a> {
             mtp: None,
             rows: vec![],
             mtp_vsnap: None,
+            uses: Default::default(),
             _repacked: packs.boxes,
             _host_imports: Vec::new(),
             _host_maps: Vec::new(),
@@ -1454,6 +1458,7 @@ impl<'a> NemoModel<'a> {
         self.toks.clear();
         if let Some(h) = &mut self.mtp { h.reset(); h.active = true; }
         self.rows.clear();
+        *self.uses.lock().unwrap() = Default::default();
     }
 
     /// True when the attention K/V/index caches live on the device and support zero-copy prefix rollback.
@@ -2123,6 +2128,7 @@ impl<'a> NemoModel<'a> {
             done += nt;
             if !last { crate::term::prefilled(nt); }
         }
+        self.reseed_experts();
         self.hold_experts();
         Ok(Some(out))
     }
@@ -2291,7 +2297,11 @@ impl<'a> NemoModel<'a> {
             let out = self.forward(&toks[done..done + n], last);
             self.head_catch_up();
             done += n;
-            if last { self.hold_experts(); return Some(out); }
+            if last {
+                self.reseed_experts();
+                self.hold_experts();
+                return Some(out);
+            }
             crate::term::prefilled(n);
         }
         Some(vec![])
@@ -2346,6 +2356,44 @@ impl<'a> NemoModel<'a> {
         if let Some(h) = &mut self.mtp { h.deactivate(); }
         self.rows.clear();
     }
+    /// After a prompt: the expert cache takes the experts the prompt used most (`Dev::reseed`), so decode starts with
+    /// them instead of whatever the first chunk touched first. `STRATA_NEMO_RESEED` caps the experts copied (0: off);
+    /// `STRATA_NEMO_NOADMIT` and `--fixed-experts` keep the cache as it is.
+    fn reseed_experts(&self) {
+        let max: usize = std::env::var("STRATA_NEMO_RESEED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        let (uses, nt) = std::mem::take(&mut *self.uses.lock().unwrap());
+        if self.fixed || max == 0 || nt < 64.0 || std::env::var_os("STRATA_NEMO_NOADMIT").is_some() { return; }
+        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let (t0, ne) = (std::time::Instant::now(), self.cfg.n_expert);
+        let mut all = vec![];
+        for il in 0..uses.len() / ne {
+            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layer_at(il).ffn else { continue };
+            let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
+            for e in 0..ne { all.push(([mat(up_exps.expert_host(e, ne)), mat(down_exps.expert_host(e, ne))], uses[il * ne + e] / nt)); }
+        }
+        // A swap costs about one CPU expert run a few times over: it must save a use in some 50 tokens.
+        let n = {
+            let mut d = d.lock().unwrap();
+            let _ = d.parts[0].be.sync();
+            d.reseed(&all, 0.02, max)
+        };
+        if std::env::var_os("STRATA_DS_PROF").is_some() { eprintln!("PROF reseed: {n} experts in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3); }
+    }
+
+    /// Adds a prompt chunk's uses of layer `il`'s experts to `uses`.
+    fn count_uses(&self, il: usize, nt: usize, by_e: &std::collections::BTreeMap<usize, Vec<(usize, usize)>>) {
+        let ne = self.cfg.n_expert;
+        let mut u = self.uses.lock().unwrap();
+        let (uses, total) = &mut *u;
+        uses.resize((self.layers.len() + self.mtp.is_some() as usize) * ne, 0.0);
+        // The first layer with experts starts a chunk.
+        if (0..il).all(|l| !matches!(self.layers[l].ffn, Some((_, _, Ffn::Moe { .. })))) {
+            uses.iter_mut().for_each(|x| *x *= 0.5);
+            *total = 0.5 * *total + nt as f32;
+        }
+        for (&e, t) in by_e { uses[il * ne + e] += t.len() as f32; }
+    }
+
 
     /// Expert `e`'s two matrices with their VRAM slots. A miss takes free room, and has no slot when there is none.
     /// Once `held`, a miss takes nothing, and an expert with one matrix in VRAM counts as a miss.
@@ -2394,7 +2442,7 @@ impl<'a> NemoModel<'a> {
 
     /// Device MoE stage 2 consumes GPU slots directly or groups host routes by expert, then writes the
     /// finish into `upd_dev`. False when an expert is not resident or the device objects are incomplete (caller falls back).
-    fn dev_moe_stage2(&self, il: usize, nt: usize, job: crate::deepseek::mat::dev::NemoJob, upd_dev: u64) -> bool {
+    fn dev_moe_stage2(&self, il: usize, nt: usize, job: crate::deepseek::mat::dev::NemoJob, upd_dev: u64, count_uses: bool) -> bool {
         let cfg = &self.cfg;
         let k = cfg.n_used;
         use crate::deepseek::mat::dev::NemoRoutes;
@@ -2424,6 +2472,11 @@ impl<'a> NemoModel<'a> {
                 let w = wts[base + j];
                 by_e.entry(e).or_default().push((t, j, w));
             }
+        }
+        if count_uses {
+            let counts: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = by_e.iter()
+                .map(|(&e, uses)| (e, uses.iter().map(|&(t, j, _)| (t, j)).collect())).collect();
+            self.count_uses(il, nt, &counts);
         }
         if std::env::var_os("STRATA_NEMO_USES").is_some() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2641,7 +2694,7 @@ impl<'a> NemoModel<'a> {
                     }
                     let mut done = !matches!(&self.layers[il].ffn, Some((_, _, Ffn::Moe { .. })));
                     if let Some(job) = moe_job {
-                        if self.dev_moe_stage2(il, nt, job, upd_dev.addr()) {
+                        if self.dev_moe_stage2(il, nt, job, upd_dev.addr(), snap.is_none() && nt > 1) {
                             let d = lock();
                             let b = &*d.parts[0].be;
                             let nd = self.ndev.as_ref().unwrap();
@@ -2776,7 +2829,7 @@ impl<'a> NemoModel<'a> {
                     }
                     let mut done = !matches!(&l.ffn, Some((_, _, Ffn::Moe { .. })));
                     if let Some(job) = moe_job {
-                        if self.dev_moe_stage2(il, nt, job, upd_dev.addr()) {
+                        if self.dev_moe_stage2(il, nt, job, upd_dev.addr(), snap.is_none() && nt > 1) {
                             let d = lock();
                             let b = &*d.parts[0].be;
                             let nd = self.ndev.as_ref().unwrap();
@@ -3899,6 +3952,7 @@ impl<'a> NemoModel<'a> {
         }
         ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let big = nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
+        if big { self.count_uses(il, nt, &by_e); }
         let (sums, shared): (Vec<Vec<f32>>, Vec<f32>) = if big {
             self.moe_experts_chunk(&by_e, &sels, &lat, &sh_act, up_exps, down_exps, down_sh, pre_shared)
         } else {
