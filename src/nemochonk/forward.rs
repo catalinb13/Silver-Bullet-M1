@@ -143,6 +143,7 @@ pub struct VerifySnap {
 }
 
 /// Snapshot of all 32 recurrent (GDN) layers' conv + state buffers (~30.2 MiB for NemoChonk Nano).
+#[derive(Clone)]
 pub struct GdnSnap {
     layers: Vec<Option<(Vec<f32>, Vec<f32>)>>,
 }
@@ -167,6 +168,10 @@ pub struct KvBackup {
 impl KvBackup {
     pub fn byte_len(&self) -> usize {
         self.layers.iter().flatten().map(|(k, v, i)| k.len() + v.len() + i.len()).sum()
+    }
+    #[cfg(test)]
+    pub(crate) fn fake_for_test(rows: usize, payload_bytes: usize) -> Self {
+        Self { rows, f16_kv: true, layers: vec![Some((vec![0u8; payload_bytes], Vec::new(), Vec::new()))] }
     }
 }
 

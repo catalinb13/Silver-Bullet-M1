@@ -48,6 +48,7 @@ struct DfSelector<'a> {
 }
 
 /// Snapshot of DFlash2's logical ring position and active mirrored KV rows.
+#[derive(Clone)]
 pub struct DFlashSnap {
     pub pos: usize,
     used: usize,

@@ -1138,6 +1138,172 @@ struct SideBackup {
     last_logits: Option<(Vec<u32>, Vec<f32>)>,
 }
 
+const PARK_MIN_TOKS: usize = 1024;
+const PARK_ANCHOR_MAX_TOKS: usize = 16384;
+const PARK_LONG_TOKS: usize = 10240;
+const PARK_KV_ROW_BYTES: usize = 10_240;
+const PARK_HEADROOM_BYTES: usize = 2usize << 30;
+
+/// Full session state (target KV + GDN + optional DFlash2 ring) parked in host RAM so switching between
+/// a long root agent and multiple concurrent subagents takes milliseconds instead of re-prefilling.
+struct ParkedSession {
+    toks: Vec<u32>,
+    kv: super::forward::KvBackup,
+    gdn: super::forward::GdnSnap,
+    df: Option<super::dflash::DFlashSnap>,
+    last_logits: Option<Vec<f32>>,
+    /// Optional earlier checkpoint (e.g. pre-decode prompt boundary) sharing the same `kv`.
+    /// Catches clients that re-serialize assistant replies or strip trailing thinking on the next turn.
+    fallback: Option<(usize, super::forward::GdnSnap, Option<super::dflash::DFlashSnap>)>,
+    anchor: bool,
+    last_used: u64,
+}
+
+impl ParkedSession {
+    fn byte_len(&self) -> usize {
+        self.toks.len() * 4
+            + self.kv.byte_len()
+            + self.gdn.byte_len()
+            + self.df.as_ref().map_or(0, |d| d.byte_len())
+            + self.last_logits.as_ref().map_or(0, |l| l.len() * 4)
+            + self.fallback.as_ref().map_or(0, |(_, g, d)| g.byte_len() + d.as_ref().map_or(0, |x| x.byte_len()))
+    }
+}
+
+/// Eviction tier for parked sessions: short non-anchors (0) < long root sessions (1) < anchors (2).
+fn park_tier(s: &ParkedSession) -> u8 {
+    if s.anchor { 2 } else if s.toks.len() >= PARK_LONG_TOKS { 1 } else { 0 }
+}
+
+/// Bounded host-RAM pool of parked sessions for fast multi-session / subagent switching.
+struct ParkedSessions {
+    sessions: Vec<ParkedSession>,
+    max_slots: usize,
+    max_bytes: usize,
+    tick: u64,
+}
+
+impl ParkedSessions {
+    fn from_env() -> Self {
+        let max_slots = std::env::var("STRATA_NEMO_PARK_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        let max_mb: usize = std::env::var("STRATA_NEMO_PARK_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(1536);
+        Self { sessions: Vec::new(), max_slots, max_bytes: max_mb.saturating_mul(1 << 20), tick: 0 }
+    }
+
+    fn enabled(&self) -> bool { self.max_slots > 0 && self.max_bytes > 0 }
+
+    fn total_bytes(&self) -> usize { self.sessions.iter().map(ParkedSession::byte_len).sum() }
+
+    fn total_mb(&self) -> usize { self.total_bytes() / (1 << 20) }
+
+    fn has_anchor(&self, toks: &[u32]) -> bool {
+        self.sessions.iter().any(|s| s.anchor && s.toks == toks)
+    }
+
+    /// Longest prefix match among all parked sessions (checking both full `toks` and `fallback`).
+    /// Returns `(session_idx, match_len, use_fallback)`.
+    fn peek_best_match(&self, ids: &[u32]) -> Option<(usize, usize, bool)> {
+        let mut best: Option<(usize, usize, bool, u64)> = None;
+        let consider = |best: &mut Option<(usize, usize, bool, u64)>, idx: usize, len: usize, fb: bool, used: u64| {
+            let better = match *best {
+                None => true,
+                Some((_, blen, bfb, bused)) => (len, !fb, used) > (blen, !bfb, bused),
+            };
+            if better { *best = Some((idx, len, fb, used)); }
+        };
+        for (idx, s) in self.sessions.iter().enumerate() {
+            let n = s.toks.len();
+            if n > 0 && n <= ids.len() && n <= s.kv.rows && ids[..n] == s.toks[..] {
+                consider(&mut best, idx, n, false, s.last_used);
+            }
+            if let Some((fb_len, _, _)) = s.fallback.as_ref() {
+                let fn_ = *fb_len;
+                if fn_ > 0 && fn_ <= ids.len() && fn_ <= s.kv.rows && fn_ <= s.toks.len() && ids[..fn_] == s.toks[..fn_] {
+                    consider(&mut best, idx, fn_, true, s.last_used);
+                }
+            }
+        }
+        best.map(|(idx, len, fb, _)| (idx, len, fb))
+    }
+
+    fn touch(&mut self, idx: usize) {
+        self.tick += 1;
+        self.sessions[idx].last_used = self.tick;
+    }
+
+    fn insert(&mut self, mut ps: ParkedSession) -> bool {
+        if !self.enabled() { return false; }
+        let sb = ps.byte_len();
+        if sb > self.max_bytes { return false; }
+        if let Some(pos) = self.sessions.iter().position(|s| s.toks == ps.toks) {
+            self.tick += 1;
+            ps.last_used = self.tick;
+            ps.anchor |= self.sessions[pos].anchor;
+            self.sessions[pos] = ps;
+            return true;
+        }
+        // Replace any strictly shorter non-anchor prefix of the same growing conversation.
+        if !ps.anchor {
+            self.sessions.retain(|s| s.anchor || !(ps.toks.len() > s.toks.len() && ps.toks.starts_with(&s.toks)));
+        }
+        let new_tier = park_tier(&ps);
+        while self.sessions.len() >= self.max_slots || self.total_bytes().saturating_add(sb) > self.max_bytes {
+            // Never let a short subagent evict a long root session or an anchor.
+            let victim = self.sessions.iter().enumerate()
+                .filter(|(_, s)| park_tier(s) <= new_tier)
+                .min_by_key(|(_, s)| (park_tier(s), s.last_used))
+                .map(|(i, _)| i);
+            match victim {
+                Some(i) => { self.sessions.remove(i); }
+                None => return false,
+            }
+        }
+        self.tick += 1;
+        ps.last_used = self.tick;
+        self.sessions.push(ps);
+        true
+    }
+}
+
+/// Capture the full live model + optional DFlash2 state into a `ParkedSession` if RAM headroom allows.
+fn capture_parked(
+    m: &NemoModel,
+    df: Option<&super::dflash::NemoDFlash>,
+    pcache: Option<&PrefixCache>,
+    last_logits: Option<Vec<f32>>,
+    anchor: bool,
+) -> Option<ParkedSession> {
+    if !m.can_prefix_cache() || m.toks.len() < PARK_MIN_TOKS || m.kv_prefix_len() < m.toks.len() {
+        return None;
+    }
+    let rows = m.toks.len();
+    let est_bytes = rows.saturating_mul(PARK_KV_ROW_BYTES) + (32 << 20) + usize::from(df.is_some()) * (48 << 20);
+    if let Some(avail) = crate::deepseek::mat::dev::mem_available_opt()
+        && avail < est_bytes.saturating_add(PARK_HEADROOM_BYTES)
+    {
+        crate::detail!("nemochonk cache: skipping park of {rows}-tok session (avail {} MiB, need {} MiB + 2 GiB headroom)",
+            avail / (1 << 20), est_bytes / (1 << 20));
+        return None;
+    }
+    let gdn = m.save_gdn_snap()?;
+    let kv = m.save_kv_prefix(rows)?;
+    if kv.rows < rows { return None; }
+    let df_snap = if let Some(d) = df && d.pos == rows {
+        crate::deepseek::mat::dev::get().and_then(|arc| d.save_snap(&arc.lock().unwrap()).ok())
+    } else { None };
+    let fallback = if !anchor {
+        pcache.and_then(|pc| {
+            pc.slots.iter()
+                .filter(|s| s.toks.len() < rows && s.toks.len() >= 128 && m.toks.starts_with(&s.toks))
+                .max_by_key(|s| s.toks.len())
+                .map(|s| (s.toks.len(), s.gdn.clone(), s.df.clone()))
+        })
+    } else {
+        None
+    };
+    Some(ParkedSession { toks: m.toks.clone(), kv, gdn, df: df_snap, last_logits, fallback, anchor, last_used: 0 })
+}
+
 /// Common prefix length of two token slices.
 fn lcp_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
@@ -1182,6 +1348,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         None => None,
     };
     let mut pcache = PrefixCache::from_env();
+    let mut parked = ParkedSessions::from_env();
     let mut req_seq: u64 = 0;
     let boot_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
@@ -1206,13 +1373,13 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         if pcache.side_enabled
             && m.can_prefix_cache()
             && m.toks.len() > 256
-            && ids.len() <= 4096
+            && ids.len() <= 8192
             && ids.len() < m.toks.len()
             && lcp_live < 32
         {
             let backup_rows = (ids.len() + max_gen.min(1024)).min(m.kv_prefix_len());
-            if backup_rows <= 8192 {
-                let est_bytes = backup_rows * 10_240 + (32 << 20) + (48 << 20);
+            if backup_rows <= 12288 {
+                let est_bytes = backup_rows * PARK_KV_ROW_BYTES + (32 << 20) + (48 << 20);
                 let room_ok = crate::deepseek::mat::dev::mem_available_opt().is_none_or(|a| a > est_bytes.saturating_add(1 << 30));
                 if room_ok && let (Some(gdn), Some(kv)) = (m.save_gdn_snap(), m.save_kv_prefix(backup_rows)) {
                     let df_snap = if let Some(d) = df.as_ref() && d.pos == m.toks.len() {
@@ -1233,6 +1400,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         }
 
         // Resolve the best prefix cache hit without wiping the target KV cache unnecessarily.
+        // Compare in-VRAM checkpoints (`pcache`) against RAM-parked sessions (`parked`) and pick the longest match.
         let (keep, mut cached_logits, df_synced): (usize, Option<Vec<f32>>, bool) = if side_backup.is_some() {
             m.reset();
             if let Some(d) = df.as_mut() { d.reset(); }
@@ -1243,36 +1411,132 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         } else if m.toks.len() < ids.len() && !m.toks.is_empty() && ids.starts_with(&m.toks) {
             let sync = df.as_ref().is_some_and(|d| d.pos == m.toks.len());
             (m.toks.len(), None, sync)
-        } else if let Some(slot_idx) = pcache.best_match(&ids, m.kv_prefix_len()) {
-            let cp = &pcache.slots[slot_idx];
-            let cp_len = cp.toks.len();
-            if m.rollback_to_prefix(&cp.gdn, &cp.toks) {
-                let sync = match (df.as_mut(), cp.df.as_ref()) {
-                    (Some(d), Some(ds)) => {
-                        crate::deepseek::mat::dev::get().is_some_and(|arc| d.restore_snap(&arc.lock().unwrap(), ds).is_ok())
-                    }
-                    _ => false,
+        } else {
+            let pc_best = pcache.best_match(&ids, m.kv_prefix_len()).map(|i| (i, pcache.slots[i].toks.len()));
+            let pk_best = if parked.enabled() { parked.peek_best_match(&ids) } else { None };
+            let pc_len = pc_best.map_or(0, |(_, l)| l);
+            let pk_len = pk_best.map_or(0, |(_, l, _)| l);
+            let prev_len = m.toks.len();
+            let live_logits = || pcache.last_logits.as_ref().filter(|(t, _)| t == &m.toks).map(|(_, l)| l.clone());
+
+            if let Some((pk_idx, match_len, use_fb)) = pk_best && pk_len > pc_len {
+                // Capture outgoing live session before VRAM KV rows are overwritten.
+                let ps_out = if parked.enabled() && prev_len >= PARK_MIN_TOKS {
+                    capture_parked(&m, df.as_ref(), Some(&pcache), live_logits(), false)
+                } else {
+                    None
                 };
-                let lg = (cp_len == ids.len()).then(|| cp.last_logits.clone()).flatten();
-                crate::detail!("nemochonk cache: restored checkpoint at {cp_len}/{} tokens (df_synced={sync})", ids.len());
-                pcache.invalidate_after(cp_len);
-                (cp_len, lg, sync)
+                let (ok, sync, lg, chosen_anchor) = {
+                    let ps = &parked.sessions[pk_idx];
+                    let (gdn_ref, df_ref) = if use_fb {
+                        let (_, fg, fd) = ps.fallback.as_ref().unwrap();
+                        (fg, fd.as_ref())
+                    } else {
+                        (&ps.gdn, ps.df.as_ref())
+                    };
+                    let ok = m.finish_restore(gdn_ref, &ps.kv, &ps.toks[..match_len], match_len);
+                    let sync = if ok {
+                        match (df.as_mut(), df_ref) {
+                            (Some(d), Some(ds)) if ds.pos == match_len => {
+                                crate::deepseek::mat::dev::get()
+                                    .is_some_and(|arc| d.restore_snap(&arc.lock().unwrap(), ds).is_ok())
+                            }
+                            (Some(d), _) => { d.reset(); false }
+                            (None, _) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    let lg = (!use_fb && match_len == ids.len()).then(|| ps.last_logits.clone()).flatten();
+                    (ok, sync, lg, ps.anchor)
+                };
+                if ok {
+                    pcache.slots.clear();
+                    pcache.last_logits = lg.as_ref().map(|l| (ids.clone(), l.clone()));
+                    if chosen_anchor {
+                        parked.touch(pk_idx);
+                    } else {
+                        parked.sessions.remove(pk_idx);
+                    }
+                    let did_park = ps_out.is_some_and(|p| parked.insert(p));
+                    let fb_tag = if use_fb { " fallback" } else { "" };
+                    if did_park {
+                        crate::say!("nemochonk cache: parked {prev_len}-tok session, restored {match_len}/{} tokens from RAM ({} MiB parked{fb_tag}, df_synced={sync})",
+                            ids.len(), parked.total_mb());
+                    } else {
+                        crate::say!("nemochonk cache: restored {match_len}/{} tokens from RAM ({} MiB parked{fb_tag}, df_synced={sync})",
+                            ids.len(), parked.total_mb());
+                    }
+                    (match_len, lg, sync)
+                } else {
+                    crate::say!("nemochonk cache: RAM restore failed for {match_len}-tok session; resetting cache");
+                    if !chosen_anchor { parked.sessions.remove(pk_idx); }
+                    if let Some(p) = ps_out { parked.insert(p); }
+                    pcache.slots.clear();
+                    pcache.last_logits = None;
+                    m.reset();
+                    if let Some(d) = df.as_mut() { d.reset(); }
+                    (0, None, df.is_some())
+                }
+            } else if let Some((slot_idx, cp_len)) = pc_best {
+                // When bouncing between sibling subagents via a shared anchor, park the outgoing subagent
+                // before rolling back VRAM so its next turn restores from RAM instead of re-prefilling.
+                let park_outgoing = parked.enabled()
+                    && prev_len >= PARK_MIN_TOKS
+                    && prev_len > cp_len.saturating_add(256)
+                    && lcp_live <= cp_len.saturating_add(64);
+                let did_park = if park_outgoing {
+                    capture_parked(&m, df.as_ref(), Some(&pcache), live_logits(), false)
+                        .is_some_and(|p| parked.insert(p))
+                } else {
+                    false
+                };
+                let cp = &pcache.slots[slot_idx];
+                if m.rollback_to_prefix(&cp.gdn, &cp.toks) {
+                    let sync = match (df.as_mut(), cp.df.as_ref()) {
+                        (Some(d), Some(ds)) if ds.pos == cp_len => {
+                            crate::deepseek::mat::dev::get().is_some_and(|arc| d.restore_snap(&arc.lock().unwrap(), ds).is_ok())
+                        }
+                        (Some(d), _) => { d.reset(); false }
+                        (None, _) => false,
+                    };
+                    let lg = (cp_len == ids.len()).then(|| cp.last_logits.clone()).flatten();
+                    if did_park {
+                        crate::say!("nemochonk cache: parked {prev_len}-tok session before rollback to {cp_len}/{} tokens ({} MiB parked, df_synced={sync})",
+                            ids.len(), parked.total_mb());
+                    } else {
+                        crate::detail!("nemochonk cache: restored checkpoint at {cp_len}/{} tokens (df_synced={sync})", ids.len());
+                    }
+                    pcache.invalidate_after(cp_len);
+                    (cp_len, lg, sync)
+                } else {
+                    pcache.slots.clear();
+                    pcache.last_logits = None;
+                    m.reset();
+                    if let Some(d) = df.as_mut() { d.reset(); }
+                    (0, None, df.is_some())
+                }
             } else {
+                let did_park = if parked.enabled() && prev_len >= PARK_MIN_TOKS {
+                    capture_parked(&m, df.as_ref(), Some(&pcache), live_logits(), false)
+                        .is_some_and(|p| parked.insert(p))
+                } else {
+                    false
+                };
+                if prev_len >= 512 {
+                    if did_park {
+                        crate::say!("nemochonk cache: miss (diverged at token {lcp_live}/{prev_len}, new prompt {} tokens; parked {prev_len}-tok session, {} MiB)",
+                            ids.len(), parked.total_mb());
+                    } else {
+                        crate::say!("nemochonk cache: miss (diverged at token {lcp_live}/{prev_len}, new prompt {} tokens)", ids.len());
+                    }
+                }
                 pcache.slots.clear();
                 pcache.last_logits = None;
                 m.reset();
                 if let Some(d) = df.as_mut() { d.reset(); }
                 (0, None, df.is_some())
             }
-        } else {
-            if m.toks.len() >= 512 && side_backup.is_none() {
-                crate::say!("nemochonk cache: miss (diverged at token {lcp_live}/{}, new prompt {} tokens)", m.toks.len(), ids.len());
-            }
-            pcache.slots.clear();
-            pcache.last_logits = None;
-            m.reset();
-            if let Some(d) = df.as_mut() { d.reset(); }
-            (0, None, df.is_some())
         };
 
         let sse_started = q.stream;
@@ -1300,10 +1564,15 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
 
         // Run prefill (if not already an exact cache hit), snapshotting the system+tools anchor on first sight
         // and cancelling promptly at chunk boundaries if the client disconnects.
-        let anchor_len = if side_backup.is_none() && pcache.max_slots > 0 {
+        let anchor_len = if side_backup.is_none() && (pcache.max_slots > 0 || parked.enabled()) {
             anchor_prefix_len(&q.messages, &q.tools, eff, tok, &ids)
         } else { 0 };
-        let need_anchor = anchor_len > keep && !pcache.has_anchor(&ids[..anchor_len]);
+        let need_pc_anchor = pcache.max_slots > 0 && anchor_len > keep && !pcache.has_anchor(&ids[..anchor_len]);
+        let need_pk_anchor = parked.enabled()
+            && (PARK_MIN_TOKS..=PARK_ANCHOR_MAX_TOKS).contains(&anchor_len)
+            && anchor_len > keep
+            && !parked.has_anchor(&ids[..anchor_len]);
+        let need_anchor = need_pc_anchor || need_pk_anchor;
         let mut cancelled = false;
         if let Some(st) = &stats {
             st.lock().unwrap().start_prefill(ids.len().saturating_sub(keep));
@@ -1336,9 +1605,20 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                     let Some(out) = out else { return Ok(None); };
                     if save_anchor {
                         let d_ref = df_synced.then_some(df.as_ref()).flatten();
-                        if let Some(slot) = capture_slot(&m, d_ref, None, true) {
+                        if pcache.max_slots > 0 && !pcache.has_anchor(&m.toks)
+                            && let Some(slot) = capture_slot(&m, d_ref, None, true)
+                        {
                             crate::detail!("nemochonk cache: saved anchor checkpoint at {} tokens (df_synced={})", m.toks.len(), d_ref.is_some());
                             pcache.insert(slot);
+                        }
+                        if parked.enabled()
+                            && (PARK_MIN_TOKS..=PARK_ANCHOR_MAX_TOKS).contains(&m.toks.len())
+                            && !parked.has_anchor(&m.toks)
+                            && let Some(ps) = capture_parked(&m, d_ref, None, None, true)
+                            && parked.insert(ps)
+                        {
+                            crate::detail!("nemochonk cache: parked anchor at {} tokens ({} MiB parked, df_synced={})",
+                                m.toks.len(), parked.total_mb(), d_ref.is_some());
                         }
                     }
                     last_out = Some(out);
@@ -1894,5 +2174,61 @@ mod tests {
         assert!(seen.contains(&(HEAD_SHORT_PIN as u32 - 1)));
         assert!(!seen.contains(&(HEAD_SHORT_PIN as u32)));
         assert!(seen.contains(&(HEAD_SHORT_CAP as u32 + 1)));
+    }
+
+    #[test]
+    fn parked_sessions_match_fallback_and_tier_eviction() {
+        let mk = |toks: Vec<u32>, anchor: bool, fb_len: Option<usize>, payload: usize| ParkedSession {
+            kv: super::super::forward::KvBackup::fake_for_test(toks.len(), payload),
+            gdn: super::super::forward::GdnSnap::empty_for_test(),
+            df: None,
+            last_logits: None,
+            fallback: fb_len.map(|n| (n, super::super::forward::GdnSnap::empty_for_test(), None)),
+            toks,
+            anchor,
+            last_used: 0,
+        };
+        let mut pool = ParkedSessions { sessions: vec![], max_slots: 3, max_bytes: 1 << 20, tick: 0 };
+        let anchor: Vec<u32> = (0..2000).collect();
+        let long_root: Vec<u32> = (0..12000).collect();
+        let mut sub1: Vec<u32> = (0..2000).collect();
+        sub1.extend(10000..11000);
+        let mut sub2: Vec<u32> = (0..2000).collect();
+        sub2.extend(20000..21000);
+
+        assert!(pool.insert(mk(anchor.clone(), true, None, 100)));
+        assert!(pool.insert(mk(long_root.clone(), false, Some(11500), 100)));
+        assert!(pool.insert(mk(sub1.clone(), false, None, 100)));
+        // Inserting a 4th session (sub2, tier 0) evicts sub1 (tier 0), preserving anchor (tier 2) and long_root (tier 1).
+        assert!(pool.insert(mk(sub2.clone(), false, None, 100)));
+        assert_eq!(pool.sessions.len(), 3);
+        assert!(pool.has_anchor(&anchor));
+        assert!(pool.peek_best_match(&long_root).is_some_and(|(_, len, fb)| len == 12000 && !fb));
+
+        // If client alters the tail of long_root past token 11500, fallback still catches the pre-decode boundary.
+        let mut altered_root = long_root[..11500].to_vec();
+        altered_root.extend([99999, 99998]);
+        assert!(pool.peek_best_match(&altered_root).is_some_and(|(_, len, fb)| len == 11500 && fb));
+
+        // A short tier-0 session must NOT evict a long tier-1 root or tier-2 anchor when budget is tight.
+        let anchor_b = anchor.len() * 4 + 100;
+        let root_b = long_root.len() * 4 + 100;
+        let mut tight = ParkedSessions { sessions: vec![], max_slots: 4, max_bytes: anchor_b + root_b + 50, tick: 0 };
+        assert!(tight.insert(mk(anchor.clone(), true, None, 100)));
+        assert!(tight.insert(mk(long_root.clone(), false, None, 100)));
+        assert!(!tight.insert(mk(sub1.clone(), false, None, 500)));
+        assert!(tight.has_anchor(&anchor));
+        assert!(tight.peek_best_match(&long_root).is_some());
+
+        // A growing non-anchor session replaces its strictly shorter prefix instead of duplicating it.
+        let mut grow = ParkedSessions { sessions: vec![], max_slots: 4, max_bytes: 1 << 20, tick: 0 };
+        let short_r: Vec<u32> = (0..12000).collect();
+        let long_r: Vec<u32> = (0..12500).collect();
+        assert!(grow.insert(mk(anchor.clone(), true, None, 10)));
+        assert!(grow.insert(mk(short_r, false, None, 10)));
+        assert!(grow.insert(mk(long_r.clone(), false, None, 10)));
+        assert_eq!(grow.sessions.len(), 2);
+        assert!(grow.has_anchor(&anchor));
+        assert!(grow.peek_best_match(&long_r).is_some_and(|(_, len, _)| len == 12500));
     }
 }
