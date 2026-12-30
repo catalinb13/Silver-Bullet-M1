@@ -205,6 +205,14 @@ impl Steer {
         Ok(s)
     }
 
+    /// Whether `steer` needs exact single-token stepping at this point (forced tool call, queued forced
+    /// tokens, or thinking budget reached within `margin` tokens).
+    fn needs_plain(&self, part: Part, margin: usize) -> bool {
+        self.call.is_some()
+            || !self.queue.is_empty()
+            || (self.budget > 0 && part == Part::Think && self.think_n.saturating_add(margin) >= self.budget)
+    }
+
     /// The token to force at step `i` of the reply, now in `part`; bans what may not come next in `logits`.
     fn next(&mut self, i: usize, part: Part, logits: &mut [f32]) -> Option<u32> {
         if let Some(b) = self.ban { logits[b as usize] = f32::NEG_INFINITY; }
@@ -393,12 +401,13 @@ fn spec_decode(
 
     let mut eof = false;
     let mut stopped = false;
+    let mut stop_by_piece = false;
     while i < n {
         if eos.contains(&next) { eof = true; break; }
         out.push(next);
         crate::term::decoded(1);
         let was = parts.part;
-        if !parts.push(tok, next, &mut piece) { break; }
+        if !parts.push(tok, next, &mut piece) { stop_by_piece = true; break; }
         steer.took(next, was, parts.part, smp);
         i += 1;
         if i >= n { break; }
@@ -415,7 +424,9 @@ fn spec_decode(
                 crate::say!("dflash2: switching to plain after {rounds} rounds (baseline {rate:.2} tok/s)");
             }
         }
-        if k_eff == 0 || !can_spec || fallback {
+        // Respect active steering constraints (forced tool calls, queued tokens, thinking budget cutoff, grammar).
+        let steer_plain = steer.needs_plain(parts.part, blk);
+        if k_eff == 0 || !can_spec || fallback || steer_plain || smp.limit.is_some() {
             logits = m.step(next);
             plain_steps += 1;
             next = match steer.next(i, parts.part, &mut logits) {
@@ -438,12 +449,24 @@ fn spec_decode(
         };
         t_draft += t0.elapsed().as_secs_f64();
 
+        // If tool_choice="none" banned a token that the drafter proposed, drop into exact steered single-token step
+        // for this round so the banned token is strictly masked out of the target distribution.
+        if let Some(ban) = steer.ban && draft.contains(&ban) {
+            logits = m.step(next);
+            plain_steps += 1;
+            next = match steer.next(i, parts.part, &mut logits) {
+                Some(t) => { smp.note(t as usize); t }
+                None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+            };
+            continue;
+        }
+
         let k_eff = draft.len();
         let mut vtoks = Vec::with_capacity(k_eff + 1);
         vtoks.push(next);
         vtoks.extend_from_slice(&draft);
         let t1 = std::time::Instant::now();
-        let use_argmax = pure_greedy && matches!(vtoks.len(), 2 | 4);
+        let use_argmax = pure_greedy && matches!(vtoks.len(), 2 | 4) && steer.ban.is_none();
         let (p0, fused_argmax) = if use_argmax {
             m.verify_block_argmax(&vtoks, snap, &df.target_layers)?
         } else {
@@ -454,17 +477,25 @@ fn spec_decode(
             let top1 = if fused_argmax {
                 m.read_verify_argmax(snap, vtoks.len())?
                     .context("nemochonk verify: fused argmax returned None")?
+            } else if steer.ban.is_some() {
+                m.read_verify_logits_topk(snap, vtoks.len(), 2)?
+                    .context("nemochonk verify: topk_rows returned None")?
             } else {
                 m.read_verify_logits_topk(snap, vtoks.len(), 1)?
                     .context("nemochonk verify: topk_rows returned None")?
             };
+            let stride = if steer.ban.is_some() && !fused_argmax { 2 } else { 1 };
+            let pick_row = |j: usize| -> u32 {
+                let row = &top1[j * stride..(j + 1) * stride];
+                row.iter().find(|&&(id, _)| Some(id) != steer.ban).map_or(row[0].0, |&(id, _)| id)
+            };
             let mut matched = 0usize;
-            let mut c = top1[0].0;
+            let mut c = pick_row(0);
             for j in 0..k_eff {
-                let want = top1[j].0;
+                let want = pick_row(j);
                 if want == draft[j] {
                     matched += 1;
-                    c = top1[j + 1].0;
+                    c = pick_row(j + 1);
                 } else {
                     c = want;
                     break;
@@ -488,20 +519,26 @@ fn spec_decode(
                 && smp.limit.is_none();
             let mut filtered = None;
             if can_filter {
-                if let Some(rows) = m.read_verify_minp_auto(snap, vtoks.len(), smp.min_p, FILTER_CAP)? {
+                if let Some(mut rows) = m.read_verify_minp_auto(snap, vtoks.len(), smp.min_p, FILTER_CAP)? {
+                    if let Some(ban) = steer.ban {
+                        for r in &mut rows { r.retain(|&(id, _)| id != ban); }
+                    }
                     if rows.len() == vtoks.len() && rows.iter().all(|r| !r.is_empty()) {
                         filtered = Some(rows);
                     }
                 }
             }
-            let topk = if filtered.is_none() && !full_read && !no_topk && smp.can_use_topk(TOPK) {
+            let topk = if filtered.is_none() && !full_read && !no_topk && steer.ban.is_none() && smp.can_use_topk(TOPK) {
                 match m.read_verify_logits_topk(snap, vtoks.len(), TOPK)? {
                     Some(t) if t.len() == vtoks.len() * TOPK
                         && (0..vtoks.len()).all(|r| smp.topk_ready(&t[r * TOPK..(r + 1) * TOPK])) => Some(t),
                     _ => None,
                 }
             } else { None };
-            let full = if filtered.is_none() && topk.is_none() { Some(m.read_verify_logits(snap, vtoks.len())?) } else { None };
+            let mut full = if filtered.is_none() && topk.is_none() { Some(m.read_verify_logits(snap, vtoks.len())?) } else { None };
+            if let (Some(ban), Some(f)) = (steer.ban, full.as_mut()) {
+                for r in 0..vtoks.len() { f[r * nv + ban as usize] = f32::NEG_INFINITY; }
+            }
             if std::env::var_os("STRATA_DFLASH_TOPK_DEBUG").is_some() && rounds < 8 && (filtered.is_some() || topk.is_some()) {
                 eprintln!("topk debug round={rounds} filtered={} topk={} filtered_len={:?}", filtered.is_some(), topk.is_some(),
                     filtered.as_ref().map(|r| r.iter().map(Vec::len).collect::<Vec<_>>()));
@@ -706,6 +743,7 @@ fn spec_decode(
         crate::say!("dflash2: {plain_steps} plain steps, decode wall {:.2} tok/s (excluding initial token)",
             out.len().saturating_sub(1) as f64 / wall.max(1e-9));
     }
+    let _ = stop_by_piece;
     Ok((out, eof, (tot_draft, tot_acc)))
 }
 
@@ -948,13 +986,175 @@ fn request_sampler(smp: &Sampler, q: &crate::serve::ChatRequest, tok: &Tokenizer
     Ok(smp)
 }
 
+/// One prefix checkpoint stored in host RAM. Its target attention KV rows `0..toks.len()` live in VRAM
+/// (zero-copy rollback while `m.kv_prefix_len() >= toks.len()`); only GDN state (~30 MiB) and optional DFlash2
+/// ring state are copied into RAM.
+struct CacheSlot {
+    toks: Vec<u32>,
+    gdn: super::forward::GdnSnap,
+    df: Option<super::dflash::DFlashSnap>,
+    last_logits: Option<Vec<f32>>,
+    anchor: bool,
+    last_used: u64,
+}
+
+impl CacheSlot {
+    fn byte_len(&self) -> usize {
+        self.toks.len() * 4
+            + self.gdn.byte_len()
+            + self.df.as_ref().map_or(0, |d| d.byte_len())
+            + self.last_logits.as_ref().map_or(0, |l| l.len() * 4)
+    }
+}
+
+/// Multi-slot hybrid prefix cache for NemoChonk `serve`:
+/// - exact retry cache (`last_logits` for identical prompts)
+/// - anchor checkpoint at the `[SYSTEM_PROMPT] + [AVAILABLE_TOOLS] + [MODEL_SETTINGS]` boundary
+/// - rolling turn checkpoints for fast rollback when clients rewrite/trim history or strip thinking
+/// - short side-request backup/restore so title/smart-approve requests never wipe a 180k session
+struct PrefixCache {
+    slots: Vec<CacheSlot>,
+    max_slots: usize,
+    max_bytes: usize,
+    tick: u64,
+    last_logits: Option<(Vec<u32>, Vec<f32>)>,
+    side_enabled: bool,
+}
+
+impl PrefixCache {
+    fn from_env() -> Self {
+        let max_slots = std::env::var("STRATA_NEMO_CACHE_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let max_mb: usize = std::env::var("STRATA_NEMO_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        let side_enabled = std::env::var("STRATA_NEMO_SIDECACHE").ok().as_deref() != Some("0");
+        Self { slots: Vec::new(), max_slots, max_bytes: max_mb.saturating_mul(1 << 20), tick: 0, last_logits: None, side_enabled }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.slots.iter().map(|s| s.byte_len()).sum()
+    }
+
+    fn has_anchor(&self, toks: &[u32]) -> bool {
+        self.slots.iter().any(|s| s.anchor && s.toks == toks)
+    }
+
+    /// Drop any checkpoints strictly longer than `valid_len` whose KV rows are about to be overwritten.
+    fn invalidate_after(&mut self, valid_len: usize) {
+        self.slots.retain(|s| s.toks.len() <= valid_len);
+    }
+
+    /// Longest checkpoint matching a prefix of `ids` whose KV rows are still intact (`<= kv_valid`).
+    fn best_match(&mut self, ids: &[u32], kv_valid: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, s) in self.slots.iter().enumerate() {
+            let n = s.toks.len();
+            if n == 0 || n > ids.len() || n > kv_valid { continue; }
+            if ids[..n] == s.toks[..] && best.is_none_or(|(_, bn)| n > bn) {
+                best = Some((idx, n));
+            }
+        }
+        best.map(|(idx, _)| {
+            self.tick += 1;
+            self.slots[idx].last_used = self.tick;
+            idx
+        })
+    }
+
+    fn insert(&mut self, mut slot: CacheSlot) {
+        if self.max_slots == 0 || self.max_bytes == 0 { return; }
+        let sb = slot.byte_len();
+        if sb > self.max_bytes { return; }
+        // Keep at least 2 GiB host headroom before retaining snapshots.
+        if let Some(avail) = crate::deepseek::mat::dev::mem_available_opt() && avail < sb.saturating_add(2usize << 30) {
+            return;
+        }
+        if let Some(pos) = self.slots.iter().position(|s| s.toks == slot.toks) {
+            self.tick += 1;
+            slot.last_used = self.tick;
+            slot.anchor |= self.slots[pos].anchor;
+            self.slots[pos] = slot;
+            return;
+        }
+        while self.slots.len() >= self.max_slots || self.total_bytes().saturating_add(sb) > self.max_bytes {
+            // Prefer evicting oldest non-anchor slot; fall back to oldest anchor only if all are anchors.
+            let victim = self.slots.iter().enumerate()
+                .filter(|(_, s)| !s.anchor)
+                .min_by_key(|(_, s)| s.last_used)
+                .or_else(|| self.slots.iter().enumerate().min_by_key(|(_, s)| s.last_used))
+                .map(|(i, _)| i);
+            match victim {
+                Some(i) => { self.slots.remove(i); }
+                None => break,
+            }
+        }
+        self.tick += 1;
+        slot.last_used = self.tick;
+        self.slots.push(slot);
+    }
+}
+
+/// Token count of the reusable system + tools + model-settings header prefix.
+fn anchor_prefix_len(msgs: &[Msg], tools: &[Json], eff: &str, tok: &Tokenizer, ids: &[u32]) -> usize {
+    let mut s = String::from("<s>");
+    if let Some(m) = msgs.first().filter(|m| m.role == "system") {
+        let th = m.reasoning.as_deref().filter(|r| !r.is_empty()).map_or(String::new(), |r| format!("{THINK}{r}{THINK_END}"));
+        s += &format!("[SYSTEM_PROMPT]{th}{}[/SYSTEM_PROMPT]", msg_text(m));
+    }
+    if !tools.is_empty() {
+        s += &format!("[AVAILABLE_TOOLS]{}[/AVAILABLE_TOOLS]", dump(&Json::Arr(tools.to_vec())));
+    }
+    s += &settings(eff);
+    let Ok(hdr) = tok.encode(&s) else { return 0 };
+    if hdr.len() >= 128 && hdr.len() < ids.len() && ids.starts_with(&hdr) { hdr.len() } else { 0 }
+}
+
+/// Save a checkpoint of the current live model + optional DFlash state.
+fn capture_slot(
+    m: &NemoModel,
+    df: Option<&super::dflash::NemoDFlash>,
+    last_logits: Option<Vec<f32>>,
+    anchor: bool,
+) -> Option<CacheSlot> {
+    if !m.can_prefix_cache() || m.toks.is_empty() { return None; }
+    let gdn = m.save_gdn_snap()?;
+    let df_snap = if let Some(d) = df && d.pos == m.toks.len() {
+        let dev_arc = crate::deepseek::mat::dev::get()?;
+        let dev = dev_arc.lock().unwrap();
+        d.save_snap(&dev).ok()
+    } else {
+        None
+    };
+    Some(CacheSlot { toks: m.toks.clone(), gdn, df: df_snap, last_logits, anchor, last_used: 0 })
+}
+
+/// Saved state of a long conversation while a short side request (title/smart_approve) borrows the GPU.
+struct SideBackup {
+    toks: Vec<u32>,
+    dev_rows: usize,
+    gdn: super::forward::GdnSnap,
+    kv: super::forward::KvBackup,
+    df: Option<super::dflash::DFlashSnap>,
+    last_logits: Option<(Vec<u32>, Vec<f32>)>,
+}
+
+/// Common prefix length of two token slices.
+fn lcp_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
 /// The chat of `rustingstrata serve` for NemoChonk Nano (see `serve::Own`): one request at a time, JSON or SSE, the
 /// request's sampling over the server's `smp`, `thinking_budget` over `budget`. The text between `[THINK]` and
-/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. The recurrent state and the
-/// K/V cannot be cut back, so the cache is reused only when the new prompt starts with every token fed so far, else
-/// the model starts over. A `draft` model (`--draft-model`) proposes tokens with DFlash2; its K/V has to sit at the same
-/// position as the cache, so a drifted drafter resets the cache it cannot follow.
+/// `[/THINK]` arrives as `reasoning_content`, `[TOOL_CALLS]` as `tool_calls`; images are refused. Hybrid prefix
+/// caching keeps the live KV + GDN state across turns, snapshots the system/tools anchor and turn boundaries for
+/// fast rollback, and preserves long sessions across short side requests. A `draft` model (`--draft-model`) proposes
+/// tokens with DFlash2; when the drafter drifts behind the target cache, the target cache is still preserved and the
+/// turn falls back to exact target decoding instead of re-prefilling.
 pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>) -> Result<crate::serve::Own<'a>> {
+    serve_with_stats(g, tok, name, smp, seed, budget, think_default, draft, None)
+}
+
+/// Like `serve`, also updating `stats` with live prefill progress and decode token counts for `/api/stats`.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>, stats: Option<std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
     let mut m = NemoModel::new_with_draft(g, draft.is_some())?;
@@ -979,40 +1179,225 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         }
         None => None,
     };
-    // numbers the call ids of a request, so they differ across the turns of a conversation
+    let mut pcache = PrefixCache::from_env();
+    let mut req_seq: u64 = 0;
+    let boot_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
         let mut steer = Steer::for_request(tok, q, budget)?;
-        let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
+        let eff = effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref());
+        let text = render(&q.messages, &q.tools, eff)?;
         steer.think_open = continues_thinking(&q.messages);
         let ids = tok.encode(&text).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
+        req_seq = req_seq.wrapping_add(1);
+        let resp_id = format!("chatcmpl-{boot_ns:x}-{req_seq}");
+        let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let t = std::time::Instant::now();
-        let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && df.as_ref().is_none_or(|d| d.pos == m.toks.len()) {
-            m.toks.len()
-        } else {
+
+        // Check if this is a short side request (e.g. Vibe title / smart_approve / prompt_suggestion)
+        // that does not share a prefix with a much longer live session. Back up only the KV rows it will
+        // touch so the 180k session stays warm in VRAM.
+        let lcp_live = lcp_len(&m.toks, &ids);
+        let max_gen = q.max_tokens.unwrap_or(1024).min(max_ctx - ids.len());
+        let mut side_backup: Option<SideBackup> = None;
+        if pcache.side_enabled
+            && m.can_prefix_cache()
+            && m.toks.len() > 256
+            && ids.len() <= 4096
+            && ids.len() < m.toks.len()
+            && lcp_live < 32
+        {
+            let backup_rows = (ids.len() + max_gen.min(1024)).min(m.kv_prefix_len());
+            if backup_rows <= 8192 {
+                let est_bytes = backup_rows * 10_240 + (32 << 20) + (48 << 20);
+                let room_ok = crate::deepseek::mat::dev::mem_available_opt().is_none_or(|a| a > est_bytes.saturating_add(1 << 30));
+                if room_ok && let (Some(gdn), Some(kv)) = (m.save_gdn_snap(), m.save_kv_prefix(backup_rows)) {
+                    let df_snap = if let Some(d) = df.as_ref() && d.pos == m.toks.len() {
+                        crate::deepseek::mat::dev::get().and_then(|arc| d.save_snap(&arc.lock().unwrap()).ok())
+                    } else { None };
+                    side_backup = Some(SideBackup {
+                        toks: m.toks.clone(),
+                        dev_rows: m.kv_prefix_len(),
+                        gdn,
+                        kv,
+                        df: df_snap,
+                        last_logits: pcache.last_logits.take(),
+                    });
+                    crate::detail!("nemochonk cache: backing up {} rows to protect {}-tok session from {}-tok side request",
+                        backup_rows, m.toks.len(), ids.len());
+                }
+            }
+        }
+
+        // Resolve the best prefix cache hit without wiping the target KV cache unnecessarily.
+        let (keep, mut cached_logits, df_synced): (usize, Option<Vec<f32>>, bool) = if side_backup.is_some() {
             m.reset();
             if let Some(d) = df.as_mut() { d.reset(); }
-            0
-        };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = match df.as_mut() {
-            Some(d) => {
-                let taps = d.target_layers.clone();
-                crate::serve::alive(c, q.stream, || -> Result<Vec<f32>> {
-                    m.prefill_with_taps(&ids[keep..], &taps, |dev, addr, nt| d.commit_prompt(dev, addr, nt, ids.len()))
-                })?
+            (0, None, df.is_some())
+        } else if m.toks == ids && let Some((_, ref lg)) = pcache.last_logits && pcache.last_logits.as_ref().is_some_and(|(t, _)| t == &ids) {
+            let sync = df.as_ref().is_some_and(|d| d.pos == m.toks.len());
+            (ids.len(), Some(lg.clone()), sync)
+        } else if m.toks.len() < ids.len() && !m.toks.is_empty() && ids.starts_with(&m.toks) {
+            let sync = df.as_ref().is_some_and(|d| d.pos == m.toks.len());
+            (m.toks.len(), None, sync)
+        } else if let Some(slot_idx) = pcache.best_match(&ids, m.kv_prefix_len()) {
+            let cp = &pcache.slots[slot_idx];
+            let cp_len = cp.toks.len();
+            if m.rollback_to_prefix(&cp.gdn, &cp.toks) {
+                let sync = match (df.as_mut(), cp.df.as_ref()) {
+                    (Some(d), Some(ds)) => {
+                        crate::deepseek::mat::dev::get().is_some_and(|arc| d.restore_snap(&arc.lock().unwrap(), ds).is_ok())
+                    }
+                    _ => false,
+                };
+                let lg = (cp_len == ids.len()).then(|| cp.last_logits.clone()).flatten();
+                crate::detail!("nemochonk cache: restored checkpoint at {cp_len}/{} tokens (df_synced={sync})", ids.len());
+                pcache.invalidate_after(cp_len);
+                (cp_len, lg, sync)
+            } else {
+                pcache.slots.clear();
+                pcache.last_logits = None;
+                m.reset();
+                if let Some(d) = df.as_mut() { d.reset(); }
+                (0, None, df.is_some())
             }
-            None => crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..])),
+        } else {
+            pcache.slots.clear();
+            pcache.last_logits = None;
+            m.reset();
+            if let Some(d) = df.as_mut() { d.reset(); }
+            (0, None, df.is_some())
+        };
+
+        let sse_started = q.stream;
+        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+        let restore_side = |m: &mut NemoModel, df: &mut Option<super::dflash::NemoDFlash>, pcache: &mut PrefixCache, sb: Option<SideBackup>| {
+            if let Some(sb) = sb {
+                if !m.finish_restore(&sb.gdn, &sb.kv, &sb.toks, sb.dev_rows) {
+                    crate::say!("nemochonk cache: side-request restore failed; resetting cache");
+                    m.reset();
+                    if let Some(d) = df.as_mut() { d.reset(); }
+                    pcache.slots.clear();
+                    pcache.last_logits = None;
+                    return;
+                }
+                if let (Some(d), Some(ds)) = (df.as_mut(), sb.df.as_ref()) {
+                    if let Some(arc) = crate::deepseek::mat::dev::get() {
+                        if d.restore_snap(&arc.lock().unwrap(), ds).is_err() { d.reset(); }
+                    }
+                } else if let Some(d) = df.as_mut() {
+                    d.reset();
+                }
+                pcache.last_logits = sb.last_logits;
+            }
+        };
+
+        // Run prefill (if not already an exact cache hit), snapshotting the system+tools anchor on first sight
+        // and cancelling promptly at chunk boundaries if the client disconnects.
+        let anchor_len = if side_backup.is_none() && pcache.max_slots > 0 {
+            anchor_prefix_len(&q.messages, &q.tools, eff, tok, &ids)
+        } else { 0 };
+        let need_anchor = anchor_len > keep && !pcache.has_anchor(&ids[..anchor_len]);
+        let mut cancelled = false;
+        if let Some(st) = &stats {
+            st.lock().unwrap().start_prefill(ids.len().saturating_sub(keep));
+        }
+        let logits = if let Some(lg) = cached_logits.take() {
+            lg
+        } else if keep == ids.len() {
+            // Unreachable unless last_logits was evicted; re-eval is handled by best_match/reset above.
+            vec![]
+        } else {
+            let prefill_res = crate::serve::alive_cancel(c, q.stream, |dead| -> Result<Option<Vec<f32>>> {
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut segs: Vec<(usize, usize, bool)> = Vec::new();
+                if need_anchor {
+                    segs.push((keep, anchor_len, true));
+                    segs.push((anchor_len, ids.len(), false));
+                } else {
+                    segs.push((keep, ids.len(), false));
+                }
+                let mut last_out = None;
+                for (a, b, save_anchor) in segs {
+                    let out = if df_synced && let Some(d) = df.as_mut() {
+                        let taps = d.target_layers.clone();
+                        m.prefill_with_taps_cancelable(&ids[a..b], &taps,
+                            |dev, addr, nt| d.commit_prompt(dev, addr, nt, b),
+                            || dead.load(Relaxed))?
+                    } else {
+                        m.prefill_cancelable(&ids[a..b], || dead.load(Relaxed))
+                    };
+                    let Some(out) = out else { return Ok(None); };
+                    if save_anchor {
+                        let d_ref = df_synced.then_some(df.as_ref()).flatten();
+                        if let Some(slot) = capture_slot(&m, d_ref, None, true) {
+                            crate::detail!("nemochonk cache: saved anchor checkpoint at {} tokens (df_synced={})", m.toks.len(), d_ref.is_some());
+                            pcache.insert(slot);
+                        }
+                    }
+                    last_out = Some(out);
+                }
+                Ok(last_out)
+            });
+            match prefill_res {
+                Ok(Some(lg)) => lg,
+                Ok(None) => {
+                    cancelled = true;
+                    vec![]
+                }
+                Err(e) => {
+                    restore_side(&mut m, &mut df, &mut pcache, side_backup);
+                    if sse_started {
+                        let err_b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}});
+                        let _ = write!(c, "data: {err_b}\n\ndata: [DONE]\n\n");
+                        return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "stop", drafts: None });
+                    }
+                    return Err(e);
+                }
+            }
         };
         let prefill_s = t.elapsed().as_secs_f64();
+        if let Some(st) = &stats {
+            st.lock().unwrap().finish_prefill(ids.len().saturating_sub(keep), prefill_s);
+        }
+        if cancelled {
+            let done_prompt = m.toks.len();
+            restore_side(&mut m, &mut df, &mut pcache, side_backup);
+            crate::say!("nemochonk: request {resp_id} cancelled during prefill (kept {done_prompt}/{} tokens)", ids.len());
+            return Ok(crate::serve::Done { prompt: done_prompt, cached: keep, completion: 0, prefill_s, finish: "cancelled", drafts: None });
+        }
+
+        // Save exact prompt logits and turn checkpoint (for main session requests) before decoding.
+        if side_backup.is_none() {
+            pcache.last_logits = Some((ids.clone(), logits.clone()));
+            if pcache.max_slots > 0 && ids.len() >= 128 {
+                let d_ref = df_synced.then_some(df.as_ref()).flatten();
+                if let Some(slot) = capture_slot(&m, d_ref, Some(logits.clone()), false) {
+                    pcache.insert(slot);
+                }
+            }
+        }
+
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
-        let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
+        let chunk = |d: serde_json::Value, fin: Option<&str>| {
+            json!({"id": resp_id, "object": "chat.completion.chunk", "created": created, "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]})
+        };
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
         let mut alive = std::time::Instant::now();
+        let mut gone_check = std::time::Instant::now();
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
+        let mut live_n = 0usize;
         let mut piece = |p: Part, s: &str| -> bool {
+            live_n += 1;
+            if let Some(st) = &stats {
+                st.lock().unwrap().live_tokens = live_n;
+            }
+            if gone_check.elapsed() >= std::time::Duration::from_millis(500) {
+                gone_check = std::time::Instant::now();
+                if crate::serve::gone_safe(c) { return false; }
+            }
             match p {
                 Part::Think => {
                     reasoning += s;
@@ -1029,15 +1414,22 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 }
             }
         };
-        let (out, stopped, drafted) = match (df.as_mut(), snap.as_ref()) {
-            (Some(d), Some(sn)) => {
-                let (out, eof, dr) = spec_decode(&mut m, d, sn, tok, &mut smp, &mut steer, logits, n, &mut piece)?;
-                (out, eof, Some(dr))
+        let (out, stopped, drafted) = if df_synced && let (Some(d), Some(sn)) = (df.as_mut(), snap.as_ref()) {
+            match spec_decode(&mut m, d, sn, tok, &mut smp, &mut steer, logits, n, &mut piece) {
+                Ok((out, eof, dr)) => (out, eof, Some(dr)),
+                Err(e) => {
+                    restore_side(&mut m, &mut df, &mut pcache, side_backup);
+                    if sse_started {
+                        let err_b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}});
+                        let _ = write!(c, "data: {err_b}\n\ndata: [DONE]\n\n");
+                        return Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "stop", drafts: None });
+                    }
+                    return Err(e);
+                }
             }
-            _ => {
-                let (out, eof) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, &mut piece);
-                (out, eof, None)
-            }
+        } else {
+            let (out, eof) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, &mut piece);
+            (out, eof, None)
         };
         let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
@@ -1063,7 +1455,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             last["usage"] = usage.clone();
             last["timings"] = timings;
             let _ = write!(c, "data: {last}\n\n");
-            if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
+            if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"id": resp_id, "object": "chat.completion.chunk", "created": created, "model": name, "choices": [], "usage": usage})); }
             let _ = write!(c, "data: [DONE]\n\n");
         } else {
             // the whitespace before a call is not part of the answer; a text-only reply stays as written
@@ -1071,8 +1463,20 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
             let mut message = json!({"role": "assistant", "content": if content.is_empty() && calls.is_some() { None } else { Some(content) }});
             if let Some(x) = &calls { message["tool_calls"] = calls_json(x, false).into(); }
             if !reasoning.is_empty() { message["reasoning_content"] = reasoning.into(); }
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
+            let b = json!({"id": resp_id, "object": "chat.completion", "created": created, "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
+        }
+        // Restore the main 180k session after finishing a short side request, provided the side request
+        // stayed within the backed-up KV rows. Otherwise keep the new conversation and drop stale checkpoints.
+        if let Some(sb) = side_backup {
+            let written = m.toks.len().max(ids.len() + out.len());
+            if written <= sb.kv.rows {
+                restore_side(&mut m, &mut df, &mut pcache, Some(sb));
+            } else {
+                crate::detail!("nemochonk cache: side request wrote {written} rows > {} backup; switching to new session", sb.kv.rows);
+                pcache.slots.clear();
+                pcache.last_logits = None;
+            }
         }
         Ok(d)
     }))
@@ -1426,5 +1830,49 @@ mod tests {
         let Some(tok) = tekken_full("rendered_prompt_tokenizes_with_one_bos") else { return };
         let text = render(&[Msg::new("system", "You are helpful."), Msg::new("user", "Hi")], &[], "low").unwrap();
         assert_eq!(tok.encode(&text).unwrap(), [1, 17, 8683, 1907, 30469, 1046, 18, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 25415, 4]);
+    }
+
+    #[test]
+    fn prefix_cache_anchor_and_eviction() {
+        let empty_gdn = || super::super::forward::GdnSnap::empty_for_test();
+        let slot = |toks: Vec<u32>, anchor: bool| CacheSlot { toks, gdn: empty_gdn(), df: None, last_logits: None, anchor, last_used: 0 };
+        let mut pc = PrefixCache { slots: vec![], max_slots: 3, max_bytes: 1 << 20, tick: 0, last_logits: None, side_enabled: true };
+        pc.insert(slot(vec![1, 2, 3], true));
+        pc.insert(slot(vec![1, 2, 3, 4], false));
+        pc.insert(slot(vec![1, 2, 3, 4, 5], false));
+        // Inserting a 4th slot evicts the oldest non-anchor ([1,2,3,4]), keeping the anchor ([1,2,3]).
+        pc.insert(slot(vec![1, 2, 3, 6], false));
+        assert_eq!(pc.slots.len(), 3);
+        assert!(pc.has_anchor(&[1, 2, 3]));
+        assert!(pc.best_match(&[1, 2, 3, 4, 5, 9], 10).is_some());
+        let m_idx = pc.best_match(&[1, 2, 3, 4, 5, 9], 3).unwrap();
+        assert_eq!(pc.slots[m_idx].toks, vec![1, 2, 3]);
+        pc.invalidate_after(3);
+        assert_eq!(pc.slots.len(), 1);
+        assert!(pc.has_anchor(&[1, 2, 3]));
+        assert_eq!(lcp_len(&[1, 2, 3, 9], &[1, 2, 4, 9]), 2);
+    }
+
+    #[test]
+    fn steer_needs_plain_respects_budget_and_calls() {
+        let tok = tekken();
+        let mut s = Steer::new(&tok, 10);
+        assert!(!s.needs_plain(Part::Think, 2));
+        s.think_n = 8;
+        assert!(s.needs_plain(Part::Think, 2));
+        assert!(!s.needs_plain(Part::Text, 2));
+        s.call = Some(vec![1]);
+        assert!(s.needs_plain(Part::Text, 2));
+    }
+
+    #[test]
+    fn anchor_prefix_len_accepts_short_user_turn() {
+        let tok = tekken();
+        let sys = "a b c d e f ".repeat(40);
+        let msgs = [Msg::new("system", &sys), Msg::new("user", "hi")];
+        let full = render(&msgs, &[], "high").unwrap();
+        let ids = tok.encode(&full).unwrap();
+        let a = anchor_prefix_len(&msgs, &[], "high", &tok, &ids);
+        assert!(a >= 128 && a < ids.len(), "expected anchor in [128, {}), got {a}", ids.len());
     }
 }

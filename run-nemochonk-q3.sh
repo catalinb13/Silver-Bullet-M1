@@ -40,7 +40,7 @@ fi
 #   STRATA_DFLASH_Q6=1 (or Q5=1) for higher-precision draft weights, or STRATA_DFLASH_Q4=0 for raw Q8_0.
 #   STRATA_DFLASH_HEAD_ROWS=131072 for slightly higher prose acceptance (+~0.3 tok/s).
 #   STRATA_VK_PRIORITY=medium|low to override the auto-enabled high priority (requires cap_sys_nice+ep).
-if [[ ${1:-} == generate ]]; then
+if [[ ${1:-} == generate || ${1:-} == serve ]]; then
     export STRATA_NEMO_FUSE_VERIFY="${STRATA_NEMO_FUSE_VERIFY:-1}"
     if [[ -n ${STRATA_DFLASH_Q6:-} && ${STRATA_DFLASH_Q6} != 0 ]]; then
         unset STRATA_DFLASH_Q4 STRATA_DFLASH_Q5
@@ -55,17 +55,29 @@ if [[ ${1:-} == generate ]]; then
         export STRATA_DFLASH_Q4=1
     fi
     export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-2}"
-    export STRATA_DFLASH_HEAD_ROWS="${STRATA_DFLASH_HEAD_ROWS:-65536}"
+    if [[ ${1:-} == serve ]]; then
+        export STRATA_DFLASH_HEAD_ROWS="${STRATA_DFLASH_HEAD_ROWS:-131072}"
+    else
+        export STRATA_DFLASH_HEAD_ROWS="${STRATA_DFLASH_HEAD_ROWS:-65536}"
+    fi
     # The Q3 target's Q6_K mask row has signed zero scales. The draft-only
     # direction estimate repairs it for greedy and sampled proposals alike.
     # Set STRATA_DFLASH_MASK_RMS=0 to use the original embedding.
     export STRATA_DFLASH_MASK_RMS="${STRATA_DFLASH_MASK_RMS:-0.00003}"
+fi
+# In serve mode, auto-attach the DFlash2 drafter unless caller passed --draft-model or set STRATA_DFLASH=0.
+DRAFT_MODEL="${NEMO_DRAFT_MODEL:-~/Projects/nemochonk-aurora/runtime-nocow/dflash2-nemochonk/model-dflash-q8_0.gguf}"
+extra_args=()
+if [[ ${1:-} == serve && ${STRATA_DFLASH:-1} != 0 && -r "$DRAFT_MODEL" ]]; then
+    has_draft=0
+    for a in "$@"; do case "$a" in --draft-model|--draft-model=*) has_draft=1;; esac; done
+    if (( ! has_draft )); then extra_args+=(--draft-model "$DRAFT_MODEL"); fi
 fi
 # Inject the default model unless the caller passed one.
 has_model=0
 for a in "$@"; do case "$a" in --model|--model=*) has_model=1;; esac; done
 if [ "$#" -ge 1 ] && [ "${1#-}" = "$1" ] && [ "$has_model" -eq 0 ]; then
     sub="$1"; shift
-    exec taskset -c 2-9 "$ROOT/target/release/rustingstrata" "$sub" --model "$MODEL" "$@"
+    exec taskset -c 2-9 "$ROOT/target/release/rustingstrata" "$sub" --model "$MODEL" "${extra_args[@]}" "$@"
 fi
-exec taskset -c 2-9 "$ROOT/target/release/rustingstrata" "$@"
+exec taskset -c 2-9 "$ROOT/target/release/rustingstrata" "${extra_args[@]}" "$@"

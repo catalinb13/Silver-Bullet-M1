@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+"""Lightweight realtime launcher & dashboard for RustingStrata NemoChonk (180k + DFlash2).
+
+Zero external dependencies (Python 3 stdlib only: curses, urllib, subprocess).
+Usage:
+  ./nemo-launcher              Launch interactive realtime TUI dashboard
+  ./nemo-launcher start        Start server detached in the background
+  ./nemo-launcher stop         Gracefully stop the server (SIGTERM -> SIGKILL)
+  ./nemo-launcher restart      Restart server with current settings
+  ./nemo-launcher status       Print one-shot glanceable status & metrics
+  ./nemo-launcher logs [-f]    Show or follow server logs
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import curses
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent
+RUN_SCRIPT = ROOT / "run-nemochonk-q3.sh"
+BIN_PATH = ROOT / "target" / "release" / "rustingstrata"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "rustingstrata"
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+PID_FILE = STATE_DIR / "nemo.pid"
+LOG_FILE = STATE_DIR / "nemo.log"
+CFG_FILE = STATE_DIR / "launcher.json"
+
+DEFAULT_CFG: dict[str, Any] = {
+    "addr": "127.0.0.1:8080",
+    "alias": "nemochonk-q3",
+    "ctx": 180000,
+    "chunk": 2048,
+    "threads": 8,
+    "vram_margin": 0,
+    "gpu_fraction": "0.78",
+    "dflash": True,
+    "dflash_quant": "q4",      # q4 | q5 | q6 | q8
+    "dflash_block": 2,         # 2 | 3 | 4
+    "dflash_head_rows": 131072, # 65536 | 131072
+    "cache_slots": 4,
+    "cache_mb": 512,
+    "sidecache": True,
+    "pressure_relaxed": True,
+    "verbose": False,
+}
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def load_cfg() -> dict[str, Any]:
+    cfg = dict(DEFAULT_CFG)
+    if CFG_FILE.exists():
+        try:
+            saved = json.loads(CFG_FILE.read_text())
+            if isinstance(saved, dict):
+                for k, v in saved.items():
+                    if k in DEFAULT_CFG:
+                        cfg[k] = v
+        except Exception:
+            pass
+    return cfg
+
+
+def save_cfg(cfg: dict[str, Any]) -> None:
+    try:
+        CFG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
+    except Exception:
+        pass
+
+
+def base_url(cfg: dict[str, Any]) -> str:
+    return f"http://{cfg['addr']}"
+
+
+def read_pid() -> int | None:
+    if not PID_FILE.exists():
+        return None
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        os.kill(pid, 0)
+        # Verify it's actually rustingstrata (avoid stale recycled PID)
+        cmdline = Path(f"/proc/{pid}/cmdline").read_text() if Path(f"/proc/{pid}/cmdline").exists() else ""
+        if "rustingstrata" in cmdline or "run-nemochonk" in cmdline:
+            return pid
+    except Exception:
+        pass
+    try:
+        PID_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return None
+
+
+def has_cap_sys_nice() -> bool:
+    getcap = shutil.which("getcap")
+    if not getcap or not BIN_PATH.exists():
+        return False
+    try:
+        r = subprocess.run([getcap, str(BIN_PATH)], capture_output=True, text=True, timeout=2)
+        return "cap_sys_nice" in r.stdout
+    except Exception:
+        return False
+
+
+def http_get_json(url: str, timeout: float = 0.6) -> tuple[int, dict[str, Any] | None]:
+    try:
+        req = urllib.request.Request(url, headers={"Connection": "close"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            return e.code, None
+    except Exception:
+        return 0, None
+
+
+def build_env(cfg: dict[str, Any]) -> dict[str, str]:
+    env = os.environ.copy()
+    env["STRATA_DS_GPU_FRACTION"] = str(cfg["gpu_fraction"])
+    env["STRATA_DFLASH"] = "1" if cfg["dflash"] else "0"
+    env["STRATA_DFLASH_BLOCK"] = str(cfg["dflash_block"])
+    env["STRATA_DFLASH_HEAD_ROWS"] = str(cfg["dflash_head_rows"])
+    q = str(cfg["dflash_quant"]).lower()
+    for k in ("STRATA_DFLASH_Q4", "STRATA_DFLASH_Q5", "STRATA_DFLASH_Q6"):
+        env.pop(k, None)
+    if q == "q6":
+        env["STRATA_DFLASH_Q6"] = "1"
+    elif q == "q5":
+        env["STRATA_DFLASH_Q5"] = "1"
+    elif q == "q8":
+        env["STRATA_DFLASH_Q4"] = "0"
+    else:
+        env["STRATA_DFLASH_Q4"] = "1"
+    env["STRATA_NEMO_CACHE_SLOTS"] = str(cfg["cache_slots"])
+    env["STRATA_NEMO_CACHE_MB"] = str(cfg["cache_mb"])
+    env["STRATA_NEMO_SIDECACHE"] = "1" if cfg["sidecache"] else "0"
+    if cfg.get("pressure_relaxed"):
+        env["STRATA_NEMO_PRESSURE_SOME_MAX"] = "25"
+        env["STRATA_NEMO_PRESSURE_FULL_MAX"] = "25"
+        env["STRATA_NEMO_SWAP_DELTA_MAX_MB"] = "1024"
+    if cfg.get("verbose"):
+        env["STRATA_VERBOSE"] = "1"
+    else:
+        env.pop("STRATA_VERBOSE", None)
+    return env
+
+
+def build_cmd(cfg: dict[str, Any]) -> list[str]:
+    return [
+        str(RUN_SCRIPT), "serve",
+        "--gpu", "--backend", "vulkan",
+        "--ctx", str(cfg["ctx"]),
+        "--chunk", str(cfg["chunk"]),
+        "--threads", str(cfg["threads"]),
+        "--vram-margin", str(cfg["vram_margin"]),
+        "--addr", str(cfg["addr"]),
+        "--alias", str(cfg["alias"]),
+    ]
+
+
+def start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
+    pid = read_pid()
+    if pid is not None:
+        return False, f"Already running (PID {pid})"
+    code, _ = http_get_json(base_url(cfg) + "/health", timeout=0.4)
+    if code in (200, 503):
+        return False, f"Another server is already listening on {cfg['addr']}"
+    if not RUN_SCRIPT.exists():
+        return False, f"Missing {RUN_SCRIPT}"
+    if not BIN_PATH.exists():
+        return False, f"Missing {BIN_PATH} (run cargo build --release)"
+    env = build_env(cfg)
+    cmd = build_cmd(cfg)
+    log_f = open(LOG_FILE, "a", buffering=1)
+    stamp = dt.datetime.now().strftime("%H:%M:%S")
+    log_f.write(
+        f"[{stamp}] launcher: starting chunk={cfg['chunk']} threads={cfg['threads']} ctx={cfg['ctx']} "
+        f"frac={cfg['gpu_fraction']} dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']})\n"
+    )
+    log_f.flush()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    PID_FILE.write_text(f"{proc.pid}\n")
+    return True, f"Started server PID {proc.pid}"
+
+
+def stop_server(timeout: float = 8.0) -> tuple[bool, str]:
+    pid = read_pid()
+    if pid is None:
+        return False, "Server is not running"
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+            time.sleep(0.15)
+        except OSError:
+            PID_FILE.unlink(missing_ok=True)
+            return True, f"Stopped PID {pid}"
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    PID_FILE.unlink(missing_ok=True)
+    return True, f"Force-stopped PID {pid}"
+
+
+def read_mem_psi() -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ram_total": 0, "ram_avail": 0, "ram_used": 0,
+        "swap_total": 0, "swap_free": 0, "swap_used": 0,
+        "psi_some": 0.0, "psi_full": 0.0,
+    }
+    try:
+        mem: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                mem[parts[0][:-1]] = int(parts[1]) * 1024
+        out["ram_total"] = mem.get("MemTotal", 0)
+        out["ram_avail"] = mem.get("MemAvailable", 0)
+        out["ram_used"] = max(0, out["ram_total"] - out["ram_avail"])
+        out["swap_total"] = mem.get("SwapTotal", 0)
+        out["swap_free"] = mem.get("SwapFree", 0)
+        out["swap_used"] = max(0, out["swap_total"] - out["swap_free"])
+    except Exception:
+        pass
+    try:
+        for line in Path("/proc/pressure/memory").read_text().splitlines():
+            m = re.search(r"avg10=([\d.]+)", line)
+            if m:
+                if line.startswith("some"):
+                    out["psi_some"] = float(m.group(1))
+                elif line.startswith("full"):
+                    out["psi_full"] = float(m.group(1))
+    except Exception:
+        pass
+    return out
+
+
+class LogTailer:
+    def __init__(self, path: Path, maxlen: int = 500) -> None:
+        self.path = path
+        self.lines: collections.deque[str] = collections.deque(maxlen=maxlen)
+        self.offset = 0
+        self.inode = 0
+        self.residency = ""
+        self.sampling = ""
+        self.last_accept: tuple[int, int] | None = None
+        self.draft_history: collections.deque[float] = collections.deque(maxlen=40)
+        self.reload()
+
+    def reload(self) -> None:
+        self.lines.clear()
+        self.offset = 0
+        self.inode = 0
+        self.poll()
+
+    def poll(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            st = self.path.stat()
+            if st.st_ino != self.inode or st.st_size < self.offset:
+                self.inode = st.st_ino
+                self.offset = max(0, st.st_size - 65536)
+                self.lines.clear()
+            with open(self.path, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(self.offset)
+                chunk = f.read()
+                self.offset = f.tell()
+            if not chunk:
+                return
+            for ln in chunk.splitlines():
+                self.lines.append(ln)
+                if "zero-copy mapped" in ln:
+                    m = re.search(r"(\d+ layers, \d+ MiB mapped)", ln)
+                    if m:
+                        self.residency = f"zc={m.group(1)}"
+                elif "expert pairs resident" in ln:
+                    m = re.search(r"(\d+ of \d+) expert pairs resident", ln)
+                    if m:
+                        prefix = (self.residency.split(" | ")[0] + " | ") if self.residency.startswith("zc=") else ""
+                        self.residency = f"{prefix}res={m.group(1)}"
+                elif "sampling defaults from the GGUF:" in ln:
+                    self.sampling = ln.split("sampling defaults from the GGUF:", 1)[1].strip()
+                elif "drafts accepted" in ln:
+                    m = re.search(r"drafts accepted (\d+)/(\d+) \(([\d.]+)%\)", ln)
+                    if m:
+                        self.last_accept = (int(m.group(1)), int(m.group(2)))
+                        self.draft_history.append(float(m.group(3)))
+        except Exception:
+            pass
+
+
+def sparkline(vals: list[float], width: int) -> str:
+    if not vals or width <= 0:
+        return " " * max(0, width)
+    vs = vals[-width:]
+    hi = max(vs)
+    lo = min(vs)
+    span = hi - lo
+    chars = []
+    for v in vs:
+        if span <= 1e-6:
+            idx = 4
+        else:
+            idx = int(round((v - lo) / span * (len(SPARK) - 1)))
+        chars.append(SPARK[max(0, min(len(SPARK) - 1, idx))])
+    return "".join(chars).rjust(width)
+
+
+def bar(frac: float, width: int) -> str:
+    width = max(4, width)
+    frac = max(0.0, min(1.0, frac))
+    filled = int(round(frac * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def fmt_bytes(n: int | float) -> str:
+    if n <= 0:
+        return "0"
+    for unit, div in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if n >= div:
+            return f"{n / div:.1f}{unit}"
+    return f"{n:.0f}B"
+
+
+def fmt_toks(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1e6:.2f}M"
+    if n >= 10_000:
+        return f"{n / 1e3:.1f}k"
+    return str(n)
+
+
+def fmt_uptime(secs: int) -> str:
+    h, rem = divmod(max(0, secs), 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def line_matches_filter(line: str, filt: str) -> bool:
+    if filt == "ALL":
+        return True
+    lo = line.lower()
+    if filt == "ERRORS":
+        return any(k in lo for k in ("error", "fail", "warn", "panic", "refused", "cancelled", "stopped preloading"))
+    # EVENTS
+    return any(k in lo for k in ("done:", "request ", "cache:", "loaded", "listening", "warm-up", "dflash2:", "zero-copy", "resident", "launcher:", "cancelled", "error", "warn"))
+
+
+def safe_add(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    avail = w - x - (1 if y == h - 1 else 0)
+    if avail <= 0:
+        return
+    try:
+        win.addnstr(y, x, text, avail, attr)
+    except curses.error:
+        pass
+
+
+class Monitor:
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
+        self.running_cfg = dict(cfg)
+        self.lock = threading.Lock()
+        self.stop_ev = threading.Event()
+        self.pid: int | None = None
+        self.health_code = 0
+        self.health: dict[str, Any] | None = None
+        self.stats: dict[str, Any] | None = None
+        self.mem: dict[str, Any] = read_mem_psi()
+        self.tailer = LogTailer(LOG_FILE)
+        self.cap_high = has_cap_sys_nice()
+        self.msg = ""
+        self.msg_until = 0.0
+        self.decode_hist: list[float] = []
+        self.prefill_hist: list[float] = []
+        self.seen_requests = 0
+
+    def flash(self, msg: str, secs: float = 4.0) -> None:
+        with self.lock:
+            self.msg = msg
+            self.msg_until = time.time() + secs
+
+    def poll_once(self) -> None:
+        pid = read_pid()
+        code, health = http_get_json(base_url(self.cfg) + "/health", timeout=0.5)
+        stats = None
+        if code in (200, 503):
+            scode, sdata = http_get_json(base_url(self.cfg) + "/api/stats", timeout=0.5)
+            if scode == 200:
+                stats = sdata
+        mem = read_mem_psi()
+        with self.lock:
+            self.pid = pid
+            self.health_code = code
+            self.health = health
+            self.stats = stats
+            self.mem = mem
+            self.tailer.poll()
+            if stats:
+                reqs = stats.get("requests", 0)
+                if reqs != self.seen_requests:
+                    self.seen_requests = reqs
+                    recent = stats.get("recent") or []
+                    self.decode_hist = [
+                        (r["completion_tokens"] * 1000.0 / r["decode_ms"])
+                        for r in recent if r.get("decode_ms", 0) > 0 and r.get("completion_tokens", 0) > 0
+                    ]
+                    self.prefill_hist = [
+                        ((r["prompt_tokens"] - min(r["cached_tokens"], r["prompt_tokens"])) * 1000.0 / r["prefill_ms"])
+                        for r in recent
+                        if r.get("prefill_ms", 0) > 0 and r["prompt_tokens"] > r["cached_tokens"]
+                    ]
+
+    def loop(self) -> None:
+        while not self.stop_ev.is_set():
+            self.poll_once()
+            self.stop_ev.wait(0.5)
+
+
+def print_status(cfg: dict[str, Any]) -> int:
+    pid = read_pid()
+    code, health = http_get_json(base_url(cfg) + "/health", timeout=0.8)
+    _, stats = http_get_json(base_url(cfg) + "/api/stats", timeout=0.8) if code in (200, 503) else (0, None)
+    mem = read_mem_psi()
+    tail = LogTailer(LOG_FILE)
+    cap = "HIGH (cap_sys_nice)" if has_cap_sys_nice() else "STD (no cap_sys_nice)"
+    if code == 200 and stats:
+        st_lbl = f"RUNNING ({stats.get('state', 'idle').upper()})"
+    elif code == 503:
+        st_lbl = "LOADING"
+    elif pid is not None:
+        st_lbl = "STARTING"
+    else:
+        st_lbl = "STOPPED"
+    print(f"Status   : {st_lbl}  PID={pid or '-'}  URL={base_url(cfg)}/v1")
+    print(f"Settings : ctx={cfg['ctx']}  chunk={cfg['chunk']}  threads={cfg['threads']}  frac={cfg['gpu_fraction']}  "
+          f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']})  prio={cap}")
+    if tail.residency:
+        print(f"Weights  : {tail.residency}")
+    if stats:
+        p = stats.get("prompt_tokens", 0)
+        c = stats.get("cached_tokens", 0)
+        hit = (100.0 * c / p) if p > 0 else 0.0
+        dr = stats.get("drafts")
+        dstr = f"{dr[1]}/{dr[0]} ({100.0 * dr[1] / dr[0]:.1f}%)" if dr and dr[0] > 0 else "-"
+        print(f"Requests : {stats.get('requests', 0)}  uptime={fmt_uptime(stats.get('uptime_s', 0))}  "
+              f"cache_hit={hit:.1f}% ({fmt_toks(c)}/{fmt_toks(p)})  dflash2={dstr}")
+        vram = stats.get("vram")
+        if vram:
+            print(f"VRAM/UMA : {fmt_bytes(vram[0])} / {fmt_bytes(vram[1])}")
+    print(f"Host RAM : {fmt_bytes(mem['ram_used'])} / {fmt_bytes(mem['ram_total'])} (avail {fmt_bytes(mem['ram_avail'])})  "
+          f"Swap={fmt_bytes(mem['swap_used'])}/{fmt_bytes(mem['swap_total'])}  PSI={mem['psi_some']:.2f}/{mem['psi_full']:.2f}")
+    return 0 if code == 200 else 1
+
+
+def draw_tui(stdscr: Any, mon: Monitor) -> None:
+    curses.curs_set(0)
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(1, curses.COLOR_GREEN, -1)
+    curses.init_pair(2, curses.COLOR_YELLOW, -1)
+    curses.init_pair(3, curses.COLOR_RED, -1)
+    curses.init_pair(4, curses.COLOR_CYAN, -1)
+    curses.init_pair(5, curses.COLOR_BLUE, -1)
+    curses.init_pair(6, curses.COLOR_MAGENTA, -1)
+    curses.init_pair(7, curses.COLOR_WHITE, curses.COLOR_BLUE)
+    curses.init_pair(8, curses.COLOR_BLACK, curses.COLOR_GREEN)
+    curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+    curses.init_pair(10, curses.COLOR_WHITE, curses.COLOR_RED)
+
+    c_ok = curses.color_pair(1) | curses.A_BOLD
+    c_warn = curses.color_pair(2) | curses.A_BOLD
+    c_err = curses.color_pair(3) | curses.A_BOLD
+    c_cyan = curses.color_pair(4)
+    c_blue = curses.color_pair(5)
+    c_mag = curses.color_pair(6)
+    c_hdr = curses.color_pair(7) | curses.A_BOLD
+    c_dim = curses.A_DIM
+    c_bold = curses.A_BOLD
+
+    stdscr.nodelay(True)
+    stdscr.timeout(250)
+
+    log_filter = "ALL"
+    log_scroll = 0
+    show_help = False
+    dirty_restart = False
+
+    t = threading.Thread(target=mon.loop, daemon=True)
+    t.start()
+
+    try:
+        while True:
+            ch = stdscr.getch()
+            if ch != -1:
+                if show_help and ch in (ord("?"), 27, ord(" "), ord("q")):
+                    show_help = False
+                elif ch == ord("?"):
+                    show_help = not show_help
+                elif ch == ord("q"):
+                    break
+                elif ch == ord("Q"):
+                    ok, msg = stop_server()
+                    mon.flash(msg)
+                    break
+                elif ch == ord("s"):
+                    ok, msg = start_server(mon.cfg)
+                    if ok:
+                        mon.running_cfg = dict(mon.cfg)
+                        dirty_restart = False
+                    mon.flash(msg)
+                elif ch == ord("x"):
+                    ok, msg = stop_server()
+                    dirty_restart = False
+                    mon.flash(msg)
+                elif ch == ord("r"):
+                    mon.flash("Restarting server...")
+                    stdscr.refresh()
+                    stop_server()
+                    ok, msg = start_server(mon.cfg)
+                    if ok:
+                        mon.running_cfg = dict(mon.cfg)
+                        dirty_restart = False
+                    mon.flash(f"Restart: {msg}")
+                elif ch == ord("c"):
+                    choices = [512, 1024, 1536, 2048, 3072, 4096]
+                    cur = mon.cfg["chunk"]
+                    mon.cfg["chunk"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 2048
+                    save_cfg(mon.cfg)
+                    dirty_restart = True
+                    mon.flash(f"chunk -> {mon.cfg['chunk']} (press r to restart)")
+                elif ch == ord("b"):
+                    choices = [2, 3, 4]
+                    cur = mon.cfg["dflash_block"]
+                    mon.cfg["dflash_block"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 2
+                    save_cfg(mon.cfg)
+                    dirty_restart = True
+                    mon.flash(f"DFlash block -> {mon.cfg['dflash_block']} (press r to restart)")
+                elif ch == ord("d"):
+                    choices = ["q4", "q5", "q6", "q8"]
+                    cur = mon.cfg["dflash_quant"]
+                    mon.cfg["dflash_quant"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else "q4"
+                    save_cfg(mon.cfg)
+                    dirty_restart = True
+                    mon.flash(f"DFlash quant -> {mon.cfg['dflash_quant']} (press r to restart)")
+                elif ch == ord("t"):
+                    choices = [4, 6, 7, 8]
+                    cur = mon.cfg["threads"]
+                    mon.cfg["threads"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 8
+                    save_cfg(mon.cfg)
+                    dirty_restart = True
+                    mon.flash(f"threads -> {mon.cfg['threads']} (press r to restart)")
+                elif ch == ord("f"):
+                    filters = ["ALL", "EVENTS", "ERRORS"]
+                    log_filter = filters[(filters.index(log_filter) + 1) % len(filters)]
+                    log_scroll = 0
+                elif ch == ord("v"):
+                    mon.cfg["verbose"] = not mon.cfg.get("verbose", False)
+                    save_cfg(mon.cfg)
+                    dirty_restart = True
+                    mon.flash(f"verbose logs -> {mon.cfg['verbose']} (press r to restart)")
+                elif ch in (curses.KEY_UP, ord("k")):
+                    log_scroll += 2
+                elif ch in (curses.KEY_DOWN, ord("j")):
+                    log_scroll = max(0, log_scroll - 2)
+                elif ch == ord("g"):
+                    log_scroll = 0
+
+            with mon.lock:
+                pid = mon.pid
+                hcode = mon.health_code
+                health = mon.health
+                stats = mon.stats
+                mem = dict(mon.mem)
+                lines = list(mon.tailer.lines)
+                residency = mon.tailer.residency
+                sampling = mon.tailer.sampling
+                dec_hist = list(mon.decode_hist)
+                pref_hist = list(mon.prefill_hist)
+                df_hist = list(mon.tailer.draft_history)
+                msg = mon.msg if time.time() < mon.msg_until else ""
+                cap_high = mon.cap_high
+
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            if h < 16 or w < 60:
+                safe_add(stdscr, 0, 0, "Terminal too small (need >= 60x16). Press q to quit.", c_warn)
+                stdscr.refresh()
+                continue
+
+            # Determine service state
+            if hcode == 200 and stats:
+                svc_state = stats.get("state", "idle").upper()
+                badge_txt = " ● RUNNING "
+                badge_attr = curses.color_pair(8) | curses.A_BOLD
+            elif hcode == 503 or (pid is not None and hcode == 0):
+                svc_state = "LOADING"
+                badge_txt = " ◐ LOADING "
+                badge_attr = curses.color_pair(9) | curses.A_BOLD
+            else:
+                svc_state = "STOPPED"
+                badge_txt = " ○ STOPPED "
+                badge_attr = curses.color_pair(10) | curses.A_BOLD
+
+            # ── Header Bar ────────────────────────────────────────────
+            stdscr.attron(c_hdr)
+            safe_add(stdscr, 0, 0, " " * w, c_hdr)
+            stdscr.attroff(c_hdr)
+            safe_add(stdscr, 0, 0, badge_txt, badge_attr)
+            up = fmt_uptime(stats.get("uptime_s", 0)) if stats else "-"
+            hdr_info = f"  RustingStrata · {mon.cfg['alias']}  PID:{pid or '-'}  UP:{up}  {base_url(mon.cfg)}/v1"
+            safe_add(stdscr, 0, len(badge_txt), hdr_info, c_hdr)
+            prio_lbl = " PRIO:HIGH " if cap_high else " PRIO:STD "
+            prio_attr = (curses.color_pair(8) if cap_high else curses.color_pair(9)) | curses.A_BOLD
+            if w > len(badge_txt) + len(hdr_info) + len(prio_lbl) + 2:
+                safe_add(stdscr, 0, w - len(prio_lbl) - 1, prio_lbl, prio_attr)
+
+            # ── Config & Sampling Strip ───────────────────────────────
+            restart_mark = " *restart*" if dirty_restart else ""
+            cfg_line = (
+                f" ctx={mon.cfg['ctx']//1000}k  chunk={mon.cfg['chunk']}  threads={mon.cfg['threads']}  "
+                f"frac={mon.cfg['gpu_fraction']}  dflash={'ON' if mon.cfg['dflash'] else 'OFF'}"
+                f"({mon.cfg['dflash_quant']}/B{mon.cfg['dflash_block']}/HR{mon.cfg['dflash_head_rows']//1024}k)  "
+                f"cache={mon.cfg['cache_slots']}×{mon.cfg['cache_mb']}M  "
+                f"{sampling or 'T=1.0 top_p=1.0 min_p=0.005'}{restart_mark}"
+            )
+            safe_add(stdscr, 1, 0, cfg_line, c_warn if dirty_restart else c_dim)
+            if residency:
+                safe_add(stdscr, 2, 1, f"weights: {residency}   client: vibe --model nemochonk", c_cyan)
+            else:
+                safe_add(stdscr, 2, 1, "client: vibe --model nemochonk", c_dim)
+
+            # ── Live Activity / Progress Bar ──────────────────────────
+            y = 3
+            safe_add(stdscr, y, 0, "─" * w, c_dim)
+            y += 1
+            waiting = (health or {}).get("waiting", 0)
+            busy = stats.get("busy", 0) if stats else 0
+            if svc_state == "READING" and stats:
+                tot = max(1, stats.get("live_prompt", 1))
+                read = stats.get("live_prompt_read", 0)
+                tps = stats.get("live_prefill_tok_s", 0.0)
+                frac = read / tot
+                eta = f"ETA {(tot - read) / tps:.0f}s" if tps > 1 else "ETA --"
+                bw = max(12, w - 58)
+                safe_add(stdscr, y, 1, f"PREFILL  [{bar(frac, bw)}] {frac*100:5.1f}%  {read}/{tot} tok  {tps:5.1f} t/s  {eta}", c_cyan | curses.A_BOLD)
+            elif svc_state == "GENERATING" and stats:
+                lt = stats.get("live_tokens", 0)
+                safe_add(stdscr, y, 1, f"GENERATE ● {lt} tok generated · busy={busy} waiting={waiting}", c_ok)
+            elif svc_state == "LOADING":
+                safe_add(stdscr, y, 1, "LOADING  ◐ Initializing weights, Vulkan caches, DFlash2 drafter...", c_warn)
+            elif svc_state == "IDLE":
+                safe_add(stdscr, y, 1, f"IDLE     ○ Ready for requests · busy={busy} waiting={waiting}", c_ok)
+            else:
+                safe_add(stdscr, y, 1, "STOPPED  ○ Press [s] to start server with current settings", c_dim)
+            y += 1
+
+            # ── 4 KPI Cards with Sparklines ───────────────────────────
+            safe_add(stdscr, y, 0, "─" * w, c_dim)
+            y += 1
+            cw = max(16, w // 4)
+            recent = (stats.get("recent") or []) if stats else []
+            last_dec = dec_hist[-1] if dec_hist else 0.0
+            avg_dec = (sum(dec_hist) / len(dec_hist)) if dec_hist else 0.0
+            last_pref = pref_hist[-1] if pref_hist else 0.0
+            avg_pref = (sum(pref_hist) / len(pref_hist)) if pref_hist else 0.0
+            dr = stats.get("drafts") if stats else None
+            dr_pct = (100.0 * dr[1] / dr[0]) if dr and dr[0] > 0 else 0.0
+            dr_sub = f"{dr[1]}/{dr[0]}" if dr and dr[0] > 0 else "no drafts"
+            pt = stats.get("prompt_tokens", 0) if stats else 0
+            ct = stats.get("cached_tokens", 0) if stats else 0
+            hit_pct = (100.0 * ct / pt) if pt > 0 else 0.0
+            cards = [
+                ("DECODE", f"{last_dec:5.1f} t/s", f"avg {avg_dec:4.1f}", dec_hist, c_ok),
+                ("PREFILL", f"{last_pref:5.1f} t/s", f"avg {avg_pref:4.1f}", pref_hist, c_cyan),
+                ("DFLASH2", f"{dr_pct:5.1f}% acc", dr_sub, df_hist, c_mag),
+                ("CACHE HIT", f"{hit_pct:5.1f}%", f"{fmt_toks(ct)} saved", [], c_blue),
+            ]
+            for idx, (title, val, sub, hist, attr) in enumerate(cards):
+                x0 = idx * cw + 1
+                safe_add(stdscr, y, x0, title, c_dim)
+                safe_add(stdscr, y + 1, x0, val, attr | curses.A_BOLD)
+                safe_add(stdscr, y + 2, x0, f"{sub:<10} {sparkline(hist, max(4, cw - 13))}", attr)
+            y += 3
+
+            # ── System Health Bar ─────────────────────────────────────
+            safe_add(stdscr, y, 0, "─" * w, c_dim)
+            y += 1
+            rtot = max(1, mem["ram_total"])
+            rfrac = mem["ram_used"] / rtot
+            rattr = c_ok if rfrac < 0.78 else (c_warn if rfrac < 0.89 else c_err)
+            bw = 14
+            safe_add(stdscr, y, 1, f"RAM [{bar(rfrac, bw)}] {fmt_bytes(mem['ram_used'])}/{fmt_bytes(mem['ram_total'])} (avail {fmt_bytes(mem['ram_avail'])})", rattr)
+            psi_attr = c_ok if mem["psi_full"] < 1.0 else (c_warn if mem["psi_full"] < 5.0 else c_err)
+            sys_info = (stats or {}).get("system") or {}
+            cpu_pct = sys_info.get("cpu_pct")
+            cpu_s = f"{cpu_pct:4.0f}%" if isinstance(cpu_pct, (int, float)) else "  --"
+            right_txt = f"SWAP {fmt_bytes(mem['swap_used'])}  PSI {mem['psi_some']:.1f}/{mem['psi_full']:.1f}  CPU {cpu_s}"
+            if w > 66 + len(right_txt):
+                safe_add(stdscr, y, w - len(right_txt) - 2, right_txt, psi_attr)
+            y += 1
+
+            # ── Recent Requests Table ─────────────────────────────────
+            safe_add(stdscr, y, 0, "─" * w, c_dim)
+            y += 1
+            req_rows = min(max(3, (h - y) // 3), 8)
+            safe_add(stdscr, y, 1, f"RECENT REQUESTS ({stats.get('requests', 0) if stats else 0} total)", c_bold)
+            y += 1
+            safe_add(stdscr, y, 1, f"{'TIME':<8} {'PROMPT':>7} {'CACHED':>7} {'HIT%':>6} {'OUT':>5} {'PREFILL':>9} {'DECODE':>9}  {'FINISH':<10}", c_dim)
+            y += 1
+            shown_reqs = list(reversed(recent))[:req_rows]
+            if not shown_reqs:
+                safe_add(stdscr, y, 1, "(no requests yet)", c_dim)
+                y += 1
+            else:
+                for r in shown_reqs:
+                    ts = dt.datetime.fromtimestamp(r.get("at", 0)).strftime("%H:%M:%S") if r.get("at") else "--:--:--"
+                    pr = r.get("prompt_tokens", 0)
+                    ca = r.get("cached_tokens", 0)
+                    hp = (100.0 * ca / pr) if pr > 0 else 0.0
+                    co = r.get("completion_tokens", 0)
+                    pm = r.get("prefill_ms", 0.0)
+                    dm = r.get("decode_ms", 0.0)
+                    new_p = max(0, pr - ca)
+                    ps = f"{new_p * 1000.0 / pm:6.1f}t/s" if pm > 0 and new_p > 0 else "   cache "
+                    ds = f"{co * 1000.0 / dm:6.1f}t/s" if dm > 0 and co > 0 else "      -  "
+                    fin = str(r.get("finish", "-"))
+                    fattr = c_ok if fin == "stop" else (c_cyan if fin == "tool_calls" else (c_mag if fin == "cancelled" else c_warn))
+                    safe_add(stdscr, y, 1, f"{ts:<8} {pr:>7} {ca:>7} {hp:>5.1f}% {co:>5} {ps:>9} {ds:>9}  ", 0)
+                    safe_add(stdscr, y, 64, fin[:12], fattr)
+                    y += 1
+
+            # ── Realtime Log Tail ─────────────────────────────────────
+            safe_add(stdscr, y, 0, "─" * w, c_dim)
+            y += 1
+            log_hdr = f"LOGS [{log_filter}]  ({LOG_FILE})"
+            if log_scroll > 0:
+                log_hdr += f"  [scrolled +{log_scroll}, g=live]"
+            safe_add(stdscr, y, 1, log_hdr, c_bold)
+            y += 1
+            log_area = max(1, h - y - 2)
+            filtered = [ln for ln in lines if line_matches_filter(ln, log_filter)]
+            end = len(filtered) - log_scroll if log_scroll < len(filtered) else len(filtered)
+            start = max(0, end - log_area)
+            for row_i, ln in enumerate(filtered[start:end]):
+                lo = ln.lower()
+                if any(k in lo for k in ("error", "fail", "panic", "stopped preloading")):
+                    attr = c_err
+                elif "warn" in lo or "attention:" in lo:
+                    attr = c_warn
+                elif "done:" in lo or "loaded " in lo:
+                    attr = c_ok
+                elif "cache:" in lo:
+                    attr = c_cyan
+                elif "cancelled" in lo:
+                    attr = c_mag
+                elif "request " in lo:
+                    attr = c_blue
+                else:
+                    attr = 0
+                safe_add(stdscr, y + row_i, 1, ln, attr)
+
+            # ── Status / Flash Message & Keybar ───────────────────────
+            if msg:
+                safe_add(stdscr, h - 2, 1, f"» {msg}", c_warn)
+            else:
+                safe_add(stdscr, h - 2, 0, "─" * w, c_dim)
+            keys = " [s]Start [x]Stop [r]Restart [c]Chunk [b]Block [d]Q [t]Thr [f]Filter [v]Verb [↑↓]Scroll [g]Live [q]Quit [Q]Stop&Quit [?]Help"
+            safe_add(stdscr, h - 1, 0, keys.ljust(w), c_hdr)
+
+            # Optional help overlay
+            if show_help:
+                bh, bw_box = 14, min(68, w - 4)
+                by, bx = max(2, (h - bh) // 2), max(2, (w - bw_box) // 2)
+                help_lines = [
+                    " NemoChonk Launcher Help ",
+                    " s : Start server detached in background",
+                    " x : Stop server gracefully (SIGTERM -> SIGKILL)",
+                    " r : Restart server applying staged setting changes",
+                    " c : Cycle prefill --chunk (512 / 1024 / 1536 / 2048 / 3072 / 4096)",
+                    " b : Cycle DFlash2 block size (2 / 3 / 4)",
+                    " d : Cycle DFlash2 draft quant (q4 / q5 / q6 / q8)",
+                    " t : Cycle CPU --threads (4 / 6 / 7 / 8)",
+                    " f : Cycle log filter (ALL / EVENTS / ERRORS)",
+                    " v : Toggle STRATA_VERBOSE=1 (for debugging)",
+                    " ↑/↓ or j/k : Scroll logs    g : Jump to live tail",
+                    " q : Quit TUI (keeps server running!)",
+                    " Q : Stop server AND quit TUI",
+                    " CLI: ./nemo-launcher {start,stop,restart,status,logs}",
+                    " Press any key to close ",
+                ]
+                for i, hl in enumerate(help_lines[:bh]):
+                    safe_add(stdscr, by + i, bx, hl.ljust(bw_box), c_hdr if i in (0, len(help_lines) - 1) else curses.color_pair(0) | curses.A_REVERSE)
+
+            stdscr.refresh()
+    finally:
+        mon.stop_ev.set()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Lightweight realtime launcher & dashboard for RustingStrata NemoChonk")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_start = sub.add_parser("start", help="Start server in the background")
+    p_start.add_argument("--chunk", type=int)
+    p_start.add_argument("--threads", type=int)
+    p_start.add_argument("--ctx", type=int)
+    p_start.add_argument("--addr")
+    p_start.add_argument("--block", type=int, choices=[2, 3, 4])
+    p_start.add_argument("--quant", choices=["q4", "q5", "q6", "q8"])
+    p_start.add_argument("--no-dflash", action="store_true")
+    p_start.add_argument("--verbose", action="store_true")
+
+    sub.add_parser("stop", help="Stop background server")
+    sub.add_parser("restart", help="Restart background server")
+    sub.add_parser("status", help="Show one-shot status & metrics")
+    p_logs = sub.add_parser("logs", help="Show or follow server logs")
+    p_logs.add_argument("-f", "--follow", action="store_true")
+    p_logs.add_argument("-n", "--lines", type=int, default=40)
+    sub.add_parser("ui", help="Open interactive realtime TUI dashboard (default)")
+
+    args = parser.parse_args()
+    cfg = load_cfg()
+
+    if args.cmd == "start":
+        if args.chunk: cfg["chunk"] = args.chunk
+        if args.threads: cfg["threads"] = args.threads
+        if args.ctx: cfg["ctx"] = args.ctx
+        if args.addr: cfg["addr"] = args.addr
+        if args.block: cfg["dflash_block"] = args.block
+        if args.quant: cfg["dflash_quant"] = args.quant
+        if args.no_dflash: cfg["dflash"] = False
+        if args.verbose: cfg["verbose"] = True
+        save_cfg(cfg)
+        ok, msg = start_server(cfg)
+        print(msg)
+        return 0 if ok else 1
+    if args.cmd == "stop":
+        ok, msg = stop_server()
+        print(msg)
+        return 0 if ok else 1
+    if args.cmd == "restart":
+        stop_server()
+        ok, msg = start_server(cfg)
+        print(msg)
+        return 0 if ok else 1
+    if args.cmd == "status":
+        return print_status(cfg)
+    if args.cmd == "logs":
+        if not LOG_FILE.exists():
+            print(f"No log file yet at {LOG_FILE}")
+            return 1
+        cmd = ["tail", f"-n{args.lines}"] + (["-f"] if args.follow else []) + [str(LOG_FILE)]
+        return subprocess.call(cmd)
+
+    mon = Monitor(cfg)
+    curses.wrapper(draw_tui, mon)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

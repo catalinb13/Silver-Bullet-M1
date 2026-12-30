@@ -47,6 +47,20 @@ struct DfSelector<'a> {
     top_k: usize,
 }
 
+/// Snapshot of DFlash2's logical ring position and active mirrored KV rows.
+pub struct DFlashSnap {
+    pub pos: usize,
+    used: usize,
+    f16_kv: bool,
+    layers: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl DFlashSnap {
+    pub fn byte_len(&self) -> usize {
+        self.layers.iter().map(|(k, v)| k.len() + v.len()).sum()
+    }
+}
+
 pub struct NemoDFlash<'a> {
     pub block_size: usize,
     pub mask_token_id: u32,
@@ -513,6 +527,43 @@ impl<'a> NemoDFlash<'a> {
     }
 
     pub fn reset(&mut self) { self.pos = 0; }
+
+    /// Save the active logical rows of DFlash2's mirrored KV ring (`0..pos.min(ring)`) so a prefix cache hit or
+    /// side-request backup can restore exact drafter state without re-committing target taps.
+    pub fn save_snap(&self, d: &Dev) -> Result<DFlashSnap> {
+        let used = self.pos.min(self.ring);
+        let row_bytes = (if self.f16_kv { 2 } else { 4 }) * self.n_head_kv * self.head_dim;
+        let bytes = used * row_bytes;
+        let b = &*d.parts[0].be;
+        let mut layers = Vec::with_capacity(self.layers.len());
+        if bytes > 0 {
+            for dl in &self.layers {
+                let k = b.get::<u8>(&dl.kc, 0, bytes)?;
+                let v = b.get::<u8>(&dl.vc, 0, bytes)?;
+                layers.push((k, v));
+            }
+        }
+        Ok(DFlashSnap { pos: self.pos, used, f16_kv: self.f16_kv, layers })
+    }
+
+    /// Restore a snapshot saved by `save_snap` into both halves of the mirrored KV ring.
+    pub fn restore_snap(&mut self, d: &Dev, snap: &DFlashSnap) -> Result<()> {
+        ensure!(snap.f16_kv == self.f16_kv && snap.used <= self.ring, "dflash snap incompatible with ring");
+        let row_bytes = (if self.f16_kv { 2 } else { 4 }) * self.n_head_kv * self.head_dim;
+        let mirror = self.ring * row_bytes;
+        let b = &*d.parts[0].be;
+        if snap.used > 0 {
+            ensure!(snap.layers.len() == self.layers.len(), "dflash snap layer count mismatch");
+            for (dl, (k, v)) in self.layers.iter().zip(&snap.layers) {
+                b.put(k, &dl.kc, 0)?;
+                b.put(k, &dl.kc, mirror)?;
+                b.put(v, &dl.vc, 0)?;
+                b.put(v, &dl.vc, mirror)?;
+            }
+        }
+        self.pos = snap.pos;
+        Ok(())
+    }
 
     fn proj(d: &Dev, m: &Mat, x: u64, y: u64, nt: usize) -> Result<()> {
         let p = &d.parts[0];

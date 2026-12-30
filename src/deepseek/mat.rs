@@ -4566,7 +4566,8 @@ pub(crate) mod dev {
                 }).ok()?;
                 // Each slice ends at its own causal frontier. Scratch can be
                 // recycled after attend, independently of total context size.
-                let tile = (16 << 20) / (p0 + nt);
+                // Cap tile at 1024 rows so `ids` stays within the 8 MiB tail of the 72 MiB `sparse_work` buffer.
+                let tile = ((16 << 20) / (p0 + nt)).min(1024).max(1);
                 for lo in (0..nt).step_by(tile) {
                     let len = tile.min(nt - lo);
                     let row = |width: usize| (4 * lo * width) as u64;

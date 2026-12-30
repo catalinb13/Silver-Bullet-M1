@@ -142,6 +142,34 @@ pub struct VerifySnap {
     argmax_used: std::sync::atomic::AtomicBool,
 }
 
+/// Snapshot of all 32 recurrent (GDN) layers' conv + state buffers (~30.2 MiB for NemoChonk Nano).
+pub struct GdnSnap {
+    layers: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+}
+
+impl GdnSnap {
+    pub fn byte_len(&self) -> usize {
+        self.layers.iter().flatten().map(|(c, s)| (c.len() + s.len()) * 4).sum()
+    }
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self { Self { layers: Vec::new() } }
+}
+
+/// Backup of the first `rows` of every attention layer's device K/V/index cache, used to protect a long
+/// conversation from a short side request (title generation, smart approve, prompt suggestion) without
+/// copying the entire 180k cache.
+pub struct KvBackup {
+    pub rows: usize,
+    f16_kv: bool,
+    layers: Vec<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>>,
+}
+
+impl KvBackup {
+    pub fn byte_len(&self) -> usize {
+        self.layers.iter().flatten().map(|(k, v, i)| k.len() + v.len() + i.len()).sum()
+    }
+}
+
 impl VerifySnap {
     pub fn taps_addr(&self) -> u64 { self.taps_dev.addr() }
 }
@@ -1249,6 +1277,125 @@ impl<'a> NemoModel<'a> {
         self.toks.clear();
     }
 
+    /// True when the attention K/V/index caches live on the device and support zero-copy prefix rollback.
+    pub fn can_prefix_cache(&self) -> bool { self.kv_dev && self.ndev.is_some() }
+
+    /// Valid device KV prefix row count (0 when K/V lives on the host).
+    pub fn kv_prefix_len(&self) -> usize { if self.kv_dev { self.dev_rows } else { 0 } }
+
+    /// Snapshot all recurrent (GDN) layers' conv and state buffers.
+    pub fn save_gdn_snap(&self) -> Option<GdnSnap> {
+        if self.on_device && !self.gdev.is_empty() {
+            let d = crate::deepseek::mat::dev::get()?.lock().unwrap();
+            let mut layers = Vec::with_capacity(self.gdev.len());
+            for (il, g) in self.gdev.iter().enumerate() {
+                match g {
+                    Some(g) => {
+                        let (c, s) = d.nemo_gdp_get(g, self.rec[il].conv.len(), self.rec[il].state.len())?;
+                        layers.push(Some((c, s)));
+                    }
+                    None => layers.push(None),
+                }
+            }
+            Some(GdnSnap { layers })
+        } else {
+            let layers = self.rec.iter().enumerate().map(|(il, r)| {
+                self.cfg.recurrent(il).then(|| (r.conv.clone(), r.state.clone()))
+            }).collect();
+            Some(GdnSnap { layers })
+        }
+    }
+
+    /// Restore a recurrent snapshot created by `save_gdn_snap`.
+    pub fn restore_gdn_snap(&mut self, snap: &GdnSnap) -> bool {
+        if !self.gdev.is_empty() {
+            let Some(dev_arc) = crate::deepseek::mat::dev::get() else { return false };
+            let d = dev_arc.lock().unwrap();
+            for (il, (g, s)) in self.gdev.iter().zip(&snap.layers).enumerate() {
+                if let (Some(g), Some((c, st))) = (g, s) {
+                    if d.nemo_gdp_set(g, c, st).is_none() { return false; }
+                    let _ = il;
+                }
+            }
+            self.on_device = true;
+            true
+        } else {
+            for (r, s) in self.rec.iter_mut().zip(&snap.layers) {
+                if let Some((c, st)) = s {
+                    r.conv.copy_from_slice(c);
+                    r.state.copy_from_slice(st);
+                }
+            }
+            self.on_device = false;
+            true
+        }
+    }
+
+    /// Save the raw bytes of rows `0..rows` of every attention layer's device K/V/index cache.
+    pub fn save_kv_prefix(&self, rows: usize) -> Option<KvBackup> {
+        if !self.kv_dev || rows == 0 { return None; }
+        let rows = rows.min(self.dev_rows);
+        if rows == 0 { return None; }
+        let nd = self.ndev.as_ref()?;
+        let elem = if nd.f16_kv { 2 } else { 4 };
+        let k_bytes = rows * self.cfg.head_dim * elem;
+        let i_bytes = rows * self.cfg.idx_dim * elem;
+        let d = crate::deepseek::mat::dev::get()?.lock().unwrap();
+        let b = &*d.parts[0].be;
+        let mut layers = Vec::with_capacity(nd.layers.len());
+        for l in &nd.layers {
+            match &l.kv {
+                Some(kv) => {
+                    let k = b.get::<u8>(&kv.kc, 0, k_bytes).ok()?;
+                    let v = b.get::<u8>(&kv.vc, 0, k_bytes).ok()?;
+                    let i = b.get::<u8>(&kv.ic, 0, i_bytes).ok()?;
+                    layers.push(Some((k, v, i)));
+                }
+                None => layers.push(None),
+            }
+        }
+        Some(KvBackup { rows, f16_kv: nd.f16_kv, layers })
+    }
+
+    /// Restore rows `0..bk.rows` saved by `save_kv_prefix`, leaving later rows untouched.
+    pub fn restore_kv_prefix(&mut self, bk: &KvBackup) -> bool {
+        let Some(nd) = self.ndev.as_ref() else { return false };
+        if nd.f16_kv != bk.f16_kv || bk.layers.len() != nd.layers.len() { return false; }
+        let Some(dev_arc) = crate::deepseek::mat::dev::get() else { return false };
+        let d = dev_arc.lock().unwrap();
+        let b = &*d.parts[0].be;
+        for (l, saved) in nd.layers.iter().zip(&bk.layers) {
+            if let (Some(kv), Some((k, v, i))) = (&l.kv, saved) {
+                if b.put(k, &kv.kc, 0).is_err() || b.put(v, &kv.vc, 0).is_err() || b.put(i, &kv.ic, 0).is_err() {
+                    return false;
+                }
+            }
+        }
+        self.kv_dev = true;
+        true
+    }
+
+    /// Roll back live device state to a prefix checkpoint whose KV rows `0..toks.len()` are still intact in VRAM.
+    pub fn rollback_to_prefix(&mut self, gdn: &GdnSnap, toks: &[u32]) -> bool {
+        if !self.kv_dev || toks.len() > self.dev_rows { return false; }
+        if !self.restore_gdn_snap(gdn) { return false; }
+        self.toks.clear();
+        self.toks.extend_from_slice(toks);
+        self.dev_rows = toks.len();
+        true
+    }
+
+    /// Restore `self.dev_rows` and `self.toks` after `restore_kv_prefix` and `restore_gdn_snap`.
+    pub fn finish_restore(&mut self, gdn: &GdnSnap, kv_bk: &KvBackup, toks: &[u32], dev_rows: usize) -> bool {
+        if !self.restore_kv_prefix(kv_bk) { return false; }
+        if !self.restore_gdn_snap(gdn) { return false; }
+        self.toks.clear();
+        self.toks.extend_from_slice(toks);
+        self.dev_rows = dev_rows;
+        self.kv_dev = true;
+        true
+    }
+
     /// Dump or print `v`, token-major (`llama.cpp` layout), when tracing is on.
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
         if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
@@ -1326,7 +1473,7 @@ impl<'a> NemoModel<'a> {
         if long_dev {
             let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(memory::DEFAULT_CHUNK).max(1);
-            if chunk > 1024 { return false; }
+            if chunk > 4096 { return false; }
         }
         true
     }
@@ -1701,8 +1848,21 @@ impl<'a> NemoModel<'a> {
         &mut self,
         toks: &[u32],
         tap_layers: &[usize],
-        mut on_taps: impl FnMut(&crate::deepseek::mat::dev::Dev, u64, usize) -> anyhow::Result<()>,
+        on_taps: impl FnMut(&crate::deepseek::mat::dev::Dev, u64, usize) -> anyhow::Result<()>,
     ) -> anyhow::Result<Vec<f32>> {
+        Ok(self.prefill_with_taps_cancelable(toks, tap_layers, on_taps, || false)?.unwrap_or_default())
+    }
+
+    /// Like `prefill_with_taps`, checking `cancelled()` before each chunk. When cancelled, stops cleanly
+    /// at the chunk boundary leaving `self.toks`, `self.dev_rows` and already-committed taps consistent so
+    /// the completed prefix remains cached for the next turn. Returns `Ok(None)` when cancelled.
+    pub fn prefill_with_taps_cancelable(
+        &mut self,
+        toks: &[u32],
+        tap_layers: &[usize],
+        mut on_taps: impl FnMut(&crate::deepseek::mat::dev::Dev, u64, usize) -> anyhow::Result<()>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> anyhow::Result<Option<Vec<f32>>> {
         use crate::deepseek::mat::dev;
         // Reject an over-context prompt before opening the device path: `open_gdev` allocates
         // recurrent, K/V and sparse device buffers that are unnecessary for an invalid request.
@@ -1713,7 +1873,7 @@ impl<'a> NemoModel<'a> {
         self.open_gdev();
         anyhow::ensure!(!self.gdev.is_empty() && self.ndev.is_some(),
             "nemochonk: GPU device path required for prefill_with_taps (recurrent device state or all-device attention path unavailable)");
-        let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).min(1024).max(1);
+        let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).min(4096).max(1);
         let n = self.cfg.n_embd;
         let n_taps = tap_layers.len();
         let (taps_dev, tap_tmp, ones) = {
@@ -1726,6 +1886,10 @@ impl<'a> NemoModel<'a> {
         let mut done = 0usize;
         let mut out = vec![];
         while done < toks.len() {
+            if cancelled() {
+                self.hold_experts();
+                return Ok(None);
+            }
             let nt = (toks.len() - done).min(chunk);
             let last = done + nt == toks.len();
             let p0 = self.toks.len();
@@ -1747,7 +1911,7 @@ impl<'a> NemoModel<'a> {
             if !last { crate::term::prefilled(nt); }
         }
         self.hold_experts();
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// Prefill `toks` with target taps and return `(last_token_logits, all_taps)` where `all_taps` has
@@ -1892,22 +2056,31 @@ impl<'a> NemoModel<'a> {
     /// untrusted lengths should use `prefill_with_taps`/`verify_block`, which return an error
     /// before allocating, or pre-check `host_kv_rows`.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
+        self.prefill_cancelable(toks, || false).unwrap_or_default()
+    }
+
+    /// Like `prefill`, checking `cancelled()` before each chunk and preserving the completed prefix on cancel.
+    pub fn prefill_cancelable(&mut self, toks: &[u32], mut cancelled: impl FnMut() -> bool) -> Option<Vec<f32>> {
         let mut chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.dumping() { usize::MAX } else { 1024 });
         if !self.host_kv_reserved && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()) {
-            // The long sparse device attention path accepts at most the 1024-token `nemo_sparse`
-            // row bound; host attention (whose fallback is no longer reserved) must never be used.
-            chunk = chunk.min(1024);
+            // The long sparse device attention path tiles `scores`/`ids` in slices of at most 1024 rows,
+            // supporting chunks up to 4096 tokens without overflowing the 72 MiB `sparse_work` buffer.
+            chunk = chunk.min(4096);
         }
         let mut done = 0;
         while done < toks.len() {
+            if cancelled() {
+                self.hold_experts();
+                return None;
+            }
             let n = (toks.len() - done).min(chunk.max(1));
             let last = done + n == toks.len();
             let out = self.forward(&toks[done..done + n], last);
             done += n;
-            if last { self.hold_experts(); return out; }
+            if last { self.hold_experts(); return Some(out); }
             crate::term::prefilled(n);
         }
-        vec![]
+        Some(vec![])
     }
 
     /// With `--fixed-experts`, settles which experts are in VRAM: fills the room the first prompt left, then keeps the
@@ -2088,7 +2261,7 @@ impl<'a> NemoModel<'a> {
         let lock = || dev::get().unwrap().lock().unwrap();
         let f16_kv = self.ndev.as_ref().is_some_and(|nd| nd.f16_kv);
         let sparse = p0 + nt > super::dev::CTX || std::env::var_os("STRATA_NEMO_FORCE_SPARSE").is_some();
-        let dev_attn = (!sparse || (nt <= 1024 && p0 + nt <= self.cfg.n_ctx
+        let dev_attn = (!sparse || (nt <= 4096 && p0 + nt <= self.cfg.n_ctx
             && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()))) && std::env::var_os("STRATA_NEMO_NO_DEV_ATTN").is_none()
             && self.cfg.head_dim <= 256 && self.cfg.idx_dim <= 256
             && self.ndev.as_ref().is_some_and(|nd| {

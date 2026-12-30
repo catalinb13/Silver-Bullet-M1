@@ -237,6 +237,74 @@ pub fn gone(c: &std::net::TcpStream) -> bool {
     match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
 }
 
+/// Race-free disconnect check safe to call while another thread writes SSE keep-alives to `c`
+/// (does not toggle `O_NONBLOCK` on the shared file description).
+pub fn gone_safe(c: &std::net::TcpStream) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn recv(fd: std::ffi::c_int, buf: *mut std::ffi::c_void, len: usize, flags: std::ffi::c_int) -> isize;
+        }
+        const MSG_PEEK: std::ffi::c_int = 0x02;
+        const MSG_DONTWAIT: std::ffi::c_int = 0x40;
+        let mut b = 0u8;
+        // SAFETY: valid fd, 1-byte writable stack buffer, non-blocking peek only.
+        let r = unsafe { recv(c.as_raw_fd(), (&mut b as *mut u8).cast(), 1, MSG_PEEK | MSG_DONTWAIT) };
+        if r == 0 { return true; }
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            return !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted);
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = c;
+        false
+    }
+}
+
+/// Runs `f` while sending SSE keep-alives every 15 s (when `stream` is true) and flipping the passed
+/// `dead` flag immediately if writing fails or the peer disconnects.
+pub fn alive_cancel<T>(c: &std::net::TcpStream, stream: bool, f: impl FnOnce(&std::sync::atomic::AtomicBool) -> T) -> T {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let dead = AtomicBool::new(false);
+    if !stream {
+        return f(&dead);
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        let dead_ref = &dead;
+        s.spawn(move || {
+            let mut c = c;
+            let mut last = std::time::Instant::now();
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if gone_safe(c) {
+                            dead_ref.store(true, Relaxed);
+                            break;
+                        }
+                        if last.elapsed() >= KEEP {
+                            last = std::time::Instant::now();
+                            if c.write_all(b": keep-alive\n\n").is_err() {
+                                dead_ref.store(true, Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+        let r = f(&dead);
+        drop(tx);
+        r
+    })
+}
+
 /// The longest time a stream sends nothing.
 const KEEP: std::time::Duration = std::time::Duration::from_secs(15);
 

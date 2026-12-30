@@ -6821,7 +6821,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
                 engine.own_chunk_cli(rusting_strata::nemochonk::ARCH);
                 engine.own_threads();
                 aux_g = open_mtp_gguf(engine.draft_model.as_deref())?;
-                rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, aux_g.as_ref())?
+                rusting_strata::nemochonk::chat::serve_with_stats(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default, aux_g.as_ref(), Some(s.stats.clone()))?
             }
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
@@ -6878,7 +6878,12 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.finish_request();
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
-            Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
+            Runner::Own(_) => {
+                let d = rusting_strata::deepseek::mat::dev_stats();
+                let mut ctx = rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize);
+                if arch == rusting_strata::nemochonk::ARCH { ctx = ctx.min(rusting_strata::nemochonk::memory::DEVICE_SPARSE_MAX_CTX); }
+                (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), ctx, 1)
+            }
             _ => ("cpu".into(), String::new(), engine.ctx, 1),
         };
         st.own = matches!(r, Runner::Own(_));
@@ -7531,6 +7536,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let total_ms = t.elapsed().as_secs_f64() * 1e3;
                 let mut st = s.stats.lock().unwrap();
                 st.busy -= 1;
+                st.finish_request();
                 gpu_stats(r, &mut st);
                 return match res {
                     Ok(d) => {
@@ -7546,11 +7552,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                     Err(err) => {
                         say!("request: {err:#}");
-                        send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}))
+                        let body = json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}});
+                        if head_sent {
+                            let _ = write!(&mut w, "data: {body}\n\ndata: [DONE]\n\n");
+                            Ok(())
+                        } else {
+                            send(&mut w, "400 Bad Request", body)
+                        }
                     }
                 };
             }
-            if head_sent { return send(&mut w, "", json!({"error": {"message": "the model changed while this request waited; send it again", "type": "server_error"}})); }
+            if head_sent { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "the model changed while this request waited; send it again", "type": "server_error"}})); }
             // Room is checked on the full prompt before any state changes.
             let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
