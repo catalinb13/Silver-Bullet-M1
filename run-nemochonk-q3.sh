@@ -45,11 +45,15 @@ else
     export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.78}"
 fi
 # Default sampling comes from the GGUF (temp=1, top_p=1, min_p=0.005); pass --temp 0 for greedy.
-# Optimal verified DFlash2 setup: Q4_0 draft + non-causal attention + block 2 + 131,072-row
-# draft head + 4096-token KV window + mask-RMS repair + adaptive plain fallback.
-#   Prior full-clock measurements: CODE_G ~58 tok/s, PROSE_G ~47 tok/s; post-recovery probe
-#   (28/28 MoE layers, Q4_0/B2/HR131k): code ~45 tok/s, prose ~38 tok/s, repeat ~54 tok/s.
+# Optimal verified DFlash2 + suffix setup: Q4_0 draft + non-causal attention + block 2 +
+# 131,072-row draft head + 4096-token KV window + mask-RMS repair + adaptive plain fallback,
+# plus context suffix drafting capped at 3 tokens (nt <= 4 stays on the direct GPU MoE verify path).
+#   Repeat prompt, greedy, 28/28 MoE: DFlash2 alone 48.5 tok/s -> DFlash2+suffix cap 3 55.9 tok/s,
+#   byte-identical output; ordinary prompts neutral/within noise.
 # Overrides:
+#   STRATA_DFLASH=0 disables the DFlash2 drafter (and the default suffix attachment).
+#   --spec-type none, STRATA_NEMO_SUFFIX=0, or --spec-draft-n-max N override suffix drafting
+#   (STRATA_NEMO_SUFFIX_MAX=N sets the auto-attached cap; default 3).
 #   STRATA_DFLASH_Q6=1 (or Q5=1) for higher-precision draft weights, or STRATA_DFLASH_Q4=0 for raw Q8_0.
 #   STRATA_DFLASH_Q_MODE=softmax STRATA_DFLASH_Q_SCALE=1.5 for the opt-in sampled proposal calibration.
 #   STRATA_VK_PRIORITY=medium|low to override the auto-enabled high priority (requires cap_sys_nice+ep).
@@ -85,13 +89,33 @@ if [[ ${1:-} == generate || ${1:-} == serve ]]; then
     # Set STRATA_DFLASH_MASK_RMS=0 to use the original embedding.
     export STRATA_DFLASH_MASK_RMS="${STRATA_DFLASH_MASK_RMS:-0.00003}"
 fi
-# In serve mode, auto-attach the DFlash2 drafter unless caller passed --draft-model or set STRATA_DFLASH=0.
+# In generate/serve mode, auto-attach DFlash2 unless the caller passed a draft/MTP model
+# or set STRATA_DFLASH=0; also auto-attach suffix cap 3 when no --spec-type was given.
 DRAFT_MODEL="${NEMO_DRAFT_MODEL:-~/Projects/nemochonk-aurora/runtime-nocow/dflash2-nemochonk/model-dflash-q8_0.gguf}"
 extra_args=()
-if [[ ${1:-} == serve && ${STRATA_DFLASH:-1} != 0 && -r "$DRAFT_MODEL" ]]; then
-    has_draft=0
-    for a in "$@"; do case "$a" in --draft-model|--draft-model=*) has_draft=1;; esac; done
-    if (( ! has_draft )); then extra_args+=(--draft-model "$DRAFT_MODEL"); fi
+has_draft=0
+has_mtp=0
+has_spec=0
+has_spec_max=0
+for a in "$@"; do
+    case "$a" in
+        --draft-model|--draft-model=*) has_draft=1;;
+        --mtp|--mtp=*|--mtp-model|--mtp-model=*) has_mtp=1;;
+        --spec-type|--spec-type=*) has_spec=1;;
+        --spec-draft-n-max|--spec-draft-n-max=*) has_spec_max=1;;
+    esac
+done
+if [[ ${1:-} == generate || ${1:-} == serve ]] && [[ ${STRATA_DFLASH:-1} != 0 ]]; then
+    if (( ! has_draft && ! has_mtp )) && [[ -r "$DRAFT_MODEL" ]]; then
+        extra_args+=(--draft-model "$DRAFT_MODEL")
+        has_draft=1
+    fi
+    if (( has_draft )) && [[ ${STRATA_NEMO_SUFFIX:-1} != 0 ]] && (( ! has_spec )); then
+        extra_args+=(--spec-type suffix)
+        if (( ! has_spec_max )); then
+            extra_args+=(--spec-draft-n-max "${STRATA_NEMO_SUFFIX_MAX:-3}")
+        fi
+    fi
 fi
 # Inject the default model unless the caller passed one.
 has_model=0

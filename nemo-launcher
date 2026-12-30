@@ -59,6 +59,8 @@ DEFAULT_CFG: dict[str, Any] = {
     "dflash_mask_rms": 0.00003, # repair the Q3 mask embedding underflow (draft only)
     "dflash_q_mode": "minp",   # minp | softmax | argmax (sampled proposal q)
     "dflash_q_scale": 1.0,     # proposal q calibration scale
+    "suffix": True,            # context suffix drafting alongside DFlash2 (optimal)
+    "suffix_draft_max": 3,     # cap 3 keeps nt <= 4 on the direct GPU verify path
     "fuse_verify": True,       # fused target verify path
     "read_lines": 256,         # default read_file page size
     "cache_slots": 4,
@@ -198,7 +200,7 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def build_cmd(cfg: dict[str, Any]) -> list[str]:
-    return [
+    cmd = [
         str(RUN_SCRIPT), "serve",
         "--gpu", "--backend", "vulkan",
         "--ctx", str(cfg["ctx"]),
@@ -208,6 +210,12 @@ def build_cmd(cfg: dict[str, Any]) -> list[str]:
         "--addr", str(cfg["addr"]),
         "--alias", str(cfg["alias"]),
     ]
+    if cfg.get("dflash", True):
+        if cfg.get("suffix", True):
+            cmd += ["--spec-type", "suffix", "--spec-draft-n-max", str(cfg.get("suffix_draft_max", 3))]
+        else:
+            cmd += ["--spec-type", "none"]
+    return cmd
 
 
 def start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
@@ -254,7 +262,8 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
         log_f.write(
             f"[{stamp}] launcher: starting chunk={cfg['chunk']} threads={cfg['threads']} ctx={cfg['ctx']} "
             f"pressure_wait={waited}s frac={cfg['gpu_fraction']} "
-            f"dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']}/adapt={int(cfg['dflash_adapt'])})\n"
+            f"dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']}/adapt={int(cfg['dflash_adapt'])})"
+            f" suffix={'on(cap=' + str(cfg.get('suffix_draft_max', 3)) + ')' if cfg.get('suffix', True) else 'off'}\n"
         )
         log_f.flush()
         global _child
@@ -609,9 +618,10 @@ def print_status(cfg: dict[str, Any]) -> int:
     else:
         st_lbl = "STOPPED"
     print(f"Status   : {st_lbl}  PID={pid or '-'}  URL={base_url(cfg)}/v1")
+    suffix_lbl = f"on(cap={cfg.get('suffix_draft_max', 3)})" if cfg.get('suffix', True) else "off"
     print(f"Settings : ctx={cfg['ctx']}  chunk={cfg['chunk']}  threads={cfg['threads']}  frac={cfg['gpu_fraction']}  "
           f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']})  "
-          f"adapt={'on' if cfg['dflash_adapt'] else 'off'}  mask_rms={cfg['dflash_mask_rms']}  q={cfg['dflash_q_mode']}/{cfg['dflash_q_scale']}  prio={cap}")
+          f"suffix={suffix_lbl}  adapt={'on' if cfg['dflash_adapt'] else 'off'}  mask_rms={cfg['dflash_mask_rms']}  q={cfg['dflash_q_mode']}/{cfg['dflash_q_scale']}  prio={cap}")
     if tail.residency:
         print(f"Weights  : {tail.residency}")
     if stats:
@@ -721,6 +731,16 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                     save_cfg(mon.cfg)
                     dirty_restart = True
                     mon.flash(f"DFlash quant -> {mon.cfg['dflash_quant']} (press r to restart)")
+                elif ch == ord("u"):
+                    choices = [0, 1, 3, 16]
+                    cur = mon.cfg.get("suffix_draft_max", 3) if mon.cfg.get("suffix", True) else 0
+                    nxt = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 3
+                    mon.cfg["suffix"] = nxt > 0
+                    if nxt > 0:
+                        mon.cfg["suffix_draft_max"] = nxt
+                    save_cfg(mon.cfg)
+                    dirty_restart = True
+                    mon.flash(f"suffix -> {'off' if nxt == 0 else f'cap {nxt}'} (press r to restart)")
                 elif ch == ord("t"):
                     choices = [4, 6, 7, 8]
                     cur = mon.cfg["threads"]
@@ -795,11 +815,12 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
 
             # ── Config & Sampling Strip ───────────────────────────────
             restart_mark = " *restart*" if dirty_restart else ""
+            suffix_lbl = f"ON(cap={mon.cfg.get('suffix_draft_max', 3)})" if mon.cfg.get('suffix', True) else "OFF"
             cfg_line = (
                 f" ctx={mon.cfg['ctx']//1000}k  chunk={mon.cfg['chunk']}  threads={mon.cfg['threads']}  "
                 f"frac={mon.cfg['gpu_fraction']}  dflash={'ON' if mon.cfg['dflash'] else 'OFF'}"
                 f"({mon.cfg['dflash_quant']}/B{mon.cfg['dflash_block']}/HR{mon.cfg['dflash_head_rows']//1024}k/H{mon.cfg['dflash_history']})  "
-                f"adapt={'ON' if mon.cfg['dflash_adapt'] else 'OFF'}  "
+                f"suffix={suffix_lbl}  adapt={'ON' if mon.cfg['dflash_adapt'] else 'OFF'}  "
                 f"cache={mon.cfg['cache_slots']}×{mon.cfg['cache_mb']}M  "
                 f"park={mon.cfg['park_slots']}×{mon.cfg['park_mb']}M+{mon.cfg.get('park_disk_gb', 16)}Gd  "
                 f"{sampling or 'T=1.0 top_p=1.0 min_p=0.005'}{restart_mark}"
@@ -960,6 +981,7 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                     " c : Cycle prefill --chunk (512 / 1024 / 1536 / 2048 / 3072 / 4096)",
                     " b : Cycle DFlash2 block size (2 / 3 / 4)",
                     " d : Cycle DFlash2 draft quant (q4 / q5 / q6 / q8)",
+                    " u : Cycle suffix draft cap (off / 1 / 3 / 16)",
                     " t : Cycle CPU --threads (4 / 6 / 7 / 8)",
                     " f : Cycle log filter (ALL / EVENTS / ERRORS)",
                     " v : Toggle STRATA_VERBOSE=1 (for debugging)",
@@ -989,6 +1011,8 @@ def main() -> int:
     p_start.add_argument("--block", type=int, choices=[2, 3, 4])
     p_start.add_argument("--quant", choices=["q4", "q5", "q6", "q8"])
     p_start.add_argument("--no-dflash", action="store_true")
+    p_start.add_argument("--no-suffix", action="store_true")
+    p_start.add_argument("--suffix-max", type=int, choices=range(1, 17))
     p_start.add_argument("--verbose", action="store_true")
 
     sub.add_parser("stop", help="Stop background server")
@@ -1010,6 +1034,10 @@ def main() -> int:
         if args.block: cfg["dflash_block"] = args.block
         if args.quant: cfg["dflash_quant"] = args.quant
         if args.no_dflash: cfg["dflash"] = False
+        if args.no_suffix: cfg["suffix"] = False
+        if args.suffix_max:
+            cfg["suffix"] = True
+            cfg["suffix_draft_max"] = args.suffix_max
         if args.verbose: cfg["verbose"] = True
         save_cfg(cfg)
         ok, msg = start_server(cfg)

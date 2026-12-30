@@ -106,7 +106,7 @@ def main():
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         cfg = dict(ns["DEFAULT_CFG"], addr=f"127.0.0.1:{port}", park_slots=1, verbose=True,
-                   dflash=not args.plain, dflash_head_rows=args.head)
+                   dflash=not args.plain, suffix=not args.plain, dflash_head_rows=args.head)
         print(ns["BIN_PATH"], cfg, flush=True)
         ok, msg = ns["start_server"](cfg)
         if not ok:

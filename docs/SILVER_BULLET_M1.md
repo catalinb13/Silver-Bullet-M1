@@ -10,9 +10,9 @@ The repository keeps three local branches:
 
 | Branch | Role | Head at session end |
 |---|---|---|
-| `main` | Silver Bullet M1 fork; all production wins land here | `1b9c90c` |
+| `main` | Silver Bullet M1 fork; all production wins land here | `6084e773` + DFlash+suffix default config |
 | `backup/main` | Previous local `main` before the fork branch became main | `ee77a7cc` |
-| `experiment` | Scratch branch for trials; only measured wins are ported to `main` | `1b9c90c` |
+| `experiment` | Scratch branch for trials; only measured wins are ported to `main` | `6084e773` |
 
 Workflow:
 
@@ -265,7 +265,7 @@ experts are resident at each moment.
     `serve::progress_tests::failed_prefill_keeps_the_count_it_really_read`
     (flaky in batch; passes alone unless otherwise noted).
 
-### 8. MTP drafter tuning vs optimized DFlash2 (experiment branch)
+### 8. MTP drafter tuning vs optimized DFlash2
 
 Measured on the 28/28-layer model (`--ctx 2048 --threads 8 -n 128`) with the
 common env from the DFlash/MTP head-to-head and no layer caps:
@@ -287,7 +287,7 @@ What profiling found in MTP (`STRATA_NEMO_MTP_TRACE=1`):
   sampled/greedy under swap-counter churn (`swap I/O ... above per-check
   threshold`), wasting a draft and shrinking accepted drafts.
 
-Changes kept on `experiment`:
+Changes now carried on `main` (originally developed on `experiment`):
 - **Deterministic chunked draft probability** (`par_chunks(4096)` with ordered
   reduction): parallel `exp`, reproducible min-p admission and greedy stream.
 - **MTP draft head vocabulary-row truncation**: default 65536 rows
@@ -313,7 +313,7 @@ Changes kept on `experiment`:
 Measured comparison (representative runs; host load alone caused ±5–10%
 run-to-run variation, so treat single runs as approximate):
 
-| Case | MTP before tuning (old flow, full head) | MTP tuned (`experiment`) | DFlash2 HR65536 |
+| Case | MTP before tuning (old flow, full head) | MTP tuned (`main`) | DFlash2 HR65536 |
 |---|---|---|---|
 | CODE greedy | 2992.5 ms (42.8 tok/s) | **2656–2750 ms (48.2–46.6 tok/s)** | 2676.1 ms (47.5 tok/s) |
 | CODE sampled | 2993.7 ms (42.8) | **2782.8 ms (46.0)** | 2842.2 ms (45.0) |
@@ -345,10 +345,11 @@ Remaining MTP gaps / next levers:
 - Adaptive plain fallback if MTP acceptance/low min-p skips make speculative
   decode slower than single-token decode on an unusual prompt.
 
-## 9. NemoChonk context suffix / n-gram decoding (experiment)
+## 9. NemoChonk context suffix / n-gram decoding
 
-Implemented `--spec-type` for NemoChonk (branch `experiment`, not ported to
-`main` yet):
+Implemented `--spec-type` for NemoChonk on `experiment` and ported it to
+`main` in `6084e773`; DFlash2 + suffix cap 3 is now the default configuration
+in `run-nemochonk-q3.sh` and `nemo-launcher` (see below):
 
 - `src/ngram.rs` `NgramDrafter` is now wired into NemoChonk. `suffix_decode`
   handles standalone context suffix/ngram drafting; `spec_decode` accepts a
@@ -399,8 +400,24 @@ Measured (COMMON env, `--ctx 2048 --threads 8 -n 128`, greedy unless noted):
 Tests: `forge test --lib nemochonk` 72/72; `ops` new filtered-accept parity
 test passes; `memory` reserve-width test extended and passes.
 
-Practical recommendation: use `--spec-type suffix --spec-draft-n-max 3`
-with DFlash2 for repetitive work; do not expect standalone default-width
+### Default DFlash2 + suffix configuration
+
+- `run-nemochonk-q3.sh` now auto-attaches DFlash2 and
+  `--spec-type suffix --spec-draft-n-max 3` for both `generate` and `serve`
+  when no draft/MTP/spec-type was supplied. Overrides: `STRATA_DFLASH=0`
+  disables DFlash2 and the default suffix attachment; `--spec-type none` or
+  `STRATA_NEMO_SUFFIX=0` disables suffix; `STRATA_NEMO_SUFFIX_MAX=N` changes
+  the auto cap.
+- `nemo-launcher` defaults `suffix=True` and `suffix_draft_max=3`, forwards
+  `--spec-type suffix --spec-draft-n-max 3` in `build_cmd` (or
+  `--spec-type none` when disabled), shows suffix state in status/TUI/logs,
+  and supports `--no-suffix`, `--suffix-max N`, and TUI key `u` cycling
+  off/1/3/16 (persisted in `launcher.json`; older configs inherit the new
+  defaults via `load_cfg`).
+- `tools/nemo_speed.py --plain` disables both DFlash2 and suffix.
+
+Practical recommendation: DFlash2 + `--spec-type suffix --spec-draft-n-max 3`
+is the default for repetitive work; do not expect standalone default-width
 suffix to beat plain decode because `nt > 4` leaves the direct verify path.
 
 ## Recommended production invocation

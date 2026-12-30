@@ -70,13 +70,31 @@ class Launcher(unittest.TestCase):
             finally:
                 child.kill()
 
-    def test_explicit_model_preserves_subcommand(self):
+    def run_script(self, args, extra_env=None):
         env = dict(os.environ, NEMO_BIN="/bin/echo", NEMO_DRAFT_MODEL="/dev/null", STRATA_DFLASH="1")
-        args = ["serve", "--model", "custom.gguf"]
-        output = subprocess.check_output(
+        env.pop("STRATA_NEMO_SUFFIX", None)
+        env.pop("STRATA_NEMO_SUFFIX_MAX", None)
+        env.update(extra_env or {})
+        return subprocess.check_output(
                 ["bash", "-c", 'taskset() { shift 2; "$@"; }; export -f taskset; exec "$@"',
-                 "wrapper", str(self.ns["RUN_SCRIPT"]), *args], env=env, text=True)
-        self.assertEqual(output.split(), ["serve", "--draft-model", "/dev/null", "--model", "custom.gguf"])
+                 "wrapper", str(self.ns["RUN_SCRIPT"]), *args], env=env, text=True).split()
+
+    def test_script_defaults_generate_and_serve_to_dflash_suffix(self):
+        for sub in ("serve", "generate"):
+            self.assertEqual(self.run_script([sub, "--model", "custom.gguf"]),
+                    [sub, "--draft-model", "/dev/null", "--spec-type", "suffix",
+                     "--spec-draft-n-max", "3", "--model", "custom.gguf"])
+
+    def test_script_suffix_overrides_and_disable(self):
+        self.assertEqual(self.run_script(["serve", "--model", "custom.gguf"], {"STRATA_NEMO_SUFFIX": "0"}),
+                ["serve", "--draft-model", "/dev/null", "--model", "custom.gguf"])
+        self.assertEqual(self.run_script(["serve", "--model", "custom.gguf"], {"STRATA_NEMO_SUFFIX_MAX": "1"}),
+                ["serve", "--draft-model", "/dev/null", "--spec-type", "suffix",
+                 "--spec-draft-n-max", "1", "--model", "custom.gguf"])
+        self.assertEqual(self.run_script(["serve", "--model", "custom.gguf", "--spec-type", "none"]),
+                ["serve", "--draft-model", "/dev/null", "--model", "custom.gguf", "--spec-type", "none"])
+        self.assertEqual(self.run_script(["serve", "--model", "custom.gguf", "--mtp-model", "mtp.gguf"]),
+                ["serve", "--model", "custom.gguf", "--mtp-model", "mtp.gguf"])
 
     def test_restart_requires_shutdown(self):
         self.ns.update(read_pid=lambda: 123, stop_server=lambda **kw: (False, "occupied"),
@@ -114,6 +132,15 @@ class Launcher(unittest.TestCase):
             self.assertEqual(env.get(key), value, key)
         off = self.ns["build_env"](dict(self.ns["DEFAULT_CFG"], dflash_adapt=False))
         self.assertEqual(off["STRATA_DFLASH_ADAPT"], "0")
+        cmd = self.ns["build_cmd"](self.ns["DEFAULT_CFG"])
+        self.assertEqual(cmd[cmd.index("--spec-type") + 1], "suffix")
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "3")
+        custom = self.ns["build_cmd"](dict(self.ns["DEFAULT_CFG"], suffix_draft_max=1))
+        self.assertEqual(custom[custom.index("--spec-draft-n-max") + 1], "1")
+        disabled = self.ns["build_cmd"](dict(self.ns["DEFAULT_CFG"], suffix=False))
+        self.assertEqual(disabled[disabled.index("--spec-type") + 1], "none")
+        plain = self.ns["build_cmd"](dict(self.ns["DEFAULT_CFG"], dflash=False))
+        self.assertNotIn("--spec-type", plain)
 
 
 if __name__ == "__main__":

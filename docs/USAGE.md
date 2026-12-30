@@ -411,6 +411,8 @@ flags work with the Qwen-family models only.
   `--spec-type` takes precedence over `--mtp-model` with a warning. Verification wider than four rows uses the grouped
   verify path; `--spec-draft-n-max 3` stays in the width-four direct verify path, reserves a smaller snapshot and
   measured fastest on repetitive prompts (see [SILVER_BULLET_M1.md](SILVER_BULLET_M1.md)).
+- `run-nemochonk-q3.sh` and `nemo-launcher` default to DFlash2 + suffix cap 3 for NemoChonk (`--spec-type none` or
+  `STRATA_NEMO_SUFFIX=0` disables suffix; `--no-dflash` / `STRATA_DFLASH=0` disables the drafter).
 - Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
   `--mtp-model` with a warning.
 
