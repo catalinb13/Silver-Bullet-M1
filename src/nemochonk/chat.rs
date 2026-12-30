@@ -327,11 +327,13 @@ fn copy_draft_suffix() {
 /// Speculative decode loop using NemoChonk's GPU DFlash2 drafter (`df`).
 /// Preserves exact lossless output: greedy argmax at `temp <= 0`, Leviathan residual rejection sampling at `temp > 0`.
 const HEAD_SHORT_CAP: usize = 16384;
+const HEAD_SHORT_PIN: usize = 4096;
 
-fn short_add(ids: &mut Vec<u32>, seen: &mut std::collections::HashSet<u32>, id: u32) {
+fn short_add(ids: &mut Vec<u32>, seen: &mut std::collections::HashSet<u32>, id: u32, pin: usize) {
     if !seen.insert(id) { return; }
     if ids.len() >= HEAD_SHORT_CAP {
-        for old in ids.drain(..2048) { seen.remove(&old); }
+        let start = pin.min(ids.len().saturating_sub(2048));
+        for old in ids.drain(start..start + 2048) { seen.remove(&old); }
     }
     ids.push(id);
 }
@@ -387,8 +389,8 @@ fn spec_decode(
             order.truncate(seed);
         }
         order.sort_unstable_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b)));
-        for id in order { short_add(&mut head_short, &mut head_seen, id); }
-        for &t in &m.toks { short_add(&mut head_short, &mut head_seen, t); }
+        for id in order { short_add(&mut head_short, &mut head_seen, id, 0); }
+        for &t in &m.toks { short_add(&mut head_short, &mut head_seen, t, HEAD_SHORT_PIN); }
     }
     let mut i = 0usize;
     let d_arc = dev::get().context("dflash: GPU device missing")?;
@@ -563,7 +565,7 @@ fn spec_decode(
             if let Some(rows) = filtered.as_deref() {
                 let mut ids: Vec<u32> = rows.iter().flat_map(|row| row.iter().map(|&(id, _)| id)).collect();
                 ids.sort_unstable();
-                for id in ids { short_add(&mut head_short, &mut head_seen, id); }
+                for id in ids { short_add(&mut head_short, &mut head_seen, id, HEAD_SHORT_PIN); }
                 for j in 0..k_eff {
                     let row = &rows[j];
                     let d_tok = draft[j];
@@ -586,7 +588,7 @@ fn spec_decode(
             } else if let Some(topk) = topk.as_deref() {
                 let mut ids: Vec<u32> = topk.iter().map(|&(id, _)| id).collect();
                 ids.sort_unstable();
-                for id in ids { short_add(&mut head_short, &mut head_seen, id); }
+                for id in ids { short_add(&mut head_short, &mut head_seen, id, HEAD_SHORT_PIN); }
                 for j in 0..k_eff {
                     let row = &topk[j * TOPK..(j + 1) * TOPK];
                     let d_tok = draft[j];
@@ -622,7 +624,7 @@ fn spec_decode(
                             if v >= cut { ids.push(id as u32); if ids.len() >= 256 { break; } }
                         }
                         ids.sort_unstable();
-                        for id in ids { short_add(&mut head_short, &mut head_seen, id); }
+                        for id in ids { short_add(&mut head_short, &mut head_seen, id, HEAD_SHORT_PIN); }
                     }
                 }
                 for j in 0..k_eff {
@@ -678,9 +680,9 @@ fn spec_decode(
         t_verify += t1.elapsed().as_secs_f64();
 
         if smp.temp > 0.0 {
-            short_add(&mut head_short, &mut head_seen, next);
-            short_add(&mut head_short, &mut head_seen, corr);
-            for &dt in &draft { short_add(&mut head_short, &mut head_seen, dt); }
+            short_add(&mut head_short, &mut head_seen, next, HEAD_SHORT_PIN);
+            short_add(&mut head_short, &mut head_seen, corr, HEAD_SHORT_PIN);
+            for &dt in &draft { short_add(&mut head_short, &mut head_seen, dt, HEAD_SHORT_PIN); }
         }
         let accepted = n_match + 1;
         let t2 = std::time::Instant::now();
@@ -1263,6 +1265,9 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                 (0, None, df.is_some())
             }
         } else {
+            if m.toks.len() >= 512 && side_backup.is_none() {
+                crate::say!("nemochonk cache: miss (diverged at token {lcp_live}/{}, new prompt {} tokens)", m.toks.len(), ids.len());
+            }
             pcache.slots.clear();
             pcache.last_logits = None;
             m.reset();
@@ -1874,5 +1879,20 @@ mod tests {
         let ids = tok.encode(&full).unwrap();
         let a = anchor_prefix_len(&msgs, &[], "high", &tok, &ids);
         assert!(a >= 128 && a < ids.len(), "expected anchor in [128, {}), got {a}", ids.len());
+    }
+
+    #[test]
+    fn short_add_preserves_pinned_top_tokens() {
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..HEAD_SHORT_CAP as u32 {
+            short_add(&mut ids, &mut seen, i, HEAD_SHORT_PIN);
+        }
+        // Adding beyond cap evicts starting after HEAD_SHORT_PIN, keeping top seeded ids intact.
+        short_add(&mut ids, &mut seen, HEAD_SHORT_CAP as u32 + 1, HEAD_SHORT_PIN);
+        assert!(seen.contains(&0));
+        assert!(seen.contains(&(HEAD_SHORT_PIN as u32 - 1)));
+        assert!(!seen.contains(&(HEAD_SHORT_PIN as u32)));
+        assert!(seen.contains(&(HEAD_SHORT_CAP as u32 + 1)));
     }
 }
