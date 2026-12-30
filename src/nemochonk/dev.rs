@@ -301,7 +301,7 @@ impl NemoDev {
     /// path ran, `Some(false)` when unsupported (caller falls back to `head_batch_dev`).
     pub fn head_batch_argmax_dev(&self, d: &Dev, xs_addr: u64, cur_buf: &Buf, out_w: &Mat, nt: usize, eps: f32,
                                  tile_pairs: &Buf, out_pairs: &Buf) -> Option<bool> {
-        if !resident(d, &[out_w]) || nt != 4 { return Some(false); }
+        if !resident(d, &[out_w]) || !matches!(nt, 2 | 4) { return Some(false); }
         let p = &d.parts[0];
         let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
         if !p.be.gemvn_argmax_supported(&ts[0], nt) { return Some(false); }

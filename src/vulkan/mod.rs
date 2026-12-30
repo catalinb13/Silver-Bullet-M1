@@ -44,6 +44,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("dflash2_conv", include_bytes!("spv/dflash2_conv.spv")),
     ("dflash2_conv_add", include_bytes!("spv/dflash2_conv_add.spv")),
     ("dflash_qknorm_rope", include_bytes!("spv/dflash_qknorm_rope.spv")),
+    ("dflash_qknorm_rope_f16kv", include_bytes!("spv/dflash_qknorm_rope_f16kv.spv")),
     ("dflash_attn", include_bytes!("spv/dflash_attn.spv")),
     ("dflash_fp8_qdq", include_bytes!("spv/dflash_fp8_qdq.spv")),
     ("rms_norm_f16", include_bytes!("spv/rms_norm_f16.spv")),
@@ -184,6 +185,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemvn_f32_m4", include_bytes!("spv/gemvn_f32_m4.spv")),
     ("gemvn_f32_m8", include_bytes!("spv/gemvn_f32_m8.spv")),
     ("gemvn_f32_l16_m4", include_bytes!("spv/gemvn_f32_l16_m4.spv")),
+    ("gemvn_f32_l16_m2", include_bytes!("spv/gemvn_f32_l16_m2.spv")),
     ("gemvn_bf16_l32_m4", include_bytes!("spv/gemvn_bf16_l32_m4.spv")),
     ("gemvn_bf16_l32_m2", include_bytes!("spv/gemvn_bf16_l32_m2.spv")),
     ("gemvn_q6k_m2_w256_soa", include_bytes!("spv/gemvn_q6k_m2_w256_soa.spv")),
@@ -229,6 +231,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("q5k_gather_copy", include_bytes!("spv/q5k_gather_copy.spv")),
 ("gemvn_q5k_f16_m4", include_bytes!("spv/gemvn_q5k_f16_m4.spv")),
 ("gemvn_q5k_f16_m4_argmax", include_bytes!("spv/gemvn_q5k_f16_m4_argmax.spv")),
+("gemvn_q5k_f16_sx_argmax", include_bytes!("spv/gemvn_q5k_f16_sx_argmax.spv")),
 ("argmax_tiles", include_bytes!("spv/argmax_tiles.spv")),
     ("nemo_wr", include_bytes!("spv/nemo_wr.spv")),
     ("moe_gemm_u4_iq3s_soa", include_bytes!("spv/moe_gemm_u4_iq3s_soa.spv")),
@@ -349,6 +352,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_write", include_bytes!("spv/nemo_write.spv")),
     ("nemo_write_batch", include_bytes!("spv/nemo_write_batch.spv")),
     ("nemo_route", include_bytes!("spv/nemo_route.spv")),
+    ("nemo_route_w128", include_bytes!("spv/nemo_route_w128.spv")),
     ("nemo_moe_sched", include_bytes!("spv/nemo_moe_sched.spv")),
     ("nemo_sched_cmds", include_bytes!("spv/nemo_sched_cmds.spv")),
     ("nemo_pair128", include_bytes!("spv/nemo_pair128.spv")),
@@ -377,6 +381,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_attn_rows", include_bytes!("spv/nemo_attn_rows.spv")),
     ("dflash_attn_rows", include_bytes!("spv/dflash_attn_rows.spv")),
     ("dflash_attn_sv", include_bytes!("spv/dflash_attn_sv.spv")),
+    ("dflash_attn_sv_f16kv", include_bytes!("spv/dflash_attn_sv_f16kv.spv")),
     ("nemo_attn_chunk", include_bytes!("spv/nemo_attn_chunk.spv")),
     ("nemo_attn_chunk_cm", include_bytes!("spv/nemo_attn_chunk_cm.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
@@ -604,6 +609,7 @@ struct Inner {
     /// STRATA_VK_STATS: print the driver's statistics (registers, ...) of each pipeline as it is created.
     stats: bool,
     no_robust: bool,
+    apple: bool,
     /// The one pipeline layout: a 128-byte push constant range (the Vulkan minimum), no descriptor sets.
     layout: vk::PipelineLayout,
     /// VK_EXT_external_memory_host on an integrated GPU: host pages imported into the device address space.
@@ -1070,7 +1076,8 @@ impl Vk {
             && !wave64 && limits.max_compute_work_group_invocations >= 1024
             && limits.max_compute_work_group_size[0] >= 1024 && smem_limit >= nemo_select_wide_smem;
         let nemo_score_tile = tune_flag("STRATA_VK_NEMO_SCORE_TILE", dev_props.vendor_id == 0x106b);
-        let inner = Inner { nemo_score_tile, nemo_wide, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
+        let apple = dev_props.vendor_id == 0x106b;
+        let inner = Inner { nemo_score_tile, nemo_wide, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, apple, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -2295,6 +2302,7 @@ impl Vk {
                 (Q5K, _) => ("gemvn_q5k_m8", 32),
                 // Few-row matrices (routers, ssm_alpha/beta) need more lanes per row than LPR=8
                 // gives, or the grid is only a couple of workgroups: 2 WGs for a 24x3072 BF16 gate.
+                (F32, 1..=2) if rows <= 2048 => ("gemvn_f32_l16_m2", 8),
                 (F32, 1..=4) if rows <= 2048 => ("gemvn_f32_l16_m4", 8),
                 (F32, 1..=4) => ("gemvn_f32_m4", 16),
                 (F32, _) => ("gemvn_f32_m8", 16),
@@ -2332,6 +2340,7 @@ fn q6k_m2_kernel(rows: usize, cols: usize, aligned: bool) -> (&'static str, usiz
         if cols <= 6144 {
             return ("gemvn_q6k_m2_t12_l8_sx", 32);
         }
+        return ("gemvn_q6k_m2_t16_l8_sx", 32);
     }
     if rows <= 4096 { ("gemvn_q6k_m2_w256_soa", 32) } else { ("gemvn_q6k_m2_soa", 16) }
 }
@@ -2944,6 +2953,7 @@ impl Backend for Vk {
         st.graphs.insert(key, c);
         self.0.enqueue_cb(&mut st, Some(c))
     }
+    fn prefer_no_graph(&self) -> bool { self.0.apple }
     fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
         let mut st = self.0.st();
         let Some(c) = st.graphs.remove(&key) else { return Ok(()) };
@@ -3026,9 +3036,9 @@ impl Backend for Vk {
         Ok(true)
     }
     fn gemvn_f16x(&self, w: &GpuTensor, x16: u64, y: u64, ys: usize, nt: usize) -> anyhow::Result<bool> {
-        if nt == 0 || nt > 4 || (!w.soa && !matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q5_0))
-            || !matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0)
-            || (matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0) && !w.cols.is_multiple_of(256))
+        if nt == 0 || nt > 4 || (!w.soa && !matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5K))
+            || !matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q5K)
+            || (matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q5K) && !w.cols.is_multiple_of(256))
             || (matches!(w.ty, GgmlType::Q4_0 | GgmlType::Q5_0) && (nt > 2 || !w.cols.is_multiple_of(32)))
             || (x16 & 7) != 0 || (y & 3) != 0 || (w.ptr & 15) != 0 || w.scale != 1.0 {
             return Ok(false);
@@ -3039,6 +3049,9 @@ impl Backend for Vk {
             (GgmlType::Q8_0, 1..=2) => ("gemvn_q8_f16_m2_soa", 16),
             (GgmlType::Q4_0, 1..=2) => q4_f16_m2_kernel(w.cols, self.0.wave64),
             (GgmlType::Q5_0, 1..=2) => ("gemvn_q5_0_f16_m2_soa", 16),
+            (GgmlType::Q5K, 1..=2) if w.cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q5K_M2_SX").is_none() => ("gemvn_q5k_f16_sx", 128),
+            (GgmlType::Q5K, 1..=2) => ("gemvn_q5k_f16_m2", 16),
+            (GgmlType::Q5K, _) => ("gemvn_q5k_f16_m4", 16),
             _ => return Ok(false),
         };
         self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1],
@@ -3124,18 +3137,21 @@ impl Backend for Vk {
         self.gemvn(w, x, x_stride, y, y_stride, nt)
     }
     fn gemvn_argmax_supported(&self, w: &GpuTensor, nt: usize) -> bool {
-        nt == 4 && w.ty == GgmlType::Q5K && !w.soa && w.rows > 0 && w.cols.is_multiple_of(256)
+        (nt == 4 || (nt == 2 && w.cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q5K_M2_SX").is_none()))
+            && w.ty == GgmlType::Q5K && !w.soa && w.rows > 0 && w.cols.is_multiple_of(256)
             && (w.ptr & 15) == 0 && self.fast_float_gemv(w.ty)
             && std::env::var_os("STRATA_VK_NO_HEAD_ARGMAX").is_none()
     }
     fn gemvn_argmax(&self, w: &GpuTensor, x: u64, x_stride: usize, tile_pairs: u64, out: u64, nt: usize) -> anyhow::Result<bool> {
         if !self.gemvn_argmax_supported(w, nt) || x_stride != w.cols || (x & 15) != 0 { return Ok(false); }
-        if nt * w.cols * 2 > (1 << 20) { return Ok(false); }
+        let pad_nt = if nt == 2 { 2 } else { 4 };
+        if pad_nt * w.cols * 2 > (1 << 20) { return Ok(false); }
         let x16 = self.x16_scratch();
-        self.run("f32_to_f16", &[], [(w.cols / 2).div_ceil(256), 4, 1],
-                 &[&x, &x16, &(w.cols as u32), &(x_stride as u32), &(nt as u32), &4u32])?;
-        let tiles = w.rows.div_ceil(16);
-        self.run("gemvn_q5k_f16_m4_argmax", &[], [tiles, 1, 1],
+        self.run("f32_to_f16", &[], [(w.cols / 2).div_ceil(256), pad_nt, 1],
+                 &[&x, &x16, &(w.cols as u32), &(x_stride as u32), &(nt as u32), &(pad_nt as u32)])?;
+        let (kname, rpw) = if nt == 2 { ("gemvn_q5k_f16_sx_argmax", 128) } else { ("gemvn_q5k_f16_m4_argmax", 16) };
+        let tiles = w.rows.div_ceil(rpw);
+        self.run(kname, &[], [tiles, 1, 1],
                  &[&w.ptr, &x16, &tile_pairs, &(w.rows as u32), &(w.cols as u32), &(w.cols as u32), &(w.rows as u32), &(nt as u32), &w.scale, &tile_pairs])?;
         self.run("argmax_tiles", &[], [nt, 1, 1],
                  &[&tile_pairs, &out, &(tiles as u32), &(w.rows as u32)])?;
@@ -4177,6 +4193,28 @@ impl Backend for Vk {
         self.run("dflash_qknorm_rope", &[], [gx, b_len, 1], &[&q, &k, &v, &qn, &kn, &kc, &vc,
                  &(nh as u32), &(nkv as u32), &(hd as u32), &(pos0 as u32), &(do_rope as u32), &eps, &theta, &(ring as u32)])
     }
+    fn dflash_qknorm_rope_ex(&self, q: u64, k: u64, v: u64, qn: u64, kn: u64, kc: u64, vc: u64,
+                             nh: usize, nkv: usize, hd: usize, pos0: usize, b_len: usize, do_rope: bool,
+                             eps: f32, theta: f32, ring: usize, f16_kv: bool) -> anyhow::Result<bool> {
+        let gx = if q != 0 { nh + nkv } else { nkv };
+        let kname = if f16_kv { "dflash_qknorm_rope_f16kv" } else { "dflash_qknorm_rope" };
+        self.run(kname, &[], [gx, b_len, 1], &[&q, &k, &v, &qn, &kn, &kc, &vc,
+                 &(nh as u32), &(nkv as u32), &(hd as u32), &(pos0 as u32), &(do_rope as u32), &eps, &theta, &(ring as u32)])?;
+        Ok(true)
+    }
+    fn dflash_attn_sv_ex(&self, q: u64, kc: u64, vc: u64, o: u64, o16: u64, nh: usize, nkv: usize, hd: usize,
+                         start: usize, b_len: usize, win: usize, swa: bool, scale: f32,
+                         f16_kv: bool) -> anyhow::Result<bool> {
+        if hd != 128 || (q & 15) != 0 || (kc & 15) != 0 || (vc & 15) != 0 || (o & 15) != 0 || (o16 & 3) != 0
+            || std::env::var_os("STRATA_VK_NO_DFLASH_ATTN_SV").is_some()
+        {
+            return Ok(false);
+        }
+        let kname = if f16_kv { "dflash_attn_sv_f16kv" } else { "dflash_attn_sv" };
+        self.run(kname, &[], [nh, b_len, 1], &[&q, &kc, &vc, &o,
+                 &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(b_len as u32), &(win as u32), &(swa as u32), &scale, &o16])?;
+        Ok(true)
+    }
     fn dflash_attn(&self, q: u64, kc: u64, vc: u64, o: u64, nh: usize, nkv: usize, hd: usize,
                    start: usize, b_len: usize, win: usize, swa: bool, scale: f32) -> anyhow::Result<()> {
         self.run("dflash_attn", &[], [nh, b_len, 1], &[&q, &kc, &vc, &o,
@@ -4335,6 +4373,9 @@ impl Backend for Vk {
     }
     fn nemo_route(&self, p: u64, bias: u64, ids: u64, wts: u64, inv: u64, n: usize, k: usize, norm: bool, scale: f32, t: usize) -> anyhow::Result<()> {
         ensure!(n <= 512 && k <= 32, "nemo_route: {n} experts, top {k}");
+        if n <= 512 && k <= 32 && std::env::var_os("STRATA_NEMO_OLD_ROUTE").is_none() {
+            return self.run("nemo_route_w128", &[], [t, 1, 1], &[&p, &bias, &ids, &wts, &inv, &(n as u32), &(k as u32), &(norm as u32), &scale]);
+        }
         self.run("nemo_route", topk_spec(n), [t, 1, 1], &[&p, &bias, &ids, &wts, &inv, &(n as u32), &(k as u32), &(norm as u32), &scale])
     }
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {

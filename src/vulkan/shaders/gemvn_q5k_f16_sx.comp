@@ -19,10 +19,18 @@ layout(local_size_x = FAST_WG) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
-layout(push_constant) uniform P { uint64_t w; H4 x; F32 y; uint rows; uint cols; uint xs; uint ys; uint nt; float sc; } p;
+layout(push_constant) uniform P { uint64_t w; H4 x; F32 y; uint rows; uint cols; uint xs; uint ys; uint nt; float sc;
+#ifdef ARGMAX
+    I32 o;
+#endif
+} p;
 
 shared f16vec4 s_x[MAX_M * 768];
 shared float s_sm[MAX_M * 192];
+#ifdef ARGMAX
+shared float s_wv[MAX_M][8];
+shared int s_wi[MAX_M][8];
+#endif
 
 f16vec4 q5_m16(uint m) {
     f16vec2 a = unpackFloat2x16((m & 0x00FF00FFu) | 0x64006400u);
@@ -76,7 +84,9 @@ void main() {
 
     const uint RPW = FAST_WG / uint(LPR);
     uint row = gl_WorkGroupID.x * RPW + (tid / uint(LPR));
+#ifndef ARGMAX
     if (row >= p.rows) return;
+#endif
     uint l = tid & (uint(LPR) - 1u);
     uint h16 = l & 1u;
     uint b0 = l >> 1u;
@@ -85,6 +95,9 @@ void main() {
 
     float acc[MAX_M];
     [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) acc[m] = 0.0;
+#ifdef ARGMAX
+    if (row < p.rows) {
+#endif
     for (uint i = b0; i < nb; i += bstep) {
         uint64_t b = rbase + uint64_t(i) * 176ul;
         uvec4 hdr = U4R(b).v[0];
@@ -121,10 +134,45 @@ void main() {
         [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++)
             acc[m] = fma(dm.x, smax[m], fma(-dm.y, smin[m], acc[m]));
     }
+#ifdef ARGMAX
+    }
+    uint warp = tid >> 5u, lane = tid & 31u;
+    [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
+        float v = acc[m];
+        if (uint(LPR) >= 4u) v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        float sv = v * p.sc;
+        bool ok = (l == 0u) && (row < p.rows) && (m < p.nt) && !isnan(sv);
+        float bv = ok ? sv : uintBitsToFloat(0xff800000u);
+        int bi = ok ? int(row) : 0x7fffffff;
+        [[unroll]] for (uint o = 16u; o > 0u; o >>= 1u) {
+            float ov = subgroupShuffleXor(bv, o);
+            int oi = subgroupShuffleXor(bi, o);
+            if (oi != 0x7fffffff && (bi == 0x7fffffff || ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
+        }
+        if (lane == 0u) { s_wv[m][warp] = bv; s_wi[m][warp] = bi; }
+    }
+    barrier();
+    if (tid < uint(MAX_M)) {
+        uint m = tid;
+        float bv = uintBitsToFloat(0xff800000u);
+        int bi = 0x7fffffff;
+        [[unroll]] for (uint w = 0u; w < 8u; w++) {
+            float v = s_wv[m][w];
+            int i = s_wi[m][w];
+            if (i != 0x7fffffff && (bi == 0x7fffffff || v > bv || (v == bv && i < bi))) { bv = v; bi = i; }
+        }
+        uint tiles = (p.rows + RPW - 1u) / RPW;
+        uint dst = m * tiles + gl_WorkGroupID.x;
+        p.o.v[2u * dst] = bi == 0x7fffffff ? int(0xff800000u) : floatBitsToInt(bv);
+        p.o.v[2u * dst + 1u] = bi;
+    }
+#else
     [[unroll]] for (uint m = 0u; m < uint(MAX_M); m++) {
         float v = acc[m];
         if (uint(LPR) >= 4u) v += subgroupShuffleXor(v, 2u);
         v += subgroupShuffleXor(v, 1u);
         if (l == 0u && m < p.nt) p.y.v[m * p.ys + row] = v * p.sc;
     }
+#endif
 }

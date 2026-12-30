@@ -317,6 +317,9 @@ pub trait Backend: Send {
     /// Run the ops `f` queues as the graph recorded under `key`, recording it on first use. `f` runs only when
     /// recording, so its ops must read per-call values from device memory.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>;
+    /// Whether callers should prefer eager single-command-buffer recording over pre-recorded `SIMULTANEOUS_USE` graphs
+    /// (measured faster on Apple M1 Max / Mesa Honeykrisp).
+    fn prefer_no_graph(&self) -> bool { false }
     /// Free the graph recorded under `key`, if there is one. For a caller whose keys change as it runs (a graph holds
     /// device memory, and CUDA stops recording at a fixed number of them).
     fn graph_drop(&self, _key: u64) -> anyhow::Result<()> { Ok(()) }
@@ -1163,6 +1166,18 @@ pub trait Backend: Send {
     fn dflash_qknorm_rope(&self, _q: u64, _k: u64, _v: u64, _qn: u64, _kn: u64, _kc: u64, _vc: u64,
                           _nh: usize, _nkv: usize, _hd: usize, _pos0: usize, _b_len: usize, _do_rope: bool, _eps: f32, _theta: f32, _ring: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: dflash_qknorm_rope not implemented", self.name())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn dflash_qknorm_rope_ex(&self, _q: u64, _k: u64, _v: u64, _qn: u64, _kn: u64, _kc: u64, _vc: u64,
+                             _nh: usize, _nkv: usize, _hd: usize, _pos0: usize, _b_len: usize, _do_rope: bool,
+                             _eps: f32, _theta: f32, _ring: usize, _f16_kv: bool) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn dflash_attn_sv_ex(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _o16: u64, _nh: usize, _nkv: usize, _hd: usize,
+                         _start: usize, _b_len: usize, _win: usize, _swa: bool, _scale: f32,
+                         _f16_kv: bool) -> anyhow::Result<bool> {
+        Ok(false)
     }
     /// DFlash2 bidirectional GQA sliding-window attention over `[lo..start+b_len)`.
     #[allow(clippy::too_many_arguments)]

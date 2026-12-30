@@ -20,19 +20,26 @@ layout(push_constant) uniform P { uint64_t w; V4 x; F32 y; uint rows; uint cols;
 
 #if USE_F16X
 shared f16vec4 s_x[768];
-#define DOT_TERM(XO, K, M0, M1) { a0 += float(dot(s_x[(XO) + (K)], f16vec4(unpack8(M0)))); a1 += float(dot(s_x[(XO) + 8u + (K)], f16vec4(unpack8(M1)))); }
+f16vec4 q5_m16(uint m) {
+    f16vec2 a = unpackFloat2x16((m & 0x00FF00FFu) | 0x64006400u);
+    f16vec2 b = unpackFloat2x16(((m >> 8u) & 0x00FF00FFu) | 0x64006400u);
+    return f16vec4(a.x, b.x, a.y, b.y) - float16_t(1024.0);
+}
+#define DO_PAIR(QS, SHIFT, XOFF, SMOFF, SCW) { \
+    f16vec4 a0 = f16vec4(0.0), a1 = f16vec4(0.0); \
+    uint qa[4] = uint[4](QS.x, QS.y, QS.z, QS.w); \
+    [[unroll]] for (uint k = 0u; k < 4u; k++) { \
+        uint q0 = qa[k], h = qha[k] >> (SHIFT); \
+        a0 = fma(s_x[(XOFF) + k], q5_m16((q0 & 0x0F0F0F0Fu) | ((h & 0x01010101u) << 4u)), a0); \
+        a1 = fma(s_x[(XOFF) + 8u + k], q5_m16(((q0 >> 4u) & 0x0F0F0F0Fu) | ((h & 0x02020202u) << 3u)), a1); \
+    } \
+    float t0 = (float(a0.x) + float(a0.y)) + (float(a0.z) + float(a0.w)); \
+    float t1 = (float(a1.x) + float(a1.y)) + (float(a1.z) + float(a1.w)); \
+    smax = fma(t0, (SCW).x, fma(t1, (SCW).y, smax)); \
+    smin = fma(s_sm[(SMOFF)], (SCW).z, fma(s_sm[(SMOFF) + 2u], (SCW).w, smin)); \
+}
 #else
 shared vec4 s_x[768];
-#define DOT_TERM(XO, K, M0, M1) { a0 += dot(s_x[(XO) + (K)], vec4(unpack8(M0))); a1 += dot(s_x[(XO) + 8u + (K)], vec4(unpack8(M1))); }
-#endif
-shared float s_sm[192];
-
-float finish_val(float s) {
-    s *= p.sc;
-    if (p.lim > 0.0) { s = max(0.0, p.lim * tanh(s / p.lim)); s *= s; }
-    return s;
-}
-
 #define DO_PAIR(QS, SHIFT, XOFF, SMOFF, SCW) { \
     float a0 = 0.0, a1 = 0.0; \
     uint qa[4] = uint[4](QS.x, QS.y, QS.z, QS.w); \
@@ -40,10 +47,19 @@ float finish_val(float s) {
         uint q0 = qa[k], h = qha[k] >> (SHIFT); \
         uint m0 = (q0 & 0x0F0F0F0Fu) | ((h & 0x01010101u) << 4u); \
         uint m1 = ((q0 >> 4u) & 0x0F0F0F0Fu) | ((h & 0x02020202u) << 3u); \
-        DOT_TERM(XOFF, k, m0, m1) \
+        a0 += dot(s_x[(XOFF) + k], vec4(unpack8(m0))); \
+        a1 += dot(s_x[(XOFF) + 8u + k], vec4(unpack8(m1))); \
     } \
     smax += a0 * (SCW).x + a1 * (SCW).y; \
     smin += s_sm[(SMOFF)] * (SCW).z + s_sm[(SMOFF) + 2u] * (SCW).w; \
+}
+#endif
+shared float s_sm[192];
+
+float finish_val(float s) {
+    s *= p.sc;
+    if (p.lim > 0.0) { s = max(0.0, p.lim * tanh(s / p.lim)); s *= s; }
+    return s;
 }
 
 void main() {

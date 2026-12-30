@@ -11,6 +11,7 @@
 layout(local_size_x = FAST_WG) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U2R { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer V4W { vec4 v[]; };
 layout(push_constant) uniform P {
     F32 q; F32 kc; F32 vc; F32 o;
@@ -37,8 +38,13 @@ void main() {
     uint first = p.swa != 0u && end > p.win ? end - p.win : 0u;
 
     V4 qv = V4(uint64_t(p.q));
+#ifdef F16_KV
+    U2R kv = U2R(uint64_t(p.kc));
+    U2R vv = U2R(uint64_t(p.vc));
+#else
     V4 kv = V4(uint64_t(p.kc));
     V4 vv = V4(uint64_t(p.vc));
+#endif
     vec4 q4 = qv.v[qa4 + lane];
     float log2e_scale = p.scale * 1.4426950408889634;
 
@@ -48,9 +54,17 @@ void main() {
 
     for (uint pos = first + warp; pos < end; pos += NW) {
         uint idx = pos * stride4 + base4 + lane;
+#ifdef F16_KV
+        uvec2 k2 = kv.v[idx];
+        vec4 k4 = vec4(unpackFloat2x16(k2.x), unpackFloat2x16(k2.y));
+        float s = warp_sum(dot(q4, k4)) * log2e_scale;
+        uvec2 v2 = vv.v[idx];
+        vec4 v4 = vec4(unpackFloat2x16(v2.x), unpackFloat2x16(v2.y));
+#else
         vec4 k4 = kv.v[idx];
         float s = warp_sum(dot(q4, k4)) * log2e_scale;
         vec4 v4 = vv.v[idx];
+#endif
         float next_m = max(m, s);
         float a = exp2(m - next_m);
         float pr = exp2(s - next_m);

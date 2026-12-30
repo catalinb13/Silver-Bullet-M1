@@ -2139,8 +2139,11 @@ impl<'a> NemoModel<'a> {
             if stages { lock().parts[0].be.profile_mark(label).expect("verify timestamp"); }
         };
         mark("");
+        let prefer_no_graph = lock().parts[0].be.prefer_no_graph()
+            && std::env::var_os("STRATA_NEMO_VERIFY_GRAPH").is_none();
         let graph_env_ok = !stages && snap.is_some() && dev_moe && direct_moe && reuse_scratch.is_some()
             && !self.dumping()
+            && !prefer_no_graph
             && std::env::var_os("STRATA_NEMO_NO_VERIFY_GRAPH").is_none()
             && std::env::var_os("STRATA_NEMO_VERIFY_REPLAY").is_none()
             && !dev::route_diag_enabled();

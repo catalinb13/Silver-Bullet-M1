@@ -194,6 +194,7 @@ done
 # Few-row F32/BF16 m4 GEMVs (routers, ssm_alpha/beta): one workgroup per row or two needs more lanes per
 # row than the default LPR=8, which leaves a 512x3072 router at 32 WGs / 152 GB/s and a 24x3072 gate at 2 WGs.
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=0 -DFAST_WG=128 -DLPR=16 -DMAX_M=4 -o "$out/gemvn_f32_l16_m4.spv" gemvn_f_soa.comp
+"$glslc" --target-env=vulkan1.3 -O -DFAST_T=0 -DFAST_WG=128 -DLPR=16 -DMAX_M=2 -o "$out/gemvn_f32_l16_m2.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=32 -DMAX_M=4 -o "$out/gemvn_bf16_l32_m4.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=30 -DFAST_WG=128 -DLPR=32 -DMAX_M=2 -o "$out/gemvn_bf16_l32_m2.spv" gemvn_f_soa.comp
 "$glslc" --target-env=vulkan1.3 -O -DFAST_T=14 -DFAST_WG=256 -DLPR=8 -DMAX_M=2 -o "$out/gemvn_q6k_m2_w256_soa.spv" gemvn_f_soa.comp
@@ -212,6 +213,9 @@ done
 "$glslc" --target-env=vulkan1.3 -O -o "$out/q5k_head_rows.spv" q5k_head_rows.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=4 -o "$out/gemvn_q5k_f16_m4.spv" gemvn_f_q5k_u4.comp
 "$glslc" --target-env=vulkan1.3 -O -DF16_X=1 -DARGMAX=1 -DFAST_WG=64 -DLPR=4 -DMAX_M=4 -o "$out/gemvn_q5k_f16_m4_argmax.spv" gemvn_f_q5k_u4.comp
+"$glslc" --target-env=vulkan1.3 -O -DARGMAX=1 -o "$out/gemvn_q5k_f16_sx_argmax.spv" gemvn_q5k_f16_sx.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16_KV=1 -o "$out/dflash_qknorm_rope_f16kv.spv" dflash_qknorm_rope.comp
+"$glslc" --target-env=vulkan1.3 -O -DF16_KV=1 -o "$out/dflash_attn_sv_f16kv.spv" dflash_attn_sv.comp
 # NemoChonk GDN scan with per-token state snapshots for speculative verify rollback.
 "$glslc" --target-env=vulkan1.3 -O -DSNAP_STATE=1 -o "$out/nemo_gdp_scan_snap.spv" nemo_gdp_scan.comp
 "$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_gdp_scan_fused.spv" nemo_gdp_scan_fused.comp

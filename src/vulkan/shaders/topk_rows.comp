@@ -56,6 +56,40 @@ void main() {
             ci[q] = p.part.v[2 * (base + q) + 1];
         }
         barrier();
+        if (k == 1u) {
+            float b = uintBitsToFloat(0xff800000u);
+            int bi = n;
+            for (uint q = t; q < m_tot; q += 256u) take(b, bi, cv[q], ci[q], n);
+            reduce_wg(b, bi, n);
+            if (w == 0u && lane == 0u) {
+                p.o.v[2u * r] = bi < n ? floatBitsToInt(b) : int(0xff800000u);
+                p.o.v[2u * r + 1u] = bi;
+            }
+            return;
+        }
+        if ((m_tot & (m_tot - 1u)) == 0u && m_tot <= 1024u) {
+            for (uint size = 2u; size <= m_tot; size <<= 1u) {
+                for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+                    for (uint q = t; q < (m_tot >> 1u); q += 256u) {
+                        uint pos = (q & (stride - 1u)) + ((q & ~(stride - 1u)) << 1u);
+                        uint ixj = pos + stride;
+                        bool asc = (pos & size) != 0u;
+                        float a = cv[pos]; int ia = ci[pos];
+                        float b = cv[ixj]; int ib = ci[ixj];
+                        bool sw = asc ? is_better(a, ia, b, ib, n) : is_better(b, ib, a, ia, n);
+                        if (sw) { cv[pos] = b; ci[pos] = ib; cv[ixj] = a; ci[ixj] = ia; }
+                    }
+                    barrier();
+                }
+            }
+            if (t < k) {
+                uint idx = r * k + t;
+                int bi = ci[t];
+                p.o.v[2u * idx] = bi < n ? floatBitsToInt(cv[t]) : int(0xff800000u);
+                p.o.v[2u * idx + 1u] = bi;
+            }
+            return;
+        }
         for (uint j = 0; j < k; ++j) {
             float b = uintBitsToFloat(0xff800000u);
             int bi = n;

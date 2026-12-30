@@ -1,12 +1,28 @@
 #version 460
+#ifdef F16_KV
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 layout(local_size_x = 128) in;
 #include "common.glsl"
 // Per-head RMSNorm + optional NeoX RoPE for DFlash2, writing K/V straight into the draft cache.
 // Grid: [n_head_q + n_head_kv, b_len, 1] (when q == 0, grid [n_head_kv, b_len, 1] commits K/V only).
 layout(push_constant) uniform P {
-    F32 q; F32 k; F32 v; F32 qn; F32 kn; F32 kc; F32 vc;
+    F32 q; F32 k; F32 v; F32 qn; F32 kn;
+#ifdef F16_KV
+    U16 kc; U16 vc;
+#else
+    F32 kc; F32 vc;
+#endif
     uint nh; uint nkv; uint hd; uint pos0; uint do_rope; float eps; float theta; uint ring;
 } p;
+#ifdef F16_KV
+void st_kv(U16 b, uint i, float v) {
+    b.v[i] = uint16_t(packFloat2x16(f16vec2(clamp(v, -65504.0, 65504.0), 0.0)));
+}
+#else
+void st_kv(F32 b, uint i, float v) { b.v[i] = v; }
+#endif
 shared float red[4];
 void main() {
     uint h = gl_WorkGroupID.x;
@@ -41,15 +57,22 @@ void main() {
             float r1 = a * sn + b * cs;
             if (is_q) { src.v[sbase + i] = r0; src.v[sbase + i + half_] = r1; }
             else {
-                p.kc.v[mirror + dbase + i] = p.kc.v[dbase + i] = r0; p.kc.v[mirror + dbase + i + half_] = p.kc.v[dbase + i + half_] = r1;
-                p.vc.v[mirror + dbase + i] = p.vc.v[dbase + i] = p.v.v[sbase + i]; p.vc.v[mirror + dbase + i + half_] = p.vc.v[dbase + i + half_] = p.v.v[sbase + i + half_];
+                st_kv(p.kc, dbase + i, r0); st_kv(p.kc, mirror + dbase + i, r0);
+                st_kv(p.kc, dbase + i + half_, r1); st_kv(p.kc, mirror + dbase + i + half_, r1);
+                float v0 = p.v.v[sbase + i], v1 = p.v.v[sbase + i + half_];
+                st_kv(p.vc, dbase + i, v0); st_kv(p.vc, mirror + dbase + i, v0);
+                st_kv(p.vc, dbase + i + half_, v1); st_kv(p.vc, mirror + dbase + i + half_, v1);
             }
         }
     } else {
         for (uint i = tid; i < hd; i += 128u) {
             float r = src.v[sbase + i] * sc * wn.v[i];
             if (is_q) src.v[sbase + i] = r;
-            else { p.kc.v[mirror + dbase + i] = p.kc.v[dbase + i] = r; p.vc.v[mirror + dbase + i] = p.vc.v[dbase + i] = p.v.v[sbase + i]; }
+            else {
+                st_kv(p.kc, dbase + i, r); st_kv(p.kc, mirror + dbase + i, r);
+                float v0 = p.v.v[sbase + i];
+                st_kv(p.vc, dbase + i, v0); st_kv(p.vc, mirror + dbase + i, v0);
+            }
         }
     }
 }

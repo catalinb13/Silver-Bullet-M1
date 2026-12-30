@@ -1382,14 +1382,14 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                 let mut q = rand(b_len * nh * hd, &mut s, 1.0);
                 let mut k = rand(b_len * nkv * hd, &mut s, 1.0);
                 let v = rand(b_len * nkv * hd, &mut s, 1.0);
-                let kcb = g.zeros::<f32>((start + b_len) * nkv * hd).unwrap();
-                let vcb = g.zeros::<f32>((start + b_len) * nkv * hd).unwrap();
+                let kcb = g.zeros::<f32>(2 * (start + b_len) * nkv * hd).unwrap();
+                let vcb = g.zeros::<f32>(2 * (start + b_len) * nkv * hd).unwrap();
                 g.put(&ctx_k, &kcb, 0).unwrap();
                 g.put(&ctx_v, &vcb, 0).unwrap();
                 let (qb, kb, vb) = (common::up(g, &q), common::up(g, &k), common::up(g, &v));
                 let ob = g.zeros::<f32>(b_len * nh * hd).unwrap();
                 g.dflash_qknorm_rope(qb.addr(), kb.addr(), vb.addr(), qnb.addr(), knb.addr(), kcb.addr(), vcb.addr(),
-                                     nh, nkv, hd, start, b_len, do_rope, eps, theta).unwrap();
+                                     nh, nkv, hd, start, b_len, do_rope, eps, theta, start + b_len).unwrap();
                 let scale = 1.0 / (hd as f32).sqrt();
                 g.dflash_attn(qb.addr(), kcb.addr(), vcb.addr(), ob.addr(), nh, nkv, hd, start, b_len, win, swa, scale).unwrap();
                 let got_q: Vec<f32> = common::down(g, &qb);
@@ -1416,17 +1416,18 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                 assert!(rel(&got_q, &q) < 1e-5, "dflash q norm/rope do_rope={do_rope} rel err {:e}", rel(&got_q, &q));
                 let mut full_k = ctx_k.clone(); full_k.extend_from_slice(&k);
                 let mut full_v = ctx_v.clone(); full_v.extend_from_slice(&v);
-                assert!(rel(&got_k, &full_k) < 1e-5, "dflash k norm/rope do_rope={do_rope} rel err {:e}", rel(&got_k, &full_k));
+                assert!(rel(&got_k[..full_k.len()], &full_k) < 1e-5, "dflash k norm/rope do_rope={do_rope} rel err {:e}", rel(&got_k[..full_k.len()], &full_k));
                 let mut want_o = vec![0f32; b_len * nh * hd];
                 let kv_dim = nkv * hd;
                 for t in 0..b_len {
                     let lo = if swa { (start + t + 1).saturating_sub(win) } else { 0 };
+                    let hi = if swa { start + t + 1 } else { start + b_len };
                     for qh in 0..nh {
                         let kh = qh / (nh / nkv);
                         let qv = &q[(t * nh + qh) * hd..(t * nh + qh + 1) * hd];
                         let mut sc = vec![];
                         let mut mx = f32::NEG_INFINITY;
-                        for pos in lo..start + b_len {
+                        for pos in lo..hi {
                             let kv = &full_k[pos * kv_dim + kh * hd..pos * kv_dim + (kh + 1) * hd];
                             let d: f32 = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
                             mx = mx.max(d); sc.push(d);
@@ -1440,6 +1441,35 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                     }
                 }
                 assert!(rel(&got_o, &want_o) < 1e-5, "dflash attn swa={swa} do_rope={do_rope} rel err {:e}", rel(&got_o, &want_o));
+                // Also verify F16 KV path matches F32 KV reference within FP16 precision.
+                let kcb16 = g.zeros::<u16>(2 * (start + b_len) * nkv * hd).unwrap();
+                let vcb16 = g.zeros::<u16>(2 * (start + b_len) * nkv * hd).unwrap();
+                let ctx_k16: Vec<u16> = ctx_k.iter().map(|&v| f16::from_f32(v.clamp(-65504.0, 65504.0)).to_bits()).collect();
+                let ctx_v16: Vec<u16> = ctx_v.iter().map(|&v| f16::from_f32(v.clamp(-65504.0, 65504.0)).to_bits()).collect();
+                g.put(&ctx_k16, &kcb16, 0).unwrap();
+                g.put(&ctx_v16, &vcb16, 0).unwrap();
+                let q_f = rand(b_len * nh * hd, &mut s, 1.0);
+                let k_f = rand(b_len * nkv * hd, &mut s, 1.0);
+                let v_f = rand(b_len * nkv * hd, &mut s, 1.0);
+                let (qfr, kfr, vfr) = (common::up(g, &q_f), common::up(g, &k_f), common::up(g, &v_f));
+                let (qfg, kfg, vfg) = (common::up(g, &q_f), common::up(g, &k_f), common::up(g, &v_f));
+                let kcr = g.zeros::<f32>(2 * (start + b_len) * nkv * hd).unwrap();
+                let vcr = g.zeros::<f32>(2 * (start + b_len) * nkv * hd).unwrap();
+                g.put(&ctx_k, &kcr, 0).unwrap();
+                g.put(&ctx_v, &vcr, 0).unwrap();
+                let obr = g.zeros::<f32>(b_len * nh * hd).unwrap();
+                let obg = g.zeros::<f32>(b_len * nh * hd).unwrap();
+                g.dflash_qknorm_rope(qfr.addr(), kfr.addr(), vfr.addr(), qnb.addr(), knb.addr(), kcr.addr(), vcr.addr(),
+                                     nh, nkv, hd, start, b_len, do_rope, eps, theta, start + b_len).unwrap();
+                g.dflash_attn(qfr.addr(), kcr.addr(), vcr.addr(), obr.addr(), nh, nkv, hd, start, b_len, win, swa, scale).unwrap();
+                if g.dflash_qknorm_rope_ex(qfg.addr(), kfg.addr(), vfg.addr(), qnb.addr(), knb.addr(), kcb16.addr(), vcb16.addr(),
+                                           nh, nkv, hd, start, b_len, do_rope, eps, theta, start + b_len, true).unwrap()
+                    && g.dflash_attn_sv_ex(qfg.addr(), kcb16.addr(), vcb16.addr(), obg.addr(), 0,
+                                           nh, nkv, hd, start, b_len, win, swa, scale, true).unwrap()
+                {
+                    let (or, og): (Vec<f32>, Vec<f32>) = (common::down(g, &obr), common::down(g, &obg));
+                    assert!(rel(&og, &or) < 2e-3, "dflash f16kv swa={swa} do_rope={do_rope} rel err {:e}", rel(&og, &or));
+                }
             }
         }
     }
@@ -1529,29 +1559,31 @@ fn gemvn_argmax_fused_matches_logits_topk() {
         let raw = make_quant_bytes(GgmlType::Q5K, rows, cols, &mut s);
         let wb = common::up(g, &raw);
         let gt = GpuTensor::new(GgmlType::Q5K, rows, cols, wb);
-        if !g.gemvn_argmax_supported(&gt, 4) { eprintln!("backend {}: fused argmax unsupported, skip", g.name()); continue; }
-        let tiles = rows.div_ceil(16);
-        let tile_pairs = g.alloc(4 * 2 * tiles * 4).unwrap();
-        let out_pairs = g.alloc(4 * 2 * 4).unwrap();
-        for zero in [false, true] {
-            let x = if zero { vec![0f32; 4 * cols] } else { rand(4 * cols, &mut s, 1.0) };
-            let xb = common::up(g, &x);
-            let yb = g.zeros::<f32>(4 * rows).unwrap();
-            g.gemvn(&gt, xb.addr(), cols, yb.addr(), rows, 4).unwrap();
-            let logits: Vec<f32> = common::down(g, &yb);
-            assert!(g.gemvn_argmax(&gt, xb.addr(), cols, tile_pairs.addr(), out_pairs.addr(), 4).unwrap());
-            let pairs: Vec<i32> = common::down(g, &out_pairs);
-            assert_eq!(pairs.len(), 8);
-            for t in 0..4 {
-                let row = &logits[t * rows..(t + 1) * rows];
-                let mut bi = 0usize;
-                for i in 1..rows {
-                    if row[i] > row[bi] || (row[i] == row[bi] && i < bi) { bi = i; }
+        for nt in [2usize, 4usize] {
+            if !g.gemvn_argmax_supported(&gt, nt) { eprintln!("backend {}: fused argmax nt={nt} unsupported, skip", g.name()); continue; }
+            let tiles = rows.div_ceil(16);
+            let tile_pairs = g.alloc(nt * 2 * tiles * 4).unwrap();
+            let out_pairs = g.alloc(nt * 2 * 4).unwrap();
+            for zero in [false, true] {
+                let x = if zero { vec![0f32; nt * cols] } else { rand(nt * cols, &mut s, 1.0) };
+                let xb = common::up(g, &x);
+                let yb = g.zeros::<f32>(nt * rows).unwrap();
+                g.gemvn(&gt, xb.addr(), cols, yb.addr(), rows, nt).unwrap();
+                let logits: Vec<f32> = common::down(g, &yb);
+                assert!(g.gemvn_argmax(&gt, xb.addr(), cols, tile_pairs.addr(), out_pairs.addr(), nt).unwrap());
+                let pairs: Vec<i32> = common::down(g, &out_pairs);
+                assert_eq!(pairs.len(), 2 * nt);
+                for t in 0..nt {
+                    let row = &logits[t * rows..(t + 1) * rows];
+                    let mut bi = 0usize;
+                    for i in 1..rows {
+                        if row[i] > row[bi] || (row[i] == row[bi] && i < bi) { bi = i; }
+                    }
+                    assert_eq!(pairs[2 * t + 1] as usize, bi, "argmax index mismatch nt={nt} row {t} zero={zero}");
+                    assert_eq!(f32::from_bits(pairs[2 * t] as u32).to_bits(), row[bi].to_bits(),
+                        "argmax value mismatch nt={nt} row {t} zero={zero}");
+                    if zero { assert_eq!(bi, 0, "all-zero logits must pick the first index"); }
                 }
-                assert_eq!(pairs[2 * t + 1] as usize, bi, "argmax index mismatch row {t} zero={zero}");
-                assert_eq!(f32::from_bits(pairs[2 * t] as u32).to_bits(), row[bi].to_bits(),
-                    "argmax value mismatch row {t} zero={zero}");
-                if zero { assert_eq!(bi, 0, "all-zero logits must pick the first index"); }
             }
         }
     }

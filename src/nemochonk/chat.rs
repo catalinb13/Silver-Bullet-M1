@@ -443,7 +443,7 @@ fn spec_decode(
         vtoks.push(next);
         vtoks.extend_from_slice(&draft);
         let t1 = std::time::Instant::now();
-        let use_argmax = pure_greedy && vtoks.len() == 4;
+        let use_argmax = pure_greedy && matches!(vtoks.len(), 2 | 4);
         let (p0, fused_argmax) = if use_argmax {
             m.verify_block_argmax(&vtoks, snap, &df.target_layers)?
         } else {
