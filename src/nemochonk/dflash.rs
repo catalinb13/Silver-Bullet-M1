@@ -122,6 +122,8 @@ pub struct NemoDFlash<'a> {
     pub target_layers: Vec<usize>,
     pub kv_cap: usize, // logical context limit
     ring: usize, // mirrored physical cache, including space for uncommitted proposals
+    /// Number of recent target tokens the draft attention may see (window, not full context).
+    history: usize,
     pub pos: usize,
     n_embd: usize,
     n_ff: usize,
@@ -440,7 +442,15 @@ impl<'a> NemoDFlash<'a> {
 
         let kv_dim = n_head_kv * head_dim;
         let max_commit = 512usize;
-        let ring = super::dev::CTX + block_size;
+        // The draft's sliding-window layers were trained with `swa_window` (4096) keys, and
+        // its full-attention layer can use the same recent window. Default to the trained SWA
+        // window instead of the target's 2048-key indexer dense threshold; older builds capped
+        // the draft at 2048 keys, starving attention at long context and depressing acceptance.
+        let default_history = super::dev::CTX.max(swa_window);
+        let history = std::env::var("STRATA_DFLASH_HISTORY").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(default_history)
+            .clamp(1, kv_cap.max(1));
+        let ring = history + block_size;
         let f16_kv = head_dim == 128 && std::env::var_os("STRATA_DFLASH_NO_F16_KV").is_none()
             && std::env::var_os("STRATA_VK_NO_DFLASH_ATTN_SV").is_none();
         let kv_elem = if f16_kv { 2 } else { 4 };
@@ -529,11 +539,11 @@ impl<'a> NemoDFlash<'a> {
         d.drop_repack_tmp();
 
         crate::say!(
-            "nemochonk dflash2: loaded {} layers, block={block_size}, mask={mask_token_id}, taps={target_layers:?}, no_rope={no_rope_pat:?}, swa={swa_pat:?}, conv_k={conv_k}, sel_rank={selector_rank}/top{selector_top_k}, kv_cap={kv_cap}, f16_kv={}",
+            "nemochonk dflash2: loaded {} layers, block={block_size}, mask={mask_token_id}, taps={target_layers:?}, no_rope={no_rope_pat:?}, swa={swa_pat:?}, conv_k={conv_k}, sel_rank={selector_rank}/top{selector_top_k}, kv_cap={kv_cap}, history={history}, ring={ring}, f16_kv={}",
             n_layer, u8::from(f16_kv)
         );
         Ok(Self {
-            block_size, mask_token_id, mask_proxy: None, target_layers, kv_cap, ring, pos: 0,
+            block_size, mask_token_id, mask_proxy: None, target_layers, kv_cap, ring, history, pos: 0,
             n_embd, n_ff, n_head, n_head_kv, head_dim, eps, rope_theta,
             conv_k, conv_gs, swa_window, fc, fc_q4, hidden_norm, out_norm, layers, selector,
             x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, h_proj_host, tq, f16a, f16b, head_ids, head_short: Vec::new(),
@@ -585,6 +595,14 @@ impl<'a> NemoDFlash<'a> {
     /// Metadata signature tying persisted snapshots to this exact drafter geometry.
     pub fn compat_tag(&self) -> (usize, usize, usize, bool) {
         (self.layers.len(), self.ring, self.n_head_kv * self.head_dim, self.f16_kv)
+    }
+
+    /// One-copy snapshot size at the current logical position (`save_snap` stores the active
+    /// ring rows once and restores both mirror halves). Used for park RAM admission accounting.
+    pub fn snap_bytes(&self) -> usize {
+        let used = self.pos.min(self.ring);
+        let row_bytes = (if self.f16_kv { 2 } else { 4 }) * self.n_head_kv * self.head_dim;
+        used.saturating_mul(row_bytes).saturating_mul(self.layers.len()).saturating_mul(2)
     }
 
     /// Save the active logical rows of DFlash2's mirrored KV ring (`0..pos.min(ring)`) so a prefix cache hit or
@@ -663,7 +681,7 @@ impl<'a> NemoDFlash<'a> {
     // Draft context projections are row-local. Skip prompt rows that would
     // have been evicted before the first proposal, retaining absolute RoPE.
     pub fn commit_prompt(&mut self, d: &Dev, addr: u64, nt: usize, end: usize) -> Result<()> {
-        let skip = end.saturating_sub(super::dev::CTX + self.pos).min(nt);
+        let skip = end.saturating_sub(self.history + self.pos).min(nt);
         self.pos += skip;
         self.commit_ctx_dev(d, addr + (4 * skip * self.fc.cols) as u64, nt - skip)
     }
@@ -752,7 +770,7 @@ impl<'a> NemoDFlash<'a> {
         let (ne, nh, nkv, hd, eps) = (self.n_embd, self.n_head, self.n_head_kv, self.head_dim, self.eps);
         let scale = 1.0 / (hd as f32).sqrt();
         let start = self.pos;
-        let history = start.min(super::dev::CTX);
+        let history = start.min(self.history);
         let kv_elem = if self.f16_kv { 2 } else { 4 };
         let offset = (kv_elem * ((start - history) % self.ring) * nkv * hd) as u64;
 

@@ -1276,9 +1276,14 @@ impl<'a> NemoModel<'a> {
         // Dense load is complete; optional expert preload uses the short bounded retry so a
         // pressure refusal transitions promptly to staging/RO mapping instead of waiting out avg10.
         // Resident expert preloads may tolerate self-induced upload/read PSI while preserving a
-        // 3 GiB floor above the active reserve; telemetry and swap-churn guards stay enforced.
+        // small floor above the active reserve (the reserve already includes desktop safety
+        // headroom); telemetry and swap-churn guards stay enforced. A large extra floor stranded
+        // one to three MoE layers on staging whenever desktop RAM use was a few GiB higher.
+        let preload_floor = std::env::var("STRATA_NEMO_PRELOAD_FLOOR_MB").ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(memory::OPTIONAL_PRELOAD_FLOOR, |mb| mb.saturating_mul(memory::MIB));
         preload_gate.borrow_mut().set_retry_wait(memory::PreloadGate::env_retry_wait());
-        preload_gate.borrow_mut().set_optional_headroom(3 << 30, 10.0);
+        preload_gate.borrow_mut().set_optional_headroom(preload_floor, f32::INFINITY);
         let packs = packs.into_inner();
         // All routed experts as ordinary device allocations: on UMA this is llama.cpp's path (one copy, no CPU
         // experts). Host-importing the file pages is capped by the kernel at half of RAM per client (userptr pins),

@@ -321,6 +321,21 @@ pub(crate) mod dev {
         None
     }
 
+    /// Reclaimable bytes reported by a cgroup v2 `memory.stat`: inactive file-backed
+    /// page cache plus reclaimable slab (kernel objects such as dentries/inodes).
+    fn parse_cgroup_reclaimable(text: &str) -> usize {
+        let mut sum = 0usize;
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let Some(key) = it.next() else { continue };
+            let Some(val) = it.next().and_then(|v| v.parse::<usize>().ok()) else { continue };
+            if matches!(key, "inactive_file" | "slab_reclaimable") {
+                sum = sum.saturating_add(val);
+            }
+        }
+        sum
+    }
+
     /// Available RAM when Linux telemetry is readable; `None` fails closed for admission decisions.
     pub(crate) fn mem_available_opt() -> Option<usize> {
         #[cfg(target_os = "linux")]
@@ -337,7 +352,9 @@ pub(crate) mod dev {
                 for dir in path.ancestors().take_while(|d| d.starts_with(root)) {
                     let bytes = |name| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<usize>().ok();
                     if let Some(limit) = bytes("memory.max") && let Some(used) = bytes("memory.current") {
-                        available = available.min(limit.saturating_sub(used));
+                        let reclaimable = std::fs::read_to_string(dir.join("memory.stat"))
+                            .map(|s| parse_cgroup_reclaimable(&s)).unwrap_or(0);
+                        available = available.min(limit.saturating_sub(used).saturating_add(reclaimable));
                     }
                 }
             }
@@ -832,6 +849,13 @@ pub(crate) mod dev {
         assert_eq!(parse_mem_available("MemAvailable: oops kB\n"), None, "malformed value fails closed");
         assert_eq!(parse_mem_available("MemAvailable:\n"), None, "missing value fails closed");
         assert_eq!(parse_mem_available("MemTotal: 4096 kB\n"), None, "missing field fails closed");
+    }
+
+    #[test]
+    fn cgroup_reclaimable_sums_only_reclaimable_entries() {
+        let stat = "anon 1048576\nfile 8388608\nactive_file 6291456\ninactive_file 2097152\nslab_reclaimable 4096\nslab_unreclaimable 999999\noops\n";
+        assert_eq!(parse_cgroup_reclaimable(stat), 2097152 + 4096);
+        assert_eq!(parse_cgroup_reclaimable(""), 0);
     }
 
     #[test]

@@ -1475,7 +1475,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                 // Do not give capture mutable access to either tier while pk_loc is live.
                 // Under pressure skip outgoing capture rather than evict the selected prefix.
                 let reserve = match pk_loc { ParkLoc::Disk(i) => parked.disk[i].staging_bytes, _ => 0 };
-                let ps_out = if prev_len >= PARK_MIN_TOKS && room_for(reserve.saturating_add(park_estimate(&m, df.is_some()))) {
+                let ps_out = if prev_len >= PARK_MIN_TOKS && room_for(reserve.saturating_add(park_estimate(&m, df.as_ref()))) {
                     capture_parked(&m, df.as_ref(), Some(&pcache), None, live_logits(), false)
                 } else {
                     None

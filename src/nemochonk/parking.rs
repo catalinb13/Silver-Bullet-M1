@@ -663,10 +663,12 @@ pub(super) fn room_for(bytes: usize) -> bool {
     crate::deepseek::mat::dev::mem_available_opt().is_some_and(|a| a >= bytes.saturating_add(PARK_HEADROOM_BYTES))
 }
 
-pub(super) fn park_estimate(m: &NemoModel, df: bool) -> usize {
+pub(super) fn park_estimate(m: &NemoModel, df: Option<&super::dflash::NemoDFlash>) -> usize {
     let row = if m.kv_f16() == Some(false) { PARK_KV_ROW_BYTES_F32 } else { PARK_KV_ROW_BYTES_F16 };
-    // Two GDN and draft copies when carrying a fallback checkpoint.
-    m.toks.len().saturating_mul(row).saturating_add((72 + usize::from(df) * 96) << 20)
+    // The primary draft snapshot plus an optional fallback copy (non-anchor sessions can carry
+    // a full DFlash snapshot in both slots); its size grows with the configured history ring.
+    let draft = df.map_or(0, |d| d.snap_bytes().saturating_mul(2));
+    m.toks.len().saturating_mul(row).saturating_add(72 << 20).saturating_add(draft)
 }
 
 /// Capture the full live model + optional DFlash2 state into a `ParkedSession` if RAM headroom allows.
@@ -682,7 +684,7 @@ pub(super) fn capture_parked(
         return None;
     }
     let rows = m.toks.len();
-    let est_bytes = park_estimate(m, df.is_some());
+    let est_bytes = park_estimate(m, df);
     if let Some(pool) = parked {
         pool.free_ram_for(est_bytes);
     }

@@ -22,9 +22,13 @@ const TARGET_TAP_LAYERS: usize = 8;
 /// codebooks ~143 MB) plus a small headroom over the transient Q6 repack buffer.
 pub const DRAFT_ALLOWANCE: usize = 1024 * MIB;
 /// Desktop/OS/allocator/transient headroom kept free beyond reserved model-owned buffers.
-pub const SAFETY_HEADROOM: usize = 4 * GIB;
+pub const SAFETY_HEADROOM: usize = 3 * GIB;
 /// Anonymous copy-on-write/page-table headroom and pinned-page-cache reclaim error allowance.
-pub const COW_PAGE_HEADROOM: usize = 512 * MIB;
+pub const COW_PAGE_HEADROOM: usize = 256 * MIB;
+/// Extra headroom floor above the active reserve while preloading optional resident experts.
+/// The reserve already carries the desktop/OS safety headroom, so a small floor only absorbs
+/// per-layer allocator noise without stranding whole MoE layers on CPU staging.
+pub const OPTIONAL_PRELOAD_FLOOR: usize = 256 * MIB;
 /// Per-import mapping alignment/padding allowance for all routed expert tensors (16 KiB alignment).
 pub const MAPPING_PADDING: usize = 16 * MIB;
 /// Shared 64 MiB score tile plus index selection workspace in `build_ndev`.
@@ -929,7 +933,11 @@ impl AdmissionTracker {
     /// Optional preload admission: same telemetry, swap-churn and headroom checks with a
     /// caller-supplied additional headroom floor; PSI thresholds may be raised up to `max_psi`
     /// because self-induced upload/read bursts can stall avg10 while memory stays comfortably
-    /// above the reserve. Sustained swap churn still refuses.
+    /// above the reserve. `max_psi = INFINITY` keeps the hard telemetry and swap-churn guards
+    /// but ignores PSI stalls entirely (still requiring PSI telemetry to be readable), which is
+    /// used for optional resident-expert preload: a self-induced reclaim stall during a large
+    /// upload must not permanently strand MoE layers on CPU staging. Sustained swap churn still
+    /// refuses.
     pub fn check_optional_headroom(
         &mut self, pinned: usize, pending: usize, reserve: usize, need: usize, floor: usize, max_psi: f32,
     ) -> Result<Option<MemoryPressure>, AdmissionFailure> {
@@ -937,7 +945,12 @@ impl AdmissionTracker {
         {
             let sample = crate::memory::linux_memory_pressure();
             let saved = self.policy;
-            self.policy.relax_defaults(max_psi);
+            if max_psi.is_finite() {
+                self.policy.relax_defaults(max_psi);
+            } else {
+                self.policy.some_avg10_max = f32::INFINITY;
+                self.policy.full_avg10_max = f32::INFINITY;
+            }
             let r = self.observe_sample_inner(sample.as_ref(), pinned, pending, reserve.saturating_add(floor), need, Instant::now(), true);
             self.policy = saved;
             r.map(Some)
@@ -1191,9 +1204,13 @@ impl PreloadGate {
 
     /// Choose an adaptive transfer chunk from the latest live snapshot, shrinking it further
     /// when PSI is near the refusal threshold (no sleeps; bounded retries stay in `check`).
+    /// When the optional-headroom override is active, admission already ignores self-induced
+    /// PSI stalls, so only actual headroom shrinks the transfer (otherwise a reclaim spike can
+    /// collapse chunks to the 1-byte minimum and multiply startup time).
     pub fn adaptive_chunk_bytes(&self, max_bytes: usize, min_bytes: usize) -> usize {
         let sample = self.tracker.last_sample();
         let base = adaptive_upload_chunk(sample.map(|s| s.available), self.pinned, self.reserve, max_bytes, min_bytes);
+        if self.optional_headroom_floor > 0 { return base; }
         let min = min_bytes.clamp(1, max_bytes.max(1));
         psi_paced_chunk(base, min, sample.as_ref(), &self.tracker.policy())
     }
@@ -1359,9 +1376,9 @@ mod tests {
         let mut v: Vec<f32> = Vec::new();
         assert!(reserve_host_kv_rows(&mut v, DEVICE_SPARSE_MAX_CTX + 1, 256, host_kv_rows(&cfg)).is_err());
         // Omitted --ctx must not charge the trained 1M capacity: total stays near the bounded
-        // ~12 GiB working reserve instead of ~29.5 GiB (which hard-failed dense load / zeroed GPU
+        // ~11 GiB working reserve instead of ~29.5 GiB (which hard-failed dense load / zeroed GPU
         // budgets).
-        assert!(full.total >= 12 * GIB && full.total <= 14 * GIB, "reserve {} MiB", full.total >> 20);
+        assert!(full.total >= 10 * GIB && full.total <= 12 * GIB, "reserve {} MiB", full.total >> 20);
         assert!(full.total > full.device_kv + full.host_kv + full.host_kv_growth + 5 * GIB);
         // The old under-reserved 1M accounting would have been 20 GiB host K/V + 1 GiB growth; with
         // the cap those terms are 5 GiB + 256 MiB, so the 1M and 262,144 reserves differ only by growth.

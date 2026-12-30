@@ -50,6 +50,28 @@ averaged 30.28 vs 30.44 ms for verification and 3.83 vs 3.82 ms for drafting.
 Total HTTP time was 52.885 vs 52.912 seconds. This is a fixed-order comparison
 with normal desktop and thermal variation. Sub-percent differences are inconclusive.
 
+## Post-recovery probe (2026-12-30)
+
+After recovering the audit fixes and fixing the one-token append-only prefill NaN, a fresh
+`python3 -B tools/nemo_speed.py --probe` run on the installed release with `cap_sys_nice`,
+the launcher's `STRATA_VK_COOP_A8=1`, 28/28 expert layers resident (3,584 pairs) and DFlash2
+`history=4096, ring=4112` produced:
+
+| Prompt | tokens/s | drafts accepted |
+|---|---:|---:|
+| Code | 46.78 | 48/79 |
+| Prose | 39.99 | 34/85 |
+| Sampled code | 42.51 | 38/89 |
+| Repetitive Python | 57.30 | 122/133 |
+| Sampled prose | 49.58 | 49/79 |
+| Tool auto | 48.06 | 49/78 |
+| Tool none | 48.29 | 49/78 |
+
+The message digests matched the prior tags for all eight requests (`f0dcfbb76f5fca92`,
+`b0ac69cf428f2378`, `4ef3cee6f3b39474`, `0fe62f45b38f87eb`, `93642d6c20726ba6`,
+`0ce8440fc1c84512`, `5445aaf788882df5` for both tool modes). This is a single-run probe,
+not a paired comparison with the retained previous binary.
+
 ## Workload evidence
 
 The most recent substantial historical run in the local launcher log had 89 completed

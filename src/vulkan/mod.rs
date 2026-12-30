@@ -3162,6 +3162,11 @@ impl Backend for Vk {
     }
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
+        // With one row the output stride is never applied (`t` is always 0), and some callers
+        // (e.g. GDN's interleaved q/k/v projection) pass a token stride larger than the matrix
+        // rows. Normalize it so the nt=1 SoA fast kernels remain eligible; the generic gemv_q
+        // fallback does not understand SoA weights.
+        let y_stride = if nt == 1 { w.rows } else { y_stride };
         // A sliced expert already points at the selected matrix. Ordinary
         // MXFP4 GEMV reads AoS, so select expert zero in the routed SoA kernel.
         if w.soa && w.ty == GgmlType::MXFP4 {
@@ -4928,6 +4933,49 @@ mod tests {
                 let got = out[m * rows + row];
                 assert!((got - want).abs() <= 0.05 * want.abs().max(1.0), "row {row} m {m}: got {got}, want {want}");
             }
+        }
+    }
+
+    #[test]
+    fn vulkan_gemvn_nt1_accepts_larger_token_stride_with_soa_weights() {
+        // GDN's interleaved q/k/v projection passes a token stride (the full qkv width) that is
+        // larger than each matrix's rows. For nt=1 the stride is never applied; it must still
+        // select the SoA fast kernel instead of gemv_q, which cannot read SoA weights.
+        let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+        if !vk.fast_float_gemv(GgmlType::Q8_0) || std::env::var_os("STRATA_VK_COOP_A8").is_none() {
+            eprintln!("SKIP: needs the SoA fast GEMV path (STRATA_VK_COOP_A8=1, as in run-nemochonk-q3.sh)");
+            return;
+        }
+        let (rows, cols) = (16usize, 256usize);
+        let nb = cols / GgmlType::Q8_0.block_elems();
+        let mut raw = vec![0u8; rows * nb * 34];
+        for blk in 0..rows * nb {
+            raw[blk * 34..blk * 34 + 2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+            raw[blk * 34 + 2..blk * 34 + 34].fill(1);
+        }
+        let src = vk.alloc(raw.len()).unwrap();
+        vk.htod(&raw, &src, 0).unwrap();
+        let dst = vk.alloc(raw.len()).unwrap();
+        vk.repack_soa(GgmlType::Q8_0, rows, cols, 1, raw.len(), src.addr(), dst.addr()).unwrap();
+        vk.sync().unwrap();
+        let w = GpuTensor::new(GgmlType::Q8_0, rows, cols, dst).with_soa(true);
+        let xb = vk.alloc(4 * cols).unwrap();
+        let xv = vec![1.0f32; cols];
+        let xbytes = unsafe { std::slice::from_raw_parts(xv.as_ptr().cast::<u8>(), xv.len() * 4) };
+        vk.htod(xbytes, &xb, 0).unwrap();
+        vk.sync().unwrap();
+        let stride = rows * 3;
+        let yb = vk.alloc(4 * stride).unwrap();
+        let b = &vk as &dyn Backend;
+        let yb2 = vk.alloc(4 * rows).unwrap();
+        b.gemv(&w, xb.addr(), yb2.addr()).unwrap();
+        let want = b.get::<f32>(&yb2, 0, rows).unwrap();
+        assert!(want.iter().all(|v| v.is_finite()), "reference gemv produced non-finite values: {want:?}");
+        b.gemvn(&w, xb.addr(), cols, yb.addr(), stride, 1).unwrap();
+        let got = b.get::<f32>(&yb, 0, rows).unwrap();
+        for (row, (&v, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(v.is_finite() && (v - w).abs() <= 1e-4 * w.abs().max(1.0),
+                "row {row}: gemvn {v}, direct gemv {w}");
         }
     }
 
