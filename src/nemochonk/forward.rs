@@ -3363,11 +3363,16 @@ impl<'a> NemoModel<'a> {
                         let mut ups = Vec::with_capacity(sel.len());
                         let mut downs = Vec::with_capacity(sel.len());
                         let mut pairs = Vec::with_capacity(sel.len());
+                        let stage_dev = std::env::var_os("STRATA_NEMO_NO_DEV_STAGE").is_none();
                         let mut all_resident = true;
                         for (j, &(e, wt)) in sel.iter().enumerate() {
-                            let up = up_exps.expert_opt(e, cfg.n_expert, false);
-                            let down = down_exps.expert_opt(e, cfg.n_expert, false);
-                            if up.gpu.is_none() || down.gpu.is_none() { all_resident = false; break; }
+                            let mut up = up_exps.expert_opt(e, cfg.n_expert, false);
+                            let mut down = down_exps.expert_opt(e, cfg.n_expert, false);
+                            if up.gpu.is_none() || down.gpu.is_none() {
+                                if !stage_dev { all_resident = false; break; }
+                                if up.gpu.is_none() { up = up.staged(); }
+                                if down.gpu.is_none() { down = down.staged(); }
+                            }
                             ups.push(up);
                             downs.push(down);
                             pairs.push(vec![(0usize, j, wt)]);
