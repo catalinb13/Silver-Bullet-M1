@@ -703,9 +703,10 @@ impl Sampler {
     }
 
     /// Softmax proposal over all supplied candidates (`draft_dist` without the target's top-k/top-p/min-p cuts),
-    /// scaled for proposal calibration. Returns local indices into `logits`.
+    /// scaled for proposal calibration and divided by this sampler's temperature. Returns local indices into `logits`.
     pub fn draft_dist_softmax(&mut self, logits: &[f32], scale: f32) -> anyhow::Result<(u32, Vec<(usize, f32)>)> {
-        let scaled: Vec<f32> = logits.iter().map(|x| x * scale).collect();
+        let temp = self.temp.max(1e-6);
+        let scaled: Vec<f32> = logits.iter().map(|x| x * scale / temp).collect();
         let m = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut weights: Vec<(usize, f32)> = scaled.into_iter().enumerate().filter(|x| x.1.is_finite())
             .map(|(i, x)| (i, (x - m).exp())).collect();
@@ -969,6 +970,14 @@ mod tests {
         assert!(full.topk_ready(topk));
         assert_eq!(full.cands_from_topk(topk).unwrap(), full.cands(&logits));
         let q: Vec<(usize, f32)> = (0..8).map(|i| (ranked[i * 3].0 as usize, 1.0 / 8.0)).collect();
+        // The softmax proposal honours the sampler temperature (scale / temp), not scale alone.
+        let proposal = [2.0f32, 1.0, 0.0, -1.0];
+        let mut hot = Sampler { temp: 0.25, ..Sampler::greedy() };
+        let mut cold = Sampler { temp: 2.0, ..Sampler::greedy() };
+        let (_, ph) = hot.draft_dist_softmax(&proposal, 1.0).unwrap();
+        let (_, pc) = cold.draft_dist_softmax(&proposal, 1.0).unwrap();
+        let z = |v: &[(usize, f32)]| v[0].1 / v[1].1;
+        assert!((z(&ph) / z(&pc) - (1.0f32 / 0.25 - 1.0f32 / 2.0).exp()).abs() < 1e-4);
         let mut pick_full = make();
         let mut pick_top = make();
         let a = pick_full.pick(&logits).unwrap();

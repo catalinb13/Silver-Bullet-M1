@@ -1045,6 +1045,10 @@ impl<'a> NemoDFlash<'a> {
         // The selector adjusts proposal logits only; the target still verifies every selected token.
         let gain = std::env::var("STRATA_DFLASH_SELECTOR_GAIN").ok()
             .and_then(|v| v.parse::<f32>().ok()).filter(|v| (0.0..=4.0).contains(v)).unwrap_or(1.0);
+        // Proposal distribution q for sampled requests. Defaults to the sampler's min-p-filtered draft
+        // distribution (`minp`, scale 1); `softmax` with a scale is an opt-in calibration (neutral across
+        // three prompts x three seeds: 49.5% vs 50.1% accepted), and the target rejection sampler keeps
+        // the output distribution exact for any q.
         let q_scale = std::env::var("STRATA_DFLASH_Q_SCALE").ok()
             .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && (0.05..=20.0).contains(v)).unwrap_or(1.0);
         let q_mode = std::env::var("STRATA_DFLASH_Q_MODE").unwrap_or_else(|_| "minp".to_owned());
