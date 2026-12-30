@@ -1206,19 +1206,22 @@ fn open_cuda_backend() -> bool {
 impl<'a> NemoModel<'a> {
     /// Load without reserving DFlash/verify buffers; callers that will attach a draft must use
     /// `new_with_draft(g, true)` before opening the model (the CLI generate/serve paths do).
-    pub fn new(g: &'a Gguf) -> Result<Self> { Self::new_with_runtime(g, false) }
+    pub fn new(g: &'a Gguf) -> Result<Self> { Self::new_with_runtime(g, false, false) }
 
     /// Load a target model sized for a DFlash draft (draft + verify snapshot reserves included).
-    pub fn new_with_draft(g: &'a Gguf, draft: bool) -> Result<Self> { Self::new_with_runtime(g, draft) }
+    pub fn new_with_draft(g: &'a Gguf, draft: bool) -> Result<Self> { Self::new_with_runtime(g, draft, false) }
 
-    fn new_with_runtime(g: &'a Gguf, draft: bool) -> Result<Self> {
+    /// Target model sized for a DFlash draft and/or an MTP head pair snapshot.
+    pub fn new_with_draft_mtp(g: &'a Gguf, draft: bool, mtp: bool) -> Result<Self> { Self::new_with_runtime(g, draft, mtp) }
+
+    fn new_with_runtime(g: &'a Gguf, draft: bool, mtp: bool) -> Result<Self> {
         let cfg = NemoConfig::from_gguf(g)?;
         // Size the off-budget reserve from this model's config before the first `dev::get()` opens
         // the weight budget. Production CLI paths call `own_reserve` with the same runtime options;
         // direct callers get unused draft/verify terms excluded unless they pass `draft = true`.
         let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
             .filter(|n| (1..=(1 << 20)).contains(n)).unwrap_or(memory::DEFAULT_CHUNK);
-        let reserve_opts = memory::ReserveOptions::from_env_runtime(chunk, draft);
+        let reserve_opts = memory::ReserveOptions::from_env_runtime_mtp(chunk, draft, mtp);
         let breakdown = memory::reserve_breakdown(&cfg, &reserve_opts);
         let reserve = breakdown.total;
         // Non-unified (discrete) budgets leave only the device-side reserve free; unified budgets
@@ -2160,7 +2163,7 @@ impl<'a> NemoModel<'a> {
         let mut admitted = false;
         if relaxed {
             let mut tr = self.admission.borrow_mut();
-            match tr.check_optional_headroom(pinned, need, reserve, 0, 0, f32::INFINITY).map(|_| ()) {
+            match tr.check_optional_headroom_relaxed(pinned, need, reserve, 0, 0).map(|_| ()) {
                 Ok(()) => admitted = true,
                 Err(e) => verify_err = Some(e.to_string()),
             }
@@ -4204,11 +4207,11 @@ impl<'a> NemoModel<'a> {
         // `STRATA_NEMO_NOFUSE=1` keeps the separate trips.
         let bias_dev = self.ndev.as_ref().and_then(|nd| nd.layers.get(il)).and_then(|l| l.ffn.as_ref())
             .and_then(|f| f.bias.as_ref()).map(|b| b.addr());
-        let routed_dev = if nt > 1 && !self.dumping() && self.device_moe && bias_dev.is_some()
+        let routed_dev = if nt > 1 && !self.dumping() && self.device_moe && (bias_dev.is_some() || il >= self.layers.len())
             && std::env::var_os("STRATA_NEMO_NOGPUROUTE").is_none() {
             let dev = || crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap());
             dev().and_then(|d| d.nemo_moe_chunk_route(gate_inp, lat_down, up_sh, down_sh, routed, curs, nt, RELU_CLAMP,
-                bias_dev.unwrap(), cfg.n_used, cfg.weights_norm, cfg.weights_scale))
+                bias_dev.unwrap_or(0), if bias_dev.is_some() { None } else { Some(bias) }, cfg.n_used, cfg.weights_norm, cfg.weights_scale))
         } else { None };
         let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if self.device_moe && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none()
             && routed_dev.is_none() {

@@ -367,10 +367,29 @@ fn mtp_feed(m: &mut NemoModel, next: u32, draft: bool, carry: &mut Option<(u32, 
             return after;
         }
         if trace { eprintln!("mtp: reject draft {d} sampled {next}"); }
-        match m.rollback(Some(next)) {
-            Ok(v) => return v,
-            Err(_) => return m.step(next),
+        // The rejected draft's hidden row is useless, but the anchor's hidden row is already in the head.
+        // Drop the draft row and re-draft for `next` from that anchor row: `verify(next, d)` then feeds the
+        // correction together with its new draft instead of a separate single-token forward.
+        m.reject_draft();
+        if draft && m.mtp_ready() {
+            let t_draft = std::time::Instant::now();
+            let d = m.draft(next);
+            let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
+            if let Some(d) = d {
+                let t_verify = std::time::Instant::now();
+                match m.verify(next, d) {
+                    Ok((now, after)) => {
+                        if trace { eprintln!("mtp: re-verify first={next} draft={d} draft={draft_ms:.1}ms verify={:.1}ms", t_verify.elapsed().as_secs_f64() * 1e3); }
+                        *carry = Some((d, after));
+                        return now;
+                    }
+                    Err(e) => { if trace { eprintln!("mtp: verify failed: {e:#}"); } }
+                }
+            } else if trace {
+                eprintln!("mtp: no draft for {next} (ready={}) draft={draft_ms:.1}ms", m.mtp_ready());
+            }
         }
+        return m.step(next);
     }
     if draft && m.mtp_ready() {
         let t_draft = std::time::Instant::now();
@@ -950,7 +969,7 @@ pub(crate) fn supported_context(cfg: &super::NemoConfig) -> usize { super::memor
 pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Option<&Gguf>, mtp: Option<&Gguf>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = NemoModel::new_with_draft(g, draft.is_some())?;
+    let mut m = NemoModel::new_with_draft_mtp(g, draft.is_some(), draft.is_none() && mtp.is_some())?;
     if draft.is_none() && let Some(mg) = mtp { m.attach_mtp(mg)?; }
     let max_ctx = supported_context(&m.cfg);
     let ids = tok.encode_special(prompt, true)?;
@@ -1116,7 +1135,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
 pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampler, budget: usize, mtp: Option<&Gguf>) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
-    let mut m = NemoModel::new(g)?;
+    let mut m = NemoModel::new_with_draft_mtp(g, false, mtp.is_some())?;
     if let Some(mg) = mtp { m.attach_mtp(mg)?; }
     let max_ctx = supported_context(&m.cfg);
     let mut rng = smp.rng;
@@ -1391,7 +1410,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
 pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, seed: Option<u64>, budget: usize, think_default: bool, draft: Option<&'a Gguf>, mtp: Option<&'a Gguf>, stats: Option<std::sync::Arc<std::sync::Mutex<crate::serve::Stats>>>) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
-    let mut m = NemoModel::new_with_draft(g, draft.is_some())?;
+    let mut m = NemoModel::new_with_draft_mtp(g, draft.is_some(), draft.is_none() && mtp.is_some())?;
     // Compute the supported host K/V bound before the warm-up probe and cap/skip it, so a small
     // `--ctx` (for example 256 with the 512-token probe) cannot hit the prefill panic boundary.
     let max_ctx = supported_context(&m.cfg);

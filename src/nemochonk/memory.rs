@@ -190,6 +190,17 @@ impl ReserveOptions {
         Self::from_env_runtime_with(chunk, draft, |k| std::env::var(k).ok(), cuda_present)
     }
 
+    /// `from_env_runtime` for an MTP head run: the pair snapshot needs two verify rows reserved, but the
+    /// separate DFlash draft-model allowance does not apply.
+    pub fn from_env_runtime_mtp(chunk: usize, draft: bool, mtp: bool) -> Self {
+        let mut opts = Self::from_env_runtime(chunk, draft);
+        if mtp && !draft {
+            opts.max_verify_nt = 2;
+            opts.draft_bytes = 0;
+        }
+        opts
+    }
+
     pub fn from_env_runtime_with(
         chunk: usize,
         draft: bool,
@@ -958,6 +969,29 @@ impl AdmissionTracker {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (pinned, pending, reserve, need, floor, max_psi);
+            Ok(None)
+        }
+    }
+
+    /// Relaxed optional admission for the small MTP pair snapshot: enforces live headroom (and telemetry) but
+    /// ignores PSI and unrelated swap-counter churn that can persist for seconds during/after model load.
+    pub fn check_optional_headroom_relaxed(&mut self, pinned: usize, pending: usize, reserve: usize, need: usize, floor: usize) -> Result<Option<MemoryPressure>, AdmissionFailure> {
+        #[cfg(target_os = "linux")]
+        {
+            let sample = crate::memory::linux_memory_pressure();
+            let saved = self.policy;
+            self.policy.some_avg10_max = f32::INFINITY;
+            self.policy.full_avg10_max = f32::INFINITY;
+            self.policy.require_swap_io = false;
+            self.policy.swap_delta_max = usize::MAX;
+            self.policy.min_swap_free = 0;
+            let r = self.observe_sample_inner(sample.as_ref(), pinned, pending, reserve.saturating_add(floor), need, Instant::now(), true);
+            self.policy = saved;
+            r.map(Some)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pinned, pending, reserve, need, floor);
             Ok(None)
         }
     }

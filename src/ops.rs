@@ -295,7 +295,20 @@ pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
 
 /// Index of the largest value; the first one on ties (same order as `top_k`).
 pub fn argmax(x: &[f32]) -> usize {
-    (1..x.len()).fold(0, |b, i| if x[i].total_cmp(&x[b]).is_gt() { i } else { b })
+    const CHUNK: usize = 4096;
+    if x.len() <= 2 * CHUNK {
+        return (1..x.len()).fold(0, |b, i| if x[i].total_cmp(&x[b]).is_gt() { i } else { b });
+    }
+    use rayon::prelude::*;
+    // Parallel chunks with an ordered reduction: identical result and first-index tie-break as the scalar fold.
+    let parts: Vec<(usize, f32)> = x.par_chunks(CHUNK).enumerate().map(|(ci, c)| {
+        let mut bi = 0;
+        for i in 1..c.len() {
+            if c[i].total_cmp(&c[bi]).is_gt() { bi = i; }
+        }
+        (ci * CHUNK + bi, c[bi])
+    }).collect();
+    parts.into_iter().reduce(|b, a| if a.1.total_cmp(&b.1).is_gt() { a } else { b }).map_or(0, |(i, _)| i)
 }
 
 const NON_FINITE: &str = "the forward pass produced NaN or infinite logits";

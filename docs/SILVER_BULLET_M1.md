@@ -265,6 +265,86 @@ experts are resident at each moment.
     `serve::progress_tests::failed_prefill_keeps_the_count_it_really_read`
     (flaky in batch; passes alone unless otherwise noted).
 
+### 8. MTP drafter tuning vs optimized DFlash2 (experiment branch)
+
+Measured on the 28/28-layer model (`--ctx 2048 --threads 8 -n 128`) with the
+common env from the DFlash/MTP head-to-head and no layer caps:
+`STRATA_PRELOAD=0 STRATA_NEMO_FAST=1 STRATA_VK_MM=1 STRATA_VK_COOP_A8=1
+STRATA_DS_GPU_FRACTION=0.78 STRATA_NEMO_PRESSURE_SOME_MAX=25
+STRATA_NEMO_PRESSURE_FULL_MAX=25 STRATA_NEMO_SWAP_DELTA_MAX_MB=1024`.
+Prompts: CODE = LRU-cache implementation; PROSE = ocean-navigation essay.
+Sampled flags: `--temp 1 --top-p 1 --min-p 0.005 --seed 713`. DFlash2 used
+`STRATA_DFLASH_Q4=1 BLOCK=2 HEAD_ROWS=65536 HISTORY=4096 MASK_RMS=3e-05
+NEMO_FUSE_VERIFY=1` (plus `Q_MODE=minp Q_SCALE=1.0` on sampled PROSE).
+
+What profiling found in MTP (`STRATA_NEMO_MTP_TRACE=1`):
+- verify dominates: **~32 ms per verified pair**;
+- per-draft head cost (~5 ms with a truncated head) splits into prep ~0.7 ms,
+  attention ~0.8 ms, head MoE ~2.1 ms, head GEMV ~0.8 ms, draft-prob ~0.3 ms;
+- the full 262144-row head GEMV cost ~1.9 ms and the host argmax/prob ~1.4 ms;
+- every rejected draft paid a separate **~33 ms single-token rollback forward**;
+- verify-snapshot allocation was refused 10–19 times per 100 rounds on PROSE
+  sampled/greedy under swap-counter churn (`swap I/O ... above per-check
+  threshold`), wasting a draft and shrinking accepted drafts.
+
+Changes kept on `experiment`:
+- **Deterministic chunked draft probability** (`par_chunks(4096)` with ordered
+  reduction): parallel `exp`, reproducible min-p admission and greedy stream.
+- **MTP draft head vocabulary-row truncation**: default 65536 rows
+  (`STRATA_NEMO_MTP_HEAD_ROWS=N`; `0` = full 262144). Target always verifies
+  against the full vocabulary; only proposals are restricted. Cuts head GEMV
+  ~1.9 → ~0.8 ms and draft-prob ~1.4 → ~0.3 ms per draft.
+- **Rejection re-draft protocol** (`Head::reject_draft` + `mtp_feed`): on a
+  rejected draft, restore the trunk to the anchor state, retain the anchor's
+  hidden row, and immediately draft for the correction token and verify that
+  pair, instead of a separate single-token correction forward. Greedy and
+  sampled token streams at the same config are byte-identical to the old
+  rejection protocol; fewer wasted forwards cuts ~300 ms of rejection cost.
+- **MTP pair snapshot reserve + relaxed admission**: `ReserveOptions::
+  from_env_runtime_mtp` reserves `max_verify_nt=2`; relaxed optional admission
+  (`check_optional_headroom_relaxed`) still enforces live headroom/telemetry
+  but ignores transient PSI and unrelated swap-counter churn for the small
+  pair snapshot. Verified failures on the measured prompts dropped to 0.
+- **MTP head MoE GPU routing** with host router bias (`nemo_moe_chunk_route`
+  supports `bias_host`, `gemvn` for `nt <= 4`), plus a generic deterministic
+  parallel `ops::argmax` (ordered chunk reduction) that cut ~80–100 ms from
+  greedy MTP decode sampling over 262144 logits.
+
+Measured comparison (representative runs; host load alone caused ±5–10%
+run-to-run variation, so treat single runs as approximate):
+
+| Case | MTP before tuning (old flow, full head) | MTP tuned (`experiment`) | DFlash2 HR65536 |
+|---|---|---|---|
+| CODE greedy | 2992.5 ms (42.8 tok/s) | **2656–2750 ms (48.2–46.6 tok/s)** | 2676.1 ms (47.5 tok/s) |
+| CODE sampled | 2993.7 ms (42.8) | **2782.8 ms (46.0)** | 2842.2 ms (45.0) |
+| PROSE greedy | 3321.7 ms (38.5) | **3054.3 ms (41.9)** | 2816.7 ms (45.1) |
+| PROSE sampled | 3385.3 ms (37.8) | **2939.6 ms (43.5)** | 3826.2 ms (33.2) |
+
+Result: tuned MTP is ahead of optimized DFlash2 on CODE greedy (within run
+noise; best run ahead), CODE sampled, and PROSE sampled (large win, where
+DFlash's sampled draft acceptance collapses); DFlash2 still wins PROSE greedy
+because its draft acceptance is higher (60.8% vs MTP's ~55% at this head
+truncation) and its per-draft overhead is lower.
+
+Validation after the tuning changes:
+- `forge test --lib nemochonk`: 71/71; `deepseek::mat`: 51/51; `ops` tests
+  18/18; full `forge test --lib`: 639 passed, 1 known flaky
+  `serve::progress_tests::failed_prefill_keeps_the_count_it_really_read`
+  (passes alone).
+- `STRATA_NEMO_CHECK_MTP=8` on CODE: verify argmax matches host forward on all
+  checked pairs (rel err ~4e-4–1.6e-3).
+- Old vs new rejection protocol at identical config: identical output bytes on
+  CODE greedy, PROSE greedy and PROSE sampled; fail count 0.
+
+Remaining MTP gaps / next levers:
+- Fused greedy verification (`verify_block_argmax` + `read_verify_argmax`, as
+  DFlash uses) instead of full two-row logits readback + host argmax in
+  `decode` (~0.7 ms/pair and avoids full-logit scans on greedy).
+- Head MoE `relu2_chunk` Q8_0 SoA grouped GEMM is ~1.2 ms/draft; a Q8→MXFP4
+  repack or a fast Q8_0 SoA MoE kernel could cut ~0.5–0.7 ms/draft.
+- Adaptive plain fallback if MTP acceptance/low min-p skips make speculative
+  decode slower than single-token decode on an unusual prompt.
+
 ## Recommended production invocation
 
 ```bash

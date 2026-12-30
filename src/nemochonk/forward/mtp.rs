@@ -197,6 +197,7 @@ impl<'a> NemoModel<'a> {
         let (rows, done) = { let mt = self.mtp.as_ref().unwrap(); (mt.hs.len(), mt.done) };
         if rows == 0 { return vec![]; }
         let t_head = std::time::Instant::now();
+        let t_prep = std::time::Instant::now();
         let (n, eps) = (self.cfg.n_embd, self.cfg.eps);
         let joined = {
             let mt = self.mtp.as_ref().unwrap();
@@ -236,6 +237,7 @@ impl<'a> NemoModel<'a> {
         self.mtp.as_mut().unwrap().kv = kv;
         let res: Vec<f32> = xs.iter().zip(&upd).map(|(a, b)| a + b).collect();
         let att_ms = t_att.elapsed().as_secs_f64() * 1e3;
+        let prep_ms = t_prep.elapsed().as_secs_f64() * 1e3 - att_ms;
         let (ffn_norm, pre_norm) = {
             let mt = self.mtp.as_ref().unwrap();
             let Some((ffn_norm, _, Ffn::Moe { pre_norm, .. })) = &mt.layer.ffn else { unreachable!() };
@@ -253,12 +255,28 @@ impl<'a> NemoModel<'a> {
         let shared_norm = self.mtp.as_ref().unwrap().shared_norm.clone();
         let mut cur = vec![0f32; n];
         rms_norm_w(&tail, &shared_norm, eps, &mut cur);
-        let mut logits = vec![0f32; self.out_w.rows];
-        self.out_w.matvec(&cur, &mut logits);
+        let t_logit = std::time::Instant::now();
+        // Drafts only propose tokens the target verifies, so the draft head may read a leading slice of the
+        // vocabulary rows: 65536 rows costs a quarter of the full 262144-wide head GEMV; 0 restores the full row.
+        let head_rows = match std::env::var("STRATA_NEMO_MTP_HEAD_ROWS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(0) => self.out_w.rows,
+            Some(n) => n.min(self.out_w.rows),
+            None => 65536.min(self.out_w.rows),
+        };
+        let mut logits = vec![0f32; head_rows];
+        let limited = head_rows < self.out_w.rows && crate::deepseek::mat::dev::get().is_some_and(|d| {
+            d.lock().unwrap().gemv_rows_limited(&self.out_w, head_rows, &cur, &mut logits)
+        });
+        if !limited {
+            if head_rows < self.out_w.rows { logits.resize(self.out_w.rows, 0.0); }
+            self.out_w.matvec(&cur, &mut logits);
+        }
+        let logit_ms = t_logit.elapsed().as_secs_f64() * 1e3;
         // The head shares the card's scratch and cache with the trunk; finish its queued work before the next trunk pair.
         if let Some(d) = crate::deepseek::mat::dev::get() { let _ = d.lock().unwrap().parts[0].be.sync(); }
         if std::env::var_os("STRATA_NEMO_MTP_TRACE").is_some() {
-            eprintln!("mtp head_run rows={rows} want=true {:.1} ms (attn {:.1} moe {:.1})", t_head.elapsed().as_secs_f64() * 1e3, att_ms, moe_ms);
+            eprintln!("mtp head_run rows={rows} want=true {:.1} ms (prep {:.1} attn {:.1} moe {:.1} logit {:.1} head_rows {head_rows} limited {limited})",
+                t_head.elapsed().as_secs_f64() * 1e3, prep_ms, att_ms, moe_ms, logit_ms);
         }
         logits
     }
@@ -327,9 +345,21 @@ impl<'a> NemoModel<'a> {
         let at = self.head_state()?;
         if let Some(mt) = &mut self.mtp { mt.undo = Some(at); }
         let logits = self.head_run(next, true);
+        let t_prob = std::time::Instant::now();
         let best = crate::ops::argmax(&logits);
         let mx = logits[best];
-        let p = 1.0 / logits.iter().filter(|&&x| x > mx - 30.0).map(|&x| (x - mx).exp()).sum::<f32>();
+        let p = if self.min_p() > 0.0 {
+            // Deterministic chunked reduction: parallel exp, summed in fixed chunk order, so the
+            // min-p admission decision (and with it the greedy token stream) is reproducible.
+            const CHUNK: usize = 4096;
+            let parts: Vec<f32> = logits.par_chunks(CHUNK)
+                .map(|c| c.iter().filter(|&&x| x > mx - 30.0).map(|&x| (x - mx).exp()).sum::<f32>())
+                .collect();
+            1.0 / parts.into_iter().sum::<f32>()
+        } else { 1.0 };
+        if std::env::var_os("STRATA_NEMO_MTP_TRACE").is_some() {
+            eprintln!("mtp draft prob p={p:.3} min_p={:.3} argmax+prob {:.1} ms", self.min_p(), t_prob.elapsed().as_secs_f64() * 1e3);
+        }
         (p >= self.min_p()).then_some(best as u32)
     }
 
@@ -451,6 +481,19 @@ impl<'a> NemoModel<'a> {
     /// The draft was the token taken.
     pub fn accept(&mut self) {
         if let Some(mt) = &mut self.mtp { mt.snap = None; mt.drafts.1 += 1; }
+    }
+
+    /// The draft was wrong: restore the trunk to the state after `verify`'s first token and drop the draft's
+    /// pending head row, without feeding a replacement yet. The caller can draft for the replacement token from
+    /// the retained hidden row of the previous token and verify the pair immediately.
+    pub fn reject_draft(&mut self) {
+        let snap = {
+            let mt = self.mtp.as_mut().unwrap();
+            let snap = mt.snap.take().expect("nemochonk: reject_draft without verify");
+            mt.hs.pop();
+            snap
+        };
+        self.mtp_cut_back(snap);
     }
 
     /// The draft was wrong, or the reply ends: the trunk goes back to after `verify`'s first token and is fed

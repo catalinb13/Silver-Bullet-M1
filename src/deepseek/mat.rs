@@ -2829,6 +2829,25 @@ pub(crate) mod dev {
             let got: Vec<f32> = p.be.get(&p.y, 0, y.len()).unwrap();
             y.copy_from_slice(&got);
         }
+        /// GEMV of only the first `rows` rows of a resident dense matrix (a vocabulary head shortlist). Returns false
+        /// when the matrix is not resident on part 0 or the scratch does not fit; the caller falls back to the full row.
+        pub fn gemv_rows_limited(&mut self, m: &Mat, rows: usize, x: &[f32], y: &mut [f32]) -> bool {
+            let rb = m.ty.row_bytes(m.cols as u64) as usize;
+            if rows == 0 || rows > m.rows || rows.saturating_mul(rb) > m.data.len() || y.len() < rows || x.len() != m.cols {
+                return false;
+            }
+            if self.parts.is_empty() || self.part_of(m) != Some(0) || m.gpu == Some(STAGED) { return false; }
+            let p = &self.parts[0];
+            if x.len() > p.x.len() / 4 || rows > p.y.len() / 4 { return false; }
+            let w = Mat { rows, data: &m.data[..rows * rb], ..*m };
+            let (owned, ts) = match self.tensors(p, &[&[w][..]]) { Some(v) => v, None => return false };
+            if p.be.put(x, &p.x, 0).is_err() || p.be.gemv(&ts[0], p.x.addr(), p.y.addr()).is_err() { return false; }
+            trip();
+            let got = match p.be.get::<f32>(&p.y, 0, rows) { Ok(v) => v, Err(_) => return false };
+            drop(owned);
+            y[..rows].copy_from_slice(&got);
+            true
+        }
         /// One gemv per matrix, all queued before a single readback per GPU. Job i reads x[i*xs..] (xs = 0: every
         /// job reads x) and writes its rows after job i-1's. Staged experts are uploaded once each into a temporary
         /// buffer, so a layer with both resident and staged experts still batches.
@@ -3779,29 +3798,41 @@ pub(crate) mod dev {
         /// (ids, weights, latent, shared_down) for all `nt` tokens, with no full logits readback.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_moe_chunk_route(&self, gate: &Mat, lat: &Mat, up_sh: &Mat, down_sh: &Mat, xr: &[f32], xc: &[f32], nt: usize, lim: f32,
-                                    bias: u64, k: usize, norm: bool, scale: f32) -> Option<(Vec<i32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+                                    bias: u64, bias_host: Option<&[f32]>, k: usize, norm: bool, scale: f32) -> Option<(Vec<i32>, Vec<f32>, Vec<f32>, Vec<f32>)> {
             let p = self.parts.first()?;
             let all = [*gate, *lat, *up_sh, *down_sh];
             if all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
             let (ne, nl, nu, nd) = (gate.rows, lat.rows, up_sh.rows, down_sh.rows);
             if nt == 0 || k == 0 || k > 32 || xr.len() != nt * gate.cols || xc.len() != nt * up_sh.cols
-                || lat.cols != gate.cols || up_sh.cols != gate.cols || down_sh.cols != nu || bias == 0 { return None; }
-            let words = [xr.len(), xc.len(), nt * nu, nt * ne, nt * k, nt * k, nt * k, nt * nl, nt * nd];
+                || lat.cols != gate.cols || up_sh.cols != gate.cols || down_sh.cols != nu
+                || (bias == 0 && bias_host.is_none_or(|b| b.len() != ne)) { return None; }
+            let bias_words = if bias == 0 { ne } else { 0 };
+            let words = [xr.len(), xc.len(), nt * nu, nt * ne, nt * k, nt * k, nt * k, nt * nl, nt * nd, bias_words];
             let total: usize = words.iter().sum();
             let mut sc = self.nemo_scratch.lock().unwrap();
             if sc.as_ref().is_none_or(|b| b.len() < 4 * total) { *sc = None; *sc = Some(p.be.alloc(4 * total).ok()?); }
             let base = sc.as_ref()?.addr();
             let at = |i: usize| base + 4 * words[..i].iter().sum::<usize>() as u64;
-            let (xa, xca, act, lg, ids, wts, inv, la, sh) = (at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7), at(8));
+            let (xa, xca, act, lg, ids, wts, inv, la, sh, bh) = (at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7), at(8), at(9));
             let (owned, ts) = self.tensors(p, &[&all[..]])?;
             p.be.put(xr, sc.as_ref()?, 0).ok()?;
             p.be.put(xc, sc.as_ref()?, words[0]).ok()?;
-            p.be.gemm_dense(&ts[0], nt, xa, gate.cols, lg, ne, 0).ok()?;
-            p.be.gemm_dense(&ts[1], nt, xa, lat.cols, la, nl, 0).ok()?;
-            p.be.gemm_dense(&ts[2], nt, xca, up_sh.cols, act, nu, 0).ok()?;
-            p.be.relu_sqr(act, nt * nu, lim).ok()?;
-            p.be.gemm_dense(&ts[3], nt, act, nu, sh, nd, 0).ok()?;
-            p.be.nemo_route(lg, bias, ids, wts, inv, ne, k, norm, scale, nt).ok()?;
+            if bias == 0 { p.be.put(bias_host?, sc.as_ref()?, words[..9].iter().sum()).ok()?; }
+            let bias_ptr = if bias == 0 { bh } else { bias };
+            if nt <= 4 {
+                p.be.gemvn(&ts[0], xa, gate.cols, lg, ne, nt).ok()?;
+                p.be.gemvn(&ts[1], xa, lat.cols, la, nl, nt).ok()?;
+                p.be.gemvn(&ts[2], xca, up_sh.cols, act, nu, nt).ok()?;
+                p.be.relu_sqr(act, nt * nu, lim).ok()?;
+                p.be.gemvn(&ts[3], act, nu, sh, nd, nt).ok()?;
+            } else {
+                p.be.gemm_dense(&ts[0], nt, xa, gate.cols, lg, ne, 0).ok()?;
+                p.be.gemm_dense(&ts[1], nt, xa, lat.cols, la, nl, 0).ok()?;
+                p.be.gemm_dense(&ts[2], nt, xca, up_sh.cols, act, nu, 0).ok()?;
+                p.be.relu_sqr(act, nt * nu, lim).ok()?;
+                p.be.gemm_dense(&ts[3], nt, act, nu, sh, nd, 0).ok()?;
+            }
+            p.be.nemo_route(lg, bias_ptr, ids, wts, inv, ne, k, norm, scale, nt).ok()?;
             trip();
             let n_from_ids = 3 * nt * k + nt * nl + nt * nd;
             let v = p.be.get::<u32>(sc.as_ref()?, (ids - base) as usize / 4, n_from_ids).ok()?;
