@@ -147,7 +147,7 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     elif q == "q5":
         env["STRATA_DFLASH_Q5"] = "1"
     elif q == "q8":
-        env["STRATA_DFLASH_Q4"] = "0"
+        pass
     else:
         env["STRATA_DFLASH_Q4"] = "1"
     env["STRATA_NEMO_CACHE_SLOTS"] = str(cfg["cache_slots"])
@@ -212,7 +212,32 @@ def start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
     return True, f"Started server PID {proc.pid}"
 
 
-def stop_server(timeout: float = 8.0) -> tuple[bool, str]:
+def cfg_mtime() -> float:
+    try:
+        return CFG_FILE.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def wait_port_free(addr: str, timeout: float = 5.0) -> bool:
+    import socket
+    host, _, port_s = addr.rpartition(":")
+    host = host.strip("[]") or "127.0.0.1"
+    try:
+        port = int(port_s)
+    except ValueError:
+        return True
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.2)
+            if s.connect_ex((host, port)) != 0:
+                return True
+        time.sleep(0.15)
+    return False
+
+
+def stop_server(timeout: float = 8.0, addr: str | None = None) -> tuple[bool, str]:
     pid = read_pid()
     if pid is None:
         return False, "Server is not running"
@@ -224,22 +249,33 @@ def stop_server(timeout: float = 8.0) -> tuple[bool, str]:
         except Exception:
             pass
     deadline = time.time() + timeout
+    stopped = False
     while time.time() < deadline:
         try:
             os.kill(pid, 0)
             time.sleep(0.15)
         except OSError:
             PID_FILE.unlink(missing_ok=True)
-            return True, f"Stopped PID {pid}"
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except Exception:
+            stopped = True
+            break
+    if not stopped:
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
         except Exception:
-            pass
-    PID_FILE.unlink(missing_ok=True)
-    return True, f"Force-stopped PID {pid}"
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.1)
+            except OSError:
+                break
+        PID_FILE.unlink(missing_ok=True)
+    if addr:
+        wait_port_free(addr, timeout=5.0)
+    return True, (f"Stopped PID {pid}" if stopped else f"Force-stopped PID {pid}")
 
 
 def read_mem_psi() -> dict[str, Any]:
@@ -407,6 +443,7 @@ def safe_add(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
 class Monitor:
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
+        self.cfg_mt = cfg_mtime()
         self.running_cfg = dict(cfg)
         self.lock = threading.Lock()
         self.stop_ev = threading.Event()
@@ -428,7 +465,17 @@ class Monitor:
             self.msg = msg
             self.msg_until = time.time() + secs
 
+    def refresh_cfg(self) -> bool:
+        mt = cfg_mtime()
+        if mt > self.cfg_mt:
+            with self.lock:
+                self.cfg = load_cfg()
+                self.cfg_mt = mt
+            return True
+        return False
+
     def poll_once(self) -> None:
+        self.refresh_cfg()
         pid = read_pid()
         code, health = http_get_json(base_url(self.cfg) + "/health", timeout=0.5)
         stats = None
@@ -548,23 +595,25 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                 elif ch == ord("q"):
                     break
                 elif ch == ord("Q"):
-                    ok, msg = stop_server()
+                    ok, msg = stop_server(addr=mon.cfg["addr"])
                     mon.flash(msg)
                     break
                 elif ch == ord("s"):
+                    mon.refresh_cfg()
                     ok, msg = start_server(mon.cfg)
                     if ok:
                         mon.running_cfg = dict(mon.cfg)
                         dirty_restart = False
                     mon.flash(msg)
                 elif ch == ord("x"):
-                    ok, msg = stop_server()
+                    ok, msg = stop_server(addr=mon.cfg["addr"])
                     dirty_restart = False
                     mon.flash(msg)
                 elif ch == ord("r"):
+                    mon.refresh_cfg()
                     mon.flash("Restarting server...")
                     stdscr.refresh()
-                    stop_server()
+                    stop_server(addr=mon.cfg["addr"])
                     ok, msg = start_server(mon.cfg)
                     if ok:
                         mon.running_cfg = dict(mon.cfg)
@@ -885,11 +934,11 @@ def main() -> int:
         print(msg)
         return 0 if ok else 1
     if args.cmd == "stop":
-        ok, msg = stop_server()
+        ok, msg = stop_server(addr=cfg["addr"])
         print(msg)
         return 0 if ok else 1
     if args.cmd == "restart":
-        stop_server()
+        stop_server(addr=cfg["addr"])
         ok, msg = start_server(cfg)
         print(msg)
         return 0 if ok else 1
