@@ -1,0 +1,309 @@
+# Silver Bullet M1 — fork session log (2026-12-30)
+
+This is the working record of the NemoChonk partial-residency work done on the
+local fork. It complements [NEMOCHONK_STATUS.md](NEMOCHONK_STATUS.md) (the main
+working log) and [NEMOCHONK_HANDOFF.md](NEMOCHONK_HANDOFF.md).
+
+## Branch layout and workflow
+
+The repository keeps three local branches:
+
+| Branch | Role | Head at session end |
+|---|---|---|
+| `main` | Silver Bullet M1 fork; all production wins land here | `1b9c90c` |
+| `backup/main` | Previous local `main` before the fork branch became main | `ee77a7cc` |
+| `experiment` | Scratch branch for trials; only measured wins are ported to `main` | `1b9c90c` |
+
+Workflow:
+
+- Build and try ideas on `experiment`; keep only reproducible wins, then
+  cherry-pick or fast-forward/merge the winning commit(s) onto `main`.
+- `backup/main` is the safety point for the old (1.8.9-based) tree. Do not
+  develop on it.
+- `origin/main` is the upstream repository (`RustingStudio/RustingStrata`) and
+  remains a read-only reference at `v1.9.2` (`7badb0ae`). The fork is **not**
+  rebased or merged onto upstream: the local tree is ~108 commits ahead and a
+  trial merge produced 61 conflicts and a ~10x M1 Max slowdown versus this fork.
+- The old branch name `silver-bullet-m1` was renamed to `main`; the earlier
+  safety branch `backup/pre-rebase-1.8.9-local` was collapsed into
+  `backup/main` (same commit `ee77a7cc`).
+
+## Goal and constraints
+
+- Original question: how does [`erfanzar/inferrax`](https://github.com/erfanzar/inferrax)
+  load only part of a model and still decode quickly, and can rustingstrata do
+  the same for **NemoChonk**?
+- Follow-up target: find a memory/speed sweet spot on NemoChonk, then optimize
+  the 16-mapped-layer configuration toward a steady 35+ tok/s decode by choosing
+  which experts stay resident.
+- Scope kept to NemoChonk. DeepSeek model/forward/chat changes were avoided.
+- Host: Apple M1 Max (52.85 GiB unified heap), Linux 7.3.0-96.fc45.aurora.aarch64,
+  Vulkan Aurora/Borealis AGX, **no CUDA**. inferrax is macOS/Metal-only and could
+  only be analyzed from source.
+- Model: `~/Projects/nemochonk-aurora/runtime-nocow/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf`
+  (~47.6 GiB mapped; compressed btrfs).
+- MTP file: `~/Projects/nemochonk-aurora/models-mtp-nocow/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`.
+- Benchmarks: `forge build --release --bin rustingstrata`, then
+  `taskset -c 2-9` with the common environment below and
+  `bench --gpu --backend vulkan --ctx 2048 --pp 64 --tg 32 --threads 8`
+  (or `--tg 128` where noted).
+
+Common benchmark environment used in the sweeps:
+
+```bash
+COMMON="STRATA_PRELOAD=0 STRATA_NEMO_FAST=1 STRATA_VK_MM=1 STRATA_VK_COOP_A8=1 \
+STRATA_DS_GPU_FRACTION=0.78 STRATA_NEMO_PRESSURE_SOME_MAX=25 \
+STRATA_NEMO_PRESSURE_FULL_MAX=25 STRATA_NEMO_SWAP_DELTA_MAX_MB=1024 \
+STRATA_NEMO_PRELOAD_LAYERS=7"
+```
+
+## Upstream/inferrax findings
+
+- Inferrax uses GPU-only demand streaming: per-expert keys
+  `(projection, expert)` over weight/scale/bias planes; exact per-plane byte
+  ranges read by background threads (`FileExt::read_exact_at`) into preallocated
+  Metal/host slabs; `F_RDAHEAD=0`/`F_NOCACHE=1`; SLRU + LFU admission; active
+  layer pinning; prompt/prefill frequency seeding; router-first miss scheduling
+  overlapped with shared/resident expert compute; and a next-layer gate
+  prediction (~78% R@8) that schedules top missing experts early.
+- Rustingstrata already had partial paths: generic `expert_cache.rs` +
+  `gpu_model.rs` (CPU misses, blocking uploads), DeepSeek-family `Dev` per-expert
+  VRAM cache (synchronous `htod` from mmap slices), and NemoChonk layer-level
+  partition into resident VRAM preload, private read-only zero-copy host imports,
+  and host staging.
+- Decision: do not copy inferrax wholesale and do not port upstream's
+  `Lend`/`ChunkDev`/`ways.rs`/`route.rs` refactor stack (#521/#531/#594/#698/#699/#702
+  and `df212d58`); local equivalents are faster and simpler.
+- Local vs upstream M1 Max check (Q3_K_XL, `--pp 64 --tg 32 --threads 8`,
+  `taskset -c 2-9`): upstream v1.9.2 `7badb0ae` measured **22.5–30.9 pp /
+  3.2–4.2 tg tok/s**; local fork measured **181.7 / 43.5 tok/s**.
+
+## Commits landed this session
+
+All commits are on `main` (formerly `silver-bullet-m1`), based on
+`ee77a7cc`:
+
+| Commit | Summary |
+|---|---|
+| `61af3035` | Optional NemoChonk MTP head drafts (`src/nemochonk/forward/mtp.rs`, hooks in `forward.rs`, `dev.rs`, `chat.rs`, `main.rs`); auto-discovery, trace/check env vars, deterministic verify/rollback fixes. |
+| `d9f92d42` | Prompt expert cache reseed: `Dev::reseed`, `NemoModel.uses`, `dev_moe_stage2(..., count_uses)`, `strata_nemo_reseed`. |
+| `772acf11` | `src/expert_stream.rs`: backend-independent direct-read slab stream cache foundation (`Span`, `Slab`, reader pool, pins, SLRU-ish promotion, stats, unit tests). |
+| `a83e49c7` | Opt-in NemoChonk stream wiring (`src/nemochonk/stream.rs`, `forward.rs`, `dev.rs`/`mat.rs` overrides); parity verified but warm-prefill slower, so default off. |
+| `b3c6ff05` | Decode fallback for staged experts now runs on GPU via `Mat::staged()` + `nemo_moe_finish_dev` staging path instead of whole-layer CPU `moe()`; guarded by `STRATA_NEMO_NO_DEV_STAGE`. |
+| `0308b913` | Bounded hot-expert VRAM cache for staged decode layers (`STRATA_NEMO_HOT_MB`, `STRATA_NEMO_HOT_EVERY`, `HOT_SWAPS`, `HOT_GAIN`, `HOT_TRACE`) plus `Dev::fill_cap`/`expert_cache_bytes()`. |
+| `1b9c90c` | Default staged-page cache warm (`warm_staged_pages`) and asynchronous route-history prefetch (`prefetch_predicted` + `weights::Prefetch`). |
+| `1b9c90c` + this doc | Documentation of the session and branch workflow. |
+
+## Detailed results
+
+### 1. MTP heads (`61af3035`)
+
+- Added optional `--mtp-model` (and auto-discovery near the model) with
+  `STRATA_NEMO_MTP_TRACE`, `STRATA_NEMO_CHECK_MTP`, `STRATA_NEMO_MTP_MIN_CTX`,
+  `STRATA_NEMO_MTP_MIN_P`.
+- Fixed nondeterminism in `verify_pair`/rollback (`be.sync()`, guarded rollback);
+  deterministic decode improved from `1547 ms` to `1352–1356 ms`.
+- Bench check with `--mtp-model $MTP --mtp 1` did not improve the prose
+  benchmark and did not widen the memory sweet spot:
+  - uncapped: pp 176.8 / tg 42.4
+  - `ZERO_COPY_MB=29000`: pp 170.7 / tg 36.9
+  - `ZERO_COPY_MB=24576`: pp 163.6 / tg 28.6
+- DFlash2 (`--draft-model`, `spec_decode`, `src/nemochonk/dflash.rs`) remains
+  independent and takes precedence over `--mtp-model`.
+
+### 2. Prompt expert cache reseed (`d9f92d42`)
+
+- `Dev::reseed` + prompt use counts (`NemoModel.uses`) re-seed the per-expert
+  cache from actual prompt expert usage. Smoke test:
+  `PROF reseed: 0 experts in 1 ms` (no-op when cache already covered).
+- This became the foundation for the hot-expert cache below.
+
+### 3. Expert stream foundation and NemoChonk wiring (`772acf11`, `a83e49c7`)
+
+- `src/expert_stream.rs` (~600 lines): exact byte spans, power-of-two slab
+  classes, reader threads (`STRATA_EXPERT_STREAM_THREADS`, default 4), SLRU-ish
+  protected/probationary promotion, layer/key pins, in-flight byte budget,
+  stats; 6 unit tests.
+- `a83e49c7` registers 56 MoE expert tensors when `STRATA_NEMO_STREAM=1`
+  (`STRATA_NEMO_STREAM_MB`, default 512) and feeds slab slices via `overrides`
+  to `Dev::nemo_moe_chunk_experts_dev`.
+- Runtime checks:
+  - default: `28/28 (0 staged)`, no pool.
+  - forced staging (`STRATA_NEMO_PRELOAD_EXPERTS=0 STRATA_NEMO_RO_ZERO_COPY=0`):
+    `20/28 (8 staged)`, output parity `OUT_SAME`, stats:
+    `sources=56 entries=256 hits=289 requests=678 bytes_read=1024524288
+    evictions=422 refused=0 errors=0 wait_ns=305368274
+    resident=536870912 inflight=0`.
+  - **Warm-cache prefill was slower with the stream**: `PROF 6 at 0: 934/872 ms`
+    vs `680 ms` off (double copy, no GPU overlap), so the feature stays opt-in
+    and default off; cold-storage evidence still missing.
+
+### 4. Decode staging fallback fix (`b3c6ff05`)
+
+- Problem: when a decode-selected expert was missing from cache, the fallback
+  called the whole-layer CPU `moe()` path, costing ~5–15 tok/s.
+- Fix: use `Mat::staged()` plus `nemo_moe_finish_dev` `stage_weights` GPU path;
+  `STRATA_NEMO_NO_DEV_STAGE` restores the old path.
+- 1-staged-layer decode recovered from **33.1 → 38.8 tok/s**.
+
+### 5. Memory/speed sweep (16-layer vs 28-layer sweet spot)
+
+Setup: `STRATA_NEMO_PRELOAD_LAYERS=7`, stream off, `bench --pp 64 --tg 32`,
+all runs `rc=0`; memory polled from `MemAvailable` every 0.2 s. `ZERO_COPY_MB`
+caps mapped read-only layers; lowering it makes more layers staged.
+
+| Config | Mapped / resident / staged | Peak delta | pp tok/s | tg tok/s | Approx freed |
+|---|---|---:|---:|---:|---:|
+| uncapped | 21 / 7 / 0 (28/28) | 47,600 MiB | 176.7 | 42.7 | baseline |
+| `ZERO_COPY_MB=31000` | 20 / 7 / 1 | 46,342 MiB | 174.4 | 38.8 | ~1.6 GiB |
+| `ZERO_COPY_MB=29000` | 19 / 7 / 2 | 44,447 MiB | 173.1 | 36.6 | ~3.2 GiB |
+| `ZERO_COPY_MB=28000` | 18 / 7 / 3 | 43,060 MiB | 168.9 | 32.5 | ~4.9 GiB |
+| `ZERO_COPY_MB=26000` | 17 / 7 / 4 | 41,466 MiB | ~163.5 | ~30.8 | ~6.5 GiB |
+| `ZERO_COPY_MB=24576` | 16 / 7 / 5 (23/28) | 39,892 MiB | 162.6 | 28.3 | ~8.2 GiB |
+
+Notes:
+
+- `26000` log was truncated mid-line; treat its pp/tg/resident pair count as
+  approximate.
+- `STRATA_NEMO_PRELOAD_LAYERS=5` (21 mapped, 26/28, 2 staged) measured
+  pp 164.5 / tg 36.0, worse than 19 mapped + 7 resident (pp 173.1 / tg 36.6):
+  reduce mapped layers, not resident preload layers.
+- MTP did not widen the sweet spot (see §1).
+- Recommended balanced config before hot-cache work:
+  `STRATA_NEMO_PRELOAD_LAYERS=7 STRATA_NEMO_ZERO_COPY_MB=29000` (2 staged,
+  ~3.2 GiB freed, prefill ~98%/decode ~86% of baseline).
+
+### 6. Bounded hot-expert cache for staged layers (`0308b913`)
+
+User insight: speed depends not only on how many experts fit, but **which**
+experts are resident at each moment.
+
+- Implementation:
+  - `Dev` gained `fill_cap`, `set_fill_cap`, `expert_cache_bytes()` (excludes
+    pinned bulk entries after fixing a bug where pinned experts consumed the
+    cap) and refuses dynamic uploads past the cap.
+  - `NemoModel` gained `hot_uses`, `hot_seeded`, `hot_enabled`, `hot_mb`,
+    `hot_every`, `hot_swaps`, `hot_gain`.
+  - First prompt seeds slots by per-layer expert use counts
+    (`seed_hot_experts`); remaining capacity auto-fills missed routed experts on
+    first decode use; `maybe_adapt_hot` periodically calls `Dev::reseed` with
+    decode counts.
+  - Env: `STRATA_NEMO_HOT_MB` (cap in MiB; **opt-in**, default 0),
+    `STRATA_NEMO_HOT_EVERY` (default 16 tokens; 0 disables swaps),
+    `STRATA_NEMO_HOT_SWAPS` (default 8), `STRATA_NEMO_HOT_GAIN` (default 0.02),
+    `STRATA_NEMO_HOT_TRACE=1` (HOT_SEED/HOT_ADAPT/HOT_ROUTES).
+- Prompt skew observed with `pp 64`: only **560 unique experts across the 5
+  staged layers** (112 of 512 per layer), so prompt-top seeding covers a large
+  fraction of routes.
+- Measurements (`ZERO_COPY_MB=24576`, 16 mapped + 5 staged; `--pp 64 --tg 32`
+  unless noted):
+
+| Config | Seeded | tg tok/s (range) | Notes |
+|---|---:|---:|---|
+| no hot cache (`nohot_final`) | — | 31.1 (28.0–32.8) | prefill 169.2 |
+| `HOT_MB=512` | 160 | 34.8 (33.5–35.6) | prefill 161.1 |
+| `HOT_MB=1024` | 321 | 31.7 (22.3–36.6) | prefill 167.9 |
+| `HOT_MB=1536` | — | 34.3 / 38.5 | variance |
+| `HOT_MB=2048` | 560 | 37.9 (37.2–38.3) | prefill 174.5 |
+| `HOT_MB=3072` tg128 | 560 | 39.4 (36.7–40.8) | prefill 178.3; 0 routed misses |
+| `HOT_MB=2432` tg128 | — | 39.4 (37.1–40.8) | prefill 184.1; 153 miss events |
+| `final_3072` tg32 | — | 35.0 (23.8–40.9) | prefill 180.8; 0 misses; one cold rep |
+
+- HOT_SEED for 3072: `seeded=560 uploaded=1785.0MiB candidates=560`;
+  `HOT_ROUTES` at tg128: `hits=19050 misses=0`.
+- Memory: `delta_peak` roughly 39.8–41.9 GiB; `min_avail` roughly 15.5–18.2 GiB
+  (baseline un-cached ~47.6 GiB peak).
+- Rejected/corrected experiments:
+  - `STRATA_NEMO_HOT_WARM=1` (`madvise(WILLNEED)`) reported
+    `8160.0MiB in 263 ms` with no clear throughput gain.
+  - `STRATA_NEMO_HOT_WARM=2` (touch every page) took ~10.4 s single-threaded;
+    initially rejected, later made default in parallel form in `1b9c90c`.
+  - Early adaptive swaps (`HOT_EVERY=8`) showed no clear gain over static seeding
+    and high variance.
+  - Initial `fill_cap` bug gave `HOT_SEED seeded=0`; fixed by excluding pinned
+    bulk entries.
+- Parity: `generate -n 48` hot on/off identical; `forge test --lib
+  deepseek::mat` 51/51 and `nemochonk` 71/71 passed after final tuning.
+
+### 7. Default page-cache warm + async route-history prefetch (`1b9c90c`)
+
+- **`warm_staged_pages`** runs by default during model load when any MoE layer
+  is staged (`STRATA_NEMO_WARM=0` disables; `STRATA_NEMO_WARM_THREADS` overrides
+  width, default min(available,8)):
+  - issues `weights::will_need` (whole staged expert tensor ranges), then
+  - touches every page in parallel 2 MiB work segments.
+  - Warmed **8,160 MiB in 4.4–4.6 s** on M1 Max (down from 10.4 s single-thread).
+  - Pages remain clean reclaimable OS page cache; not pinned device/host memory.
+    With `STRATA_PRELOAD=0` the existing whole-file preload path is disabled, so
+    this targeted warm is what loads only the staged layers.
+- **`prefetch_predicted`** at the start of each `forward_dev` token sends ranges
+  for the previous token's routed experts in staged layers to
+  `weights::Prefetch` background thread **only if not VRAM-resident**. It records
+  routes via `record_route` during the decode fallback; `STRATA_NEMO_PREFETCH=0`
+  disables. It skips resident/cached experts, so hot-cache configs do almost no
+  extra work; it is route-history prediction (previous token/upcoming layers),
+  not an actual next-layer gate prediction.
+- Final measured config:
+  `STRATA_NEMO_PRELOAD_LAYERS=7 STRATA_NEMO_ZERO_COPY_MB=24576
+  STRATA_NEMO_HOT_MB=3072` (warm + prefetch on):
+  - `bench --pp 64 --tg 32`: **prefill 188.3 tok/s; decode 41.2 (37.3–43.2) tok/s**
+    (best run; another tg32 run measured 37.9 (31.1–42.2) under host load).
+  - `bench --pp 64 --tg 128`: **prefill 182.4 tok/s; decode 38.2 (32.2–41.5)
+    tok/s**, `HOT_ROUTES hits=19050 misses=0`.
+  - Peak memory `delta_peak` ~40.96–42.16 GiB; `MemAvailable` min ~14.5–15.7 GiB;
+    still frees ~5.7–6.6 GiB versus 28/28 baseline while keeping 16 mapped layers.
+  - Warm startup adds ~4.5 s to model load.
+- Caveat: page warm removes cold **file page** faults, but a long first decode
+  still pays a one-time GPU auto-fill copy for experts not seen in the prompt
+  (e.g. `--tg 128` first rep can dip below 35 while later reps run ~40–43).
+  True async VRAM upload / next-layer gate prediction remains a larger follow-up.
+- Parity/validation after `1b9c90c`:
+  - `generate -n 32` with hot cache off vs on: identical output.
+  - `forge test --lib nemochonk`: 71 passed.
+  - `forge test --lib deepseek::mat`: 51 passed.
+  - Known pre-existing timing-sensitive test in full lib runs:
+    `serve::progress_tests::failed_prefill_keeps_the_count_it_really_read`
+    (flaky in batch; passes alone unless otherwise noted).
+
+## Recommended production invocation
+
+```bash
+STRATA_PRELOAD=0 STRATA_NEMO_FAST=1 STRATA_VK_MM=1 STRATA_VK_COOP_A8=1 \
+STRATA_DS_GPU_FRACTION=0.78 \
+STRATA_NEMO_PRESSURE_SOME_MAX=25 STRATA_NEMO_PRESSURE_FULL_MAX=25 \
+STRATA_NEMO_SWAP_DELTA_MAX_MB=1024 \
+STRATA_NEMO_PRELOAD_LAYERS=7 \
+STRATA_NEMO_ZERO_COPY_MB=24576 \
+STRATA_NEMO_HOT_MB=3072 \
+taskset -c 2-9 ./target/release/rustingstrata bench \
+  --model "$MODEL" --gpu --backend vulkan --ctx 2048 \
+  --pp 64 --tg 128 --threads 8
+```
+
+Defaults now active with `STRATA_NEMO_HOT_MB=3072`:
+
+- staged page-cache warm on (`STRATA_NEMO_WARM=0` to disable);
+- async route-history prefetch on (`STRATA_NEMO_PREFETCH=0` to disable);
+- hot cache adapts every 16 decode tokens (`STRATA_NEMO_HOT_EVERY=0` for static).
+
+`STRATA_NEMO_HOT_MB` itself remains **opt-in** (default 0) so the stream/cache
+feature does not change default runs that do not want the extra VRAM cache.
+For slightly more freed memory, `STRATA_NEMO_HOT_MB=2432` measured similar
+decode speed (39.4 tok/s, 153 miss events) at tg128.
+
+## Open items / next steps
+
+1. True next-layer route prediction and/or asynchronous GPU upload of predicted
+   expert misses to avoid the first-use auto-fill dip; currently only page-cache
+   prefetch and previous-route prefetch exist.
+2. If the stream path is revisited: benchmark cold storage on an uncompressed
+   model copy, and convert `StreamCache` to read directly into existing mapped
+   `HostStage`/`HostCache` cells to remove the double copy; keep
+   `STRATA_NEMO_STREAM` default off until cold measurements and parity pass.
+3. Optional standalone upstream #698/#699/#702 Vulkan MTP/decode kernels only if
+   a benchmark shows a gap; do not port the larger refactor stack.
+4. Benchmark `STRATA_NEMO_HOT_EVERY` and `HOT_MB` across longer generations for
+   final tuning; current data is `--tg 32`/`--tg 128` bench prose.
+5. Cleanup temporary investigation directories when no longer needed:
+   `/tmp/inferrax`, `/tmp/rs-upstream`; keep `/tmp/rustingstrata-local-1.8.9-backup`
+   until a new good build/rollback point is confirmed.
