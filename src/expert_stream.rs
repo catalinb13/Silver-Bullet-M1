@@ -532,7 +532,9 @@ mod tests {
     use std::io::Write;
 
     fn fixture(len: usize) -> (Arc<File>, Vec<u8>, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("strata-expert-stream-{}-{}", std::process::id(), len));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("strata-expert-stream-{}-{}-{}", std::process::id(), len, seq));
         let bytes: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) % 251) as u8).collect();
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(&bytes).unwrap();
@@ -642,6 +644,7 @@ mod tests {
         let mut unknown = [0u8; 8];
         assert!(sources.spans_for(&unknown).is_none());
         unknown[0] = 1;
+        assert!(sources.spans_for(&unknown).is_none());
         drop(cache);
         let _ = file;
         std::fs::remove_file(path).ok();

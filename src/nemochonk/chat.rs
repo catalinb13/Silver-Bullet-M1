@@ -89,6 +89,20 @@ pub fn render(msgs: &[Msg], tools: &[Json], effort: &str) -> Result<String> {
     Ok(s)
 }
 
+/// Prompt token count for `/v1/messages/count_tokens` using the same rendering and tool paging as
+/// `serve_with_stats`, so an Anthropic-shaped client can size a context for NemoChonk's OpenAI endpoint.
+pub fn count_tokens(tok: &Tokenizer, q: &crate::serve::ChatRequest, think_default: bool) -> Result<usize> {
+    let eff = effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref());
+    let read_lines = std::env::var("STRATA_NEMO_READ_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let page = read_page_size(&q.tools, read_lines);
+    let paged = page.map(|lines| paged_tools(&q.tools, lines));
+    let definitions = paged.as_deref().unwrap_or(&q.tools);
+    let text = render(&q.messages, definitions, eff)?;
+    let ids = tok.encode(&text)?;
+    ensure!(!ids.is_empty(), "cannot encode prompt");
+    Ok(ids.len())
+}
+
 /// The calls of a reply, one `name[ARGS]{json}` body each (the text after each `[TOOL_CALLS]` token): (name,
 /// arguments) each. Drops malformed bodies (no `[ARGS]`, names a tool outside `tools`, or arguments not a JSON object)
 /// while keeping valid sibling calls in a parallel batch, and logs any skipped body; returns None only when no valid
@@ -2032,10 +2046,20 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         if let Some(st) = &stats {
             st.lock().unwrap().start_prefill(ids.len().saturating_sub(keep));
         }
+        let progress = (q.stream && q.return_progress).then(|| {
+            let first = json!({"id": resp_id, "object": "chat.completion.chunk", "created": created, "model": name,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null}]});
+            (ids.len(), keep, first)
+        });
         let logits = if let Some(lg) = cached_logits.take() {
+            if let Some((total, cached, mut ch)) = progress.clone() {
+                ch["prompt_progress"] = json!({"total": total, "cache": cached, "processed": total,
+                    "time_ms": t.elapsed().as_millis() as u64});
+                let _ = write!(c, "data: {ch}\n\n");
+            }
             lg
         } else {
-            let prefill_res = crate::serve::alive_cancel(c, q.stream, |dead| -> Result<Option<Vec<f32>>> {
+            let prefill_res = crate::serve::alive_cancel_with_progress(c, q.stream, progress, |dead| -> Result<Option<Vec<f32>>> {
                 use std::sync::atomic::Ordering::Relaxed;
                 let mut segs: Vec<(usize, usize, bool)> = Vec::new();
                 if need_anchor {
@@ -2080,7 +2104,16 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                 Ok(last_out)
             });
             match prefill_res {
-                Ok(Some(lg)) => lg,
+                Ok(Some(lg)) => {
+                    if q.stream && q.return_progress {
+                        let ch = json!({"id": resp_id, "object": "chat.completion.chunk", "created": created, "model": name,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": null}, "finish_reason": null}],
+                            "prompt_progress": {"total": ids.len(), "cache": keep, "processed": ids.len(),
+                                "time_ms": t.elapsed().as_millis() as u64}});
+                        let _ = write!(c, "data: {ch}\n\n");
+                    }
+                    lg
+                }
                 Ok(None) => {
                     cancelled = true;
                     vec![]
@@ -2299,6 +2332,18 @@ mod tests {
         let mut img = m("user", "a");
         img.images.push("x".into());
         assert!(render(&[img], &[], "low").is_err());
+    }
+
+    #[test]
+    fn count_tokens_matches_rendered_prompt() {
+        let tok = tekken();
+        let q = crate::serve::chat_request(br#"{"messages":[{"role":"system","content":"S"},{"role":"user","content":"hi"}],"reasoning_effort":"max"}"#).unwrap();
+        let want = tok.encode(&render(&q.messages, &q.tools, "max").unwrap()).unwrap().len();
+        assert_eq!(count_tokens(&tok, &q, true).unwrap(), want);
+        let tools = br#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}}}}]"#;
+        let q = crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":{},"think":false}}"#, std::str::from_utf8(tools).unwrap()).as_bytes()).unwrap();
+        let want = tok.encode(&render(&q.messages, &q.tools, "low").unwrap()).unwrap().len();
+        assert_eq!(count_tokens(&tok, &q, true).unwrap(), want);
     }
 
     #[test]

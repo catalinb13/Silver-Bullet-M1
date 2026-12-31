@@ -202,8 +202,18 @@ fn settings() -> &'static Mutex<(bool, Duration, bool, bool)> {
     SETTINGS.get_or_init(|| Mutex::new((false, Duration::from_millis(500), false, false)))
 }
 
+#[cfg(test)]
+thread_local! {
+    // Unit tests run in parallel, while the real server serves one prompt at a time. Only the
+    // thread inside `alive_progress` owns the shared counters under cfg(test), so unrelated
+    // model tests cannot perturb its progress samples.
+    static TEST_PROGRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Counts `n` prompt tokens that ran through the model.
 pub fn prefilled(n: usize) {
+    #[cfg(test)]
+    if !TEST_PROGRESS.with(|p| p.get()) { return; }
     PREFILLED.fetch_add(n, Relaxed);
 }
 
@@ -216,13 +226,24 @@ static REUSED: AtomicUsize = AtomicUsize::new(usize::MAX);
 static REUSED_BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// Forgets the previous prompt's cache count, before a new one starts.
-pub fn reuse_reset() { REUSED.store(usize::MAX, Release); }
+pub fn reuse_reset() {
+    REUSED.store(usize::MAX, Release);
+    #[cfg(test)]
+    TEST_PROGRESS.with(|p| p.set(false));
+}
 
 /// The running prompt takes `n` tokens from the cache; call before the rest runs.
 pub fn reused(n: usize) {
     REUSED_BASE.store(PREFILLED.load(Relaxed), Relaxed);
     REUSED.store(n, Release);
+    #[cfg(test)]
+    TEST_PROGRESS.with(|p| p.set(true));
 }
+
+/// Ends the thread-local progress ownership of a test request after `alive_progress` joins its
+/// sampler, so an unrelated test scheduled on this worker thread cannot count into it.
+#[cfg(test)]
+pub fn test_progress_end() { TEST_PROGRESS.with(|p| p.set(false)); }
 
 /// `(cached, read since)` of the running prompt, once its cache count is known.
 pub fn reuse_progress() -> Option<(usize, usize)> {

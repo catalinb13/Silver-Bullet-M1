@@ -4043,12 +4043,28 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // this thread covers a server with no model or one loading. Two looks 0.2 s apart cover a connection counted
             // just before the signal, and the model thread gets 3 s to save first.
             let oc = open_conns.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(200));
-                if !stop.load(Relaxed) { continue; }
-                let n = oc.load(Relaxed);
-                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load(Relaxed) == 0 { std::thread::sleep(Duration::from_secs(3)); say!("stopped"); std::process::exit(0); } }
-                else { say!("stopping: {n} requests to finish"); std::thread::sleep(Duration::from_secs(5)); }
+            std::thread::spawn(move || {
+                let mut quiet: Option<Instant> = None;
+                let mut noted: Option<Instant> = None;
+                loop {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if !stop.load(Relaxed) { quiet = None; continue; }
+                    let n = oc.load(Relaxed);
+                    if n == 0 {
+                        // A connection counted just before SIGTERM is covered by the quiet window, and
+                        // the model thread gets 3 s to drop the model and save its expert profile first.
+                        if quiet.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
+                            say!("stopped");
+                            std::process::exit(0);
+                        }
+                    } else {
+                        quiet = None;
+                        if noted.is_none_or(|last| last.elapsed() >= Duration::from_secs(5)) {
+                            say!("stopping: {n} requests to finish");
+                            noted = Some(Instant::now());
+                        }
+                    }
+                }
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
                 let mut c = match conn { Ok(c) => c, Err(e) => { say!("request {i}: {e:#}"); continue } };
@@ -7467,10 +7483,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("POST", "/v1/messages/count_tokens") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
-            let muse = matches!(l.r, Runner::Own(_)) && rusting_strata::gguf::Gguf::arch(&l.target.path).as_deref() == Some(rusting_strata::muse_glimmer::ARCH);
-            if !muse && anthropic_refused(&mut w, &l.r) { return Ok(()); }
+            let arch = rusting_strata::gguf::Gguf::arch(&l.target.path);
+            let muse = matches!(l.r, Runner::Own(_)) && arch.as_deref() == Some(rusting_strata::muse_glimmer::ARCH);
+            let nemochonk = matches!(l.r, Runner::Own(_)) && arch.as_deref() == Some(rusting_strata::nemochonk::ARCH);
+            if !muse && !nemochonk && anthropic_refused(&mut w, &l.r) { return Ok(()); }
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
+                if nemochonk {
+                    return rusting_strata::nemochonk::chat::count_tokens(l.tok, &req, e.think_default);
+                }
                 if muse {
                     let effort = rusting_strata::muse_glimmer::effort_for(Some(req.think.unwrap_or(e.think_default)), req.reasoning_effort.as_deref());
                     let prompt = rusting_strata::muse_glimmer::render(&req.messages, &req.tools, effort);

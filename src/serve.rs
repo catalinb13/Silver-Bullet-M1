@@ -268,6 +268,13 @@ pub fn gone_safe(c: &std::net::TcpStream) -> bool {
 /// Runs `f` while sending SSE keep-alives every 15 s (when `stream` is true) and flipping the passed
 /// `dead` flag immediately if writing fails or the peer disconnects.
 pub fn alive_cancel<T>(c: &std::net::TcpStream, stream: bool, f: impl FnOnce(&std::sync::atomic::AtomicBool) -> T) -> T {
+    alive_cancel_with_progress(c, stream, None, f)
+}
+
+/// `alive_cancel`, also sending llama.cpp `prompt_progress` chunks while `f` runs when `progress` is
+/// `Some((total, cached, first_chunk))`. The response head must already be written. The caller writes the final
+/// `processed == total` progress chunk on success so a cancelled/failed prefill never claims the whole prompt.
+pub fn alive_cancel_with_progress<T>(c: &std::net::TcpStream, stream: bool, progress: Option<(usize, usize, Value)>, f: impl FnOnce(&std::sync::atomic::AtomicBool) -> T) -> T {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let dead = AtomicBool::new(false);
@@ -275,17 +282,39 @@ pub fn alive_cancel<T>(c: &std::net::TcpStream, stream: bool, f: impl FnOnce(&st
         return f(&dead);
     }
     let (tx, rx) = std::sync::mpsc::channel::<()>();
-    std::thread::scope(|s| {
+    #[cfg(test)]
+    crate::term::reuse_reset();
+    let base = progress.as_ref().map(|_| crate::term::prefilled_count());
+    let r = std::thread::scope(|s| {
         let dead_ref = &dead;
         s.spawn(move || {
             let mut c = c;
-            let mut last = std::time::Instant::now();
+            let mut progress = progress;
+            let mut sent: Option<usize> = None;
+            let start = std::time::Instant::now();
+            let mut last = start;
             loop {
                 match rx.recv_timeout(std::time::Duration::from_millis(500)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         if gone_safe(c) {
                             dead_ref.store(true, Relaxed);
                             break;
+                        }
+                        if let Some((total, cached, chunk)) = progress.as_mut() {
+                            let read = crate::term::prefilled_count().saturating_sub(base.unwrap_or(0));
+                            let processed = cached.saturating_add(read).min(*total);
+                            if sent != Some(processed) {
+                                sent = Some(processed);
+                                let mut ch = chunk.clone();
+                                ch["prompt_progress"] = serde_json::json!({"total": total, "cache": cached,
+                                    "processed": processed, "time_ms": start.elapsed().as_millis() as u64});
+                                if write!(c, "data: {ch}\n\n").is_err() {
+                                    dead_ref.store(true, Relaxed);
+                                    break;
+                                }
+                                last = std::time::Instant::now();
+                                continue;
+                            }
                         }
                         if last.elapsed() >= KEEP {
                             last = std::time::Instant::now();
@@ -302,7 +331,10 @@ pub fn alive_cancel<T>(c: &std::net::TcpStream, stream: bool, f: impl FnOnce(&st
         let r = f(&dead);
         drop(tx);
         r
-    })
+    });
+    #[cfg(test)]
+    crate::term::test_progress_end();
+    r
 }
 
 /// The longest time a stream sends nothing.
@@ -356,7 +388,7 @@ pub fn alive_progress<T: Prefilled>(c: &std::net::TcpStream, total: usize, mut c
     use std::sync::mpsc::RecvTimeoutError;
     crate::term::reuse_reset();
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
-    std::thread::scope(|s| {
+    let r = std::thread::scope(|s| {
         s.spawn(move || {
             let mut c = c;
             let start = std::time::Instant::now();
@@ -388,7 +420,10 @@ pub fn alive_progress<T: Prefilled>(c: &std::net::TcpStream, total: usize, mut c
         let r = f();
         let _ = tx.send(r.read_whole());
         r
-    })
+    });
+    #[cfg(test)]
+    crate::term::test_progress_end();
+    r
 }
 
 /// What `alive_progress` needs to know of a finished prompt phase: whether all of the prompt was read.
@@ -2123,6 +2158,26 @@ mod progress_tests {
     fn counts(c: &serde_json::Value) -> (Option<u64>, Option<u64>, Option<u64>) {
         let p = &c["prompt_progress"];
         (p["total"].as_u64(), p["cache"].as_u64(), p["processed"].as_u64())
+    }
+
+    #[test]
+    fn cancelled_prefill_reports_progress_before_finishing() {
+        let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let server = l.accept().unwrap().0;
+        let r = super::alive_cancel_with_progress(&server, true, Some((100, 40, serde_json::json!({}))), |_dead| {
+            crate::term::reused(40);
+            crate::term::prefilled(20);
+            std::thread::sleep(Duration::from_millis(650));
+        });
+        drop(server);
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        let p: serde_json::Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(p["prompt_progress"]["processed"], 60);
+        assert_eq!(p["prompt_progress"]["cache"], 40);
+        assert!(r == ());
     }
 
     #[test]
