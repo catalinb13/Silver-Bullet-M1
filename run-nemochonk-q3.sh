@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# RustingStrata on NemoChonk Q3 (M1 Max / Borealis). Pins to the 8 performance cores (CPU2-9; CPU0-1 are E-cores),
-# keeps the routed experts resident within the weight budget, and enables NemoChonk's grouped Vulkan decode path.
+# Silver Bullet - M1: RustingStrata on NemoChonk Q3 (M1 Max / Aurora Linux / Borealis AGX).
+# Pins to the 8 performance cores (CPU2-9 unless NEMO_CPUS is set; CPU0-1 are E-cores), keeps routed experts resident
+# within the weight budget, and enables NemoChonk's grouped Vulkan decode path.
 # Usage: ./run-nemochonk-q3.sh bench --model "$MODEL" --gpu --backend vulkan --ctx 2048 --pp 64 --tg 16
+# Models live under ${STRATA_MODELS_DIR:-$XDG_DATA_HOME/rusting_strata/models}/nemochonk (see fetch-models.sh);
+# override with NEMO_MODEL / NEMO_DRAFT_MODEL.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")" && pwd)"
 BIN="${NEMO_BIN:-$ROOT/target/release/rustingstrata}"
-MODEL="${NEMO_MODEL:-~/Projects/nemochonk-aurora/runtime-nocow/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf}"
+MODELS_DIR="${STRATA_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/rusting_strata/models}/nemochonk"
+MODEL="${NEMO_MODEL:-$MODELS_DIR/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf}"
 export STRATA_PRELOAD=0
 export STRATA_NEMO_FAST=1
 export STRATA_VK_MM=1
@@ -74,6 +78,9 @@ fi
 #   STRATA_VK_PRIORITY=medium|low to override the auto-enabled high priority (requires cap_sys_nice+ep).
 if [[ ${1:-} == generate || ${1:-} == serve ]]; then
     export STRATA_NEMO_FUSE_VERIFY="${STRATA_NEMO_FUSE_VERIFY:-1}"
+    # A .safetensors DFlash2 checkpoint is converted natively on first use. Keep Q8_0 as the
+    # on-disk conversion (the in-memory Q4/Q5/Q6 repack is controlled by STRATA_DFLASH_Q4/Q5/Q6).
+    export STRATA_DFLASH_Q8="${STRATA_DFLASH_Q8:-1}"
     if [[ -n ${STRATA_DFLASH_Q6:-} && ${STRATA_DFLASH_Q6} != 0 ]]; then
         unset STRATA_DFLASH_Q4 STRATA_DFLASH_Q5
         export STRATA_DFLASH_Q6=1
@@ -106,7 +113,7 @@ if [[ ${1:-} == generate || ${1:-} == serve ]]; then
 fi
 # In generate/serve mode, auto-attach DFlash2 unless the caller passed a draft/MTP model
 # or set STRATA_DFLASH=0; also auto-attach suffix cap 3 when no --spec-type was given.
-DRAFT_MODEL="${NEMO_DRAFT_MODEL:-~/Projects/nemochonk-aurora/runtime-nocow/dflash2-nemochonk/model-dflash-q8_0.gguf}"
+DRAFT_MODEL="${NEMO_DRAFT_MODEL:-$MODELS_DIR/dflash2-nemochonk}"
 extra_args=()
 has_draft=0
 has_mtp=0
@@ -143,9 +150,15 @@ fi
 # Inject the default model unless the caller passed one.
 has_model=0
 for a in "$@"; do case "$a" in --model|--model=*) has_model=1;; esac; done
+# Pin to the performance cores on M1 Max Aurora Linux when taskset and that CPU range exist.
+CPUS="${NEMO_CPUS:-2-9}"
+PIN=()
+if [[ -n "$CPUS" ]] && command -v taskset >/dev/null 2>&1 && taskset -c "$CPUS" true 2>/dev/null; then
+    PIN=(taskset -c "$CPUS")
+fi
 if [ "$#" -ge 1 ] && [ "${1#-}" = "$1" ]; then
     sub="$1"; shift
     if (( ! has_model )); then extra_args+=(--model "$MODEL"); fi
-    exec taskset -c 2-9 "${RUN_BIN[@]}" "$sub" "${extra_args[@]}" "$@"
+    exec "${PIN[@]}" "${RUN_BIN[@]}" "$sub" "${extra_args[@]}" "$@"
 fi
-exec taskset -c 2-9 "${RUN_BIN[@]}" "${extra_args[@]}" "$@"
+exec "${PIN[@]}" "${RUN_BIN[@]}" "${extra_args[@]}" "$@"

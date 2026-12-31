@@ -89,6 +89,22 @@ class Launcher(unittest.TestCase):
                     [sub, "--draft-model", "/dev/null", "--spec-type", "suffix",
                      "--spec-draft-n-max", "3", "--model", "custom.gguf"])
 
+    def test_script_uses_portable_draft_dir_and_q8_conversion(self):
+        with tempfile.TemporaryDirectory() as models:
+            draft_dir = Path(models) / "nemochonk" / "dflash2-nemochonk"
+            draft_dir.mkdir(parents=True)
+            probe = self.ns["STATE_DIR"] / "arg-probe"
+            probe.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\nprintf 'Q8=%s\\n' \"${STRATA_DFLASH_Q8:-}\"\n")
+            probe.chmod(0o755)
+            got = self.run_script(["serve", "--model", "custom.gguf"], {
+                "NEMO_BIN": str(probe),
+                "NEMO_DRAFT_MODEL": "",
+                "STRATA_MODELS_DIR": models,
+            })
+            i = got.index("--draft-model")
+            self.assertEqual(got[i + 1], str(draft_dir))
+            self.assertIn("Q8=1", got)
+
     def test_script_suffix_overrides_and_disable(self):
         self.assertEqual(self.run_script(["serve", "--model", "custom.gguf"], {"STRATA_NEMO_SUFFIX": "0"}),
                 ["serve", "--draft-model", "/dev/null", "--model", "custom.gguf"])
@@ -205,7 +221,7 @@ class Launcher(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        cfg = dict(self.ns["DEFAULT_CFG"], addr=f"127.0.0.1:{port}")
+        cfg = dict(self.ns["DEFAULT_CFG"], addr=f"127.0.0.1:{port}", dflash=False)
         self.ns["BIN_PATH"] = Path("/bin/true")
         self.ns["wait_for_pressure"] = lambda: 0
         ok, msg = self.ns["start_server"](cfg)

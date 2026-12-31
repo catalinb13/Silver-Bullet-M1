@@ -930,6 +930,15 @@ pub fn convert_safetensors_eagle3_to_gguf(
     Ok(())
 }
 
+/// Whether a DFlash conversion should quantize draft layers to Q4_0 instead of Q8_0.
+/// An explicit `q8_0` output filename wins over `STRATA_DFLASH_Q4`: the runtime repacks Q8_0 sources to
+/// Q4_0 SoA in memory when `STRATA_DFLASH_Q4` is set, so keep the on-disk checkpoint as Q8_0 for that
+/// repack (and for `--quant q8/q5/q6`) instead of baking Q4_0 into a file named `q8_0`.
+fn dflash_out_uses_q4(out_gguf: &Path, q4_env: bool) -> bool {
+    let name = out_gguf.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    name.contains("q4_0") || (!name.contains("q8_0") && q4_env)
+}
+
 /// Convert a HuggingFace `DFlashDraftModel` `.safetensors` checkpoint + `config.json` into a Q8_0 GGUF v3 file.
 ///
 /// 2D projections (`fc.weight`, per-layer `q/k/v/o_proj` and `gate/up/down_proj`) are quantized to `Q8_0` (`cols % 32 == 0`)
@@ -993,8 +1002,7 @@ pub fn convert_safetensors_dflash_to_gguf(
     let mmap = unsafe { Mmap::map(&st_file)? };
     let tensors = parse_safetensors(&mmap, st_path)?;
 
-    let use_q4 = out_gguf.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.contains("q4_0"))
-        || std::env::var_os("STRATA_DFLASH_Q4").is_some_and(|v| v != "0");
+    let use_q4 = dflash_out_uses_q4(out_gguf, std::env::var_os("STRATA_DFLASH_Q4").is_some_and(|v| v != "0"));
     let blk_ty = if use_q4 { GGML_TYPE_Q4_0 } else { GGML_TYPE_Q8_0 };
     let mut prepared: Vec<(String, Vec<u64>, u32, Cow<'_, [u8]>)> = Vec::with_capacity(3 + 10 * n_layer as usize);
     let mut push_t = |hf_name: &str, gguf_name: String, dst_ty: u32| -> anyhow::Result<()> {
@@ -1730,5 +1738,20 @@ mod tests {
         ).unwrap();
         drop(g2);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+
+#[cfg(test)]
+mod dflash_out_tests {
+    use super::dflash_out_uses_q4;
+    use std::path::Path;
+
+    #[test]
+    fn q8_output_name_wins_over_q4_env() {
+        assert!(!dflash_out_uses_q4(Path::new("/m/model-dflash-q8_0.gguf"), true));
+        assert!(dflash_out_uses_q4(Path::new("/m/model-dflash-q4_0.gguf"), false));
+        assert!(dflash_out_uses_q4(Path::new("/m/other.gguf"), true));
+        assert!(!dflash_out_uses_q4(Path::new("/m/other.gguf"), false));
     }
 }
