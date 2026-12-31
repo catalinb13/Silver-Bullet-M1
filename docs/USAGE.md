@@ -413,9 +413,11 @@ flags work with the Qwen-family models only.
   measured fastest on repetitive prompts (see [SILVER_BULLET_M1.md](SILVER_BULLET_M1.md)).
 - `run-nemochonk-q3.sh` and `nemo-launcher` default to DFlash2 + suffix cap 3 for NemoChonk (`--spec-type none` or
   `STRATA_NEMO_SUFFIX=0` disables suffix; `--no-dflash` / `STRATA_DFLASH=0` disables the drafter). They also default to
-  the 16-layer partial-residency profile (`STRATA_NEMO_PRELOAD_LAYERS=7`, `STRATA_NEMO_ZERO_COPY_MB=24576`,
-  `STRATA_NEMO_HOT_MB=3072`, 16 mapped + 5 staged layers with hot-expert cache and default page warm/prefetch);
-  override with the env vars or launcher keys `preload_layers`, `zero_copy_mb`, `hot_mb`.
+  the swept partial-residency profile: `STRATA_NEMO_PRELOAD_LAYERS=23`, `STRATA_NEMO_ZERO_COPY_MB=0`,
+  `STRATA_NEMO_HOT_MB=0` (23 resident + 5 staged MoE layers at `gpu_fraction=0.78`, ~7 GiB peak freed,
+  page warm/prefetch on, hot cache off); override with the env vars or launcher keys `preload_layers`,
+  `zero_copy_mb`, `hot_mb` (`PRELOAD_LAYERS=22` frees ~8.4 GiB; `PRELOAD_LAYERS=999 ZERO_COPY_MB=999999
+  HOT_MB=0` restores 28/28).
 - Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
   `--mtp-model` with a warning.
 

@@ -10,14 +10,19 @@ export STRATA_PRELOAD=0
 export STRATA_NEMO_FAST=1
 export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
-# 16-layer partial-residency default on NemoChonk Q3: 7 resident preload layers + 24,576 MiB
-# read-only mapped cap = 16 mapped + 5 staged layers (~5.7-6.6 GiB freed). The bounded
-# hot-expert cache covers 3,072 MiB of staged experts. Staged-page warm and route-history
-# prefetch are on by default when layers are staged (STRATA_NEMO_WARM=0 / STRATA_NEMO_PREFETCH=0).
-# Set STRATA_NEMO_PRELOAD_LAYERS=999 STRATA_NEMO_ZERO_COPY_MB=0 STRATA_NEMO_HOT_MB=0 for full 28/28.
-export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-7}"
-export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-24576}"
-export STRATA_NEMO_HOT_MB="${STRATA_NEMO_HOT_MB:-3072}"
+# Partial-residency default on NemoChonk Q3 (swept with DFlash2 + suffix cap 3):
+# fill the device weight budget with resident preloaded layers instead of splitting
+# zero-copy mapped + resident layers. 23 MoE layers (36,132 MiB) stay resident and the
+# remaining 5 are staged, freeing ~7 GiB peak memory (~41.7 GiB vs ~48.8 GiB for 28/28)
+# while keeping decode within ~5-7% of all-resident. Zero-copy mapping is off
+# (ZERO_COPY_MB=0) and the hot-expert cache is off (HOT_MB=0; HOT_MB=3072 measured
+# slower with speculative verify). Staged-page warm and route-history prefetch stay
+# on by default when layers are staged (STRATA_NEMO_WARM=0 / STRATA_NEMO_PREFETCH=0).
+# Overrides: STRATA_NEMO_PRELOAD_LAYERS=22 -> ~8.4 GiB freed; for 28/28 use
+# STRATA_NEMO_PRELOAD_LAYERS=999 STRATA_NEMO_ZERO_COPY_MB=999999 STRATA_NEMO_HOT_MB=0.
+export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-23}"
+export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-0}"
+export STRATA_NEMO_HOT_MB="${STRATA_NEMO_HOT_MB:-0}"
 # The one-time preload decompression can briefly raise PSI or swap a page out;
 # keep all MoE layers resident instead of stranding layers on CPU/staging.
 export STRATA_NEMO_SWAP_DELTA_MAX_MB="${STRATA_NEMO_SWAP_DELTA_MAX_MB:-1024}"

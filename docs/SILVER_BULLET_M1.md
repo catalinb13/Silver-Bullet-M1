@@ -10,7 +10,7 @@ The repository keeps three local branches:
 
 | Branch | Role | Head at session end |
 |---|---|---|
-| `main` | Silver Bullet M1 fork; all production wins land here | `64517b94` + 16-layer default config |
+| `main` | Silver Bullet M1 fork; all production wins land here | `f6253eb1` + combined sweep defaults |
 | `backup/main` | Previous local `main` before the fork branch became main | `ee77a7cc` |
 | `experiment` | Scratch branch for trials; only measured wins are ported to `main` | `6084e773` |
 
@@ -172,13 +172,13 @@ Notes:
 - Recommended balanced config before hot-cache work:
   `STRATA_NEMO_PRELOAD_LAYERS=7 STRATA_NEMO_ZERO_COPY_MB=29000` (2 staged,
   ~3.2 GiB freed, prefill ~98%/decode ~86% of baseline).
-- **Now the committed default**: `run-nemochonk-q3.sh` and `nemo-launcher`
-  default to `STRATA_NEMO_PRELOAD_LAYERS=7`, `STRATA_NEMO_ZERO_COPY_MB=24576`,
-  `STRATA_NEMO_HOT_MB=3072` (16 mapped + 5 staged; ~5.7-6.6 GiB freed;
-  staged-page warm and route-history prefetch default-on; stream remains
-  opt-in). Override with the env vars (e.g. `PRELOAD_LAYERS=999 ZERO_COPY_MB=0
-  HOT_MB=0` for 28/28) or launcher config keys `preload_layers`,
-  `zero_copy_mb`, `hot_mb`.
+- Historical default briefly set `PRELOAD_LAYERS=7 ZERO_COPY_MB=24576
+  HOT_MB=3072` (16 mapped + 7 resident + 5 staged); the combined DFlash2 +
+  suffix sweep in §10 superseded it with `PRELOAD_LAYERS=23`,
+  `ZERO_COPY_MB=0`, `HOT_MB=0` (23 resident + 5 staged, hot cache off, ~7 GiB
+  freed, ~5-7% decode delta vs 28/28). Override via env or launcher config keys
+  `preload_layers`, `zero_copy_mb`, `hot_mb`; for full 28/28 use
+  `PRELOAD_LAYERS=999 ZERO_COPY_MB=999999 HOT_MB=0`.
 
 ### 6. Bounded hot-expert cache for staged layers (`0308b913`)
 
@@ -250,8 +250,7 @@ experts are resident at each moment.
   disables. It skips resident/cached experts, so hot-cache configs do almost no
   extra work; it is route-history prediction (previous token/upcoming layers),
   not an actual next-layer gate prediction.
-- Final measured config (now the default in `run-nemochonk-q3.sh` and
-  `nemo-launcher`):
+- Historical 16-layer measured config (superseded by §10's combined sweep):
   `STRATA_NEMO_PRELOAD_LAYERS=7 STRATA_NEMO_ZERO_COPY_MB=24576
   STRATA_NEMO_HOT_MB=3072` (warm + prefetch on):
   - `bench --pp 64 --tg 32`: **prefill 188.3 tok/s; decode 41.2 (37.3–43.2) tok/s**
@@ -408,19 +407,20 @@ Measured (COMMON env, `--ctx 2048 --threads 8 -n 128`, greedy unless noted):
 Tests: `forge test --lib nemochonk` 72/72; `ops` new filtered-accept parity
 test passes; `memory` reserve-width test extended and passes.
 
-### Default DFlash2 + suffix + 16-layer configuration
+### Default DFlash2 + suffix + partial-residency configuration
 
-- Defaults also enable the 16-layer partial-residency profile:
-  `STRATA_NEMO_PRELOAD_LAYERS=7`, `STRATA_NEMO_ZERO_COPY_MB=24576`,
-  `STRATA_NEMO_HOT_MB=3072` (16 mapped + 5 staged layers, ~5.7-6.6 GiB freed;
-  page warm and prefetch default-on; stream remains opt-in). Override via env
-  or launcher config keys `preload_layers`, `zero_copy_mb`, `hot_mb`.
-  A cold-start `run-nemochonk-q3.sh generate --ctx 2048 --threads 8 -n 16
-  --temp 0` smoke with these defaults logged 16 read-only mapped layers,
-  3584 resident pairs, `expert coverage 23/28 layers (5 staged)`, 8160 MiB
-  staged pages warmed, and DFlash2 loaded. The throughput numbers above were
-  measured on the 28/28 profile; the combined 16-layer DFlash2+suffix profile
-  is the new default but was not re-swept here.
+- After the combined sweep in §10, the default partial-residency profile is
+  **23 resident + 5 staged** with zero-copy mapping and hot cache off:
+  `STRATA_NEMO_PRELOAD_LAYERS=23`, `STRATA_NEMO_ZERO_COPY_MB=0`,
+  `STRATA_NEMO_HOT_MB=0` (~7 GiB peak freed vs 28/28; staged-page warm and
+  route-history prefetch default-on; stream remains opt-in). Override via env
+  or launcher config keys `preload_layers`, `zero_copy_mb`, `hot_mb`. Earlier
+  in the same session the defaults were briefly the 16-layer profile
+  (`PRELOAD_LAYERS=7`, `ZERO_COPY_MB=24576`, `HOT_MB=3072`); that was
+  superseded because `HOT_MB=3072` regressed combined speculative decode and
+  the resident-preload profile is faster at similar peak memory. The hybrid
+  throughput numbers above were measured on 28/28; §10 reports the combined
+  sweep across prompts and memory profiles.
 - `run-nemochonk-q3.sh` now auto-attaches DFlash2 and
   `--spec-type suffix --spec-draft-n-max 3` for both `generate` and `serve`
   when no draft/MTP/spec-type was supplied. Overrides: `STRATA_DFLASH=0`
@@ -439,6 +439,72 @@ Practical recommendation: DFlash2 + `--spec-type suffix --spec-draft-n-max 3`
 is the default for repetitive work; do not expect standalone default-width
 suffix to beat plain decode because `nt > 4` leaves the direct verify path.
 
+### 10. Combined DFlash2 + suffix + partial-residency sweep (2026-12-31)
+
+All runs used the serving HTTP chat API through `run-nemochonk-q3.sh serve`
+with the default DFlash2 (`q4/B2/HR131072/H4096/adapt1/fuse_verify1`) and
+suffix cap 3 (unless noted), `--ctx 2048 --chunk 2048 --threads 8`,
+`STRATA_DS_GPU_FRACTION=0.78`, reload-or-warm per config, then a warmup and two
+measured 128-token requests per prompt. Prompts: CODE greedy/sampled, PROSE
+greedy/sampled, REPEAT greedy. Peak memory is the minimum `MemAvailable`
+polled every 0.1 s minus the pre-launch baseline; baseline full 28/28 was
+~48.8 GiB. `HOT_MB=0`, `ZERO_COPY_MB=0` except where noted; profiles differ by
+resident preload vs read-only mapped split.
+
+| Profile (`PRELOAD_LAYERS` / `ZERO_COPY_MB` / `HOT_MB`) | Mapped/resident/staged | Peak delta MiB (freed) | code_g | prose_g | repeat_g | code_s | prose_s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `999/999999/0` (28/28) | 21 / 7 / 0 | 48,827 (0) | 46.87 | 44.01 | 49.28 | 46.48 | 44.05 |
+| `999/0/0` (23 resident) | 0 / 23 / 5 | 41,766 (~6.9 GiB) | 43.86 | 40.52 | 46.34 | 40.16 | 44.23 |
+| `22/0/0` | 0 / 22 / 6 | 40,277 (~8.3 GiB) | 42.12 | 39.01 | 44.70 | — | — |
+| `21/0/0` | 0 / 21 / 7 | 38,677 (~9.9 GiB) | 39.37 | 37.35 | 42.09 | — | — |
+| `20/0/0` | 0 / 20 / 8 | 37,233 (~11.3 GiB) | 37.80 | 36.45 | 39.75 | — | — |
+| `7/31000/0` | 20 / 7 / 1 | 47,464 (~1.3 GiB) | 44.43 | 41.45 | 46.97 | — | — |
+| `7/29000/0` | 19 / 7 / 2 | 45,621 (~3.1 GiB) | 42.64 | 39.53 | 44.86 | — | — |
+| `7/28000/0` | 18 / 7 / 3 | 43,836 (~4.9 GiB) | 40.04 | 37.87 | 45.18 | — | — |
+| `7/26000/0` | 17 / 7 / 4 | 42,485 (~6.2 GiB) | 38.87 | 36.88 | 42.16 | — | — |
+| `7/24576/0` | 16 / 7 / 5 | 40,923 (~7.7 GiB) | 37.78 | 36.02 | 41.87 | 36.70 | 38.85 |
+| `7/24576/3072` (previous default) | 16 / 7 / 5 + hot | 43,709 (~5.0 GiB) | 24.41 | 33.12 | 35.80 | 24.53 | 35.39 |
+
+Key findings:
+
+- **Resident preload-first dominates the mapped/resident split** under combined
+  speculative decode: at 23/28 layers resident, decode is 43.9/40.5/46.3 on
+  CODE/PROSE/REPEAT with ~6.9 GiB freed, whereas the previous 16 mapped + 7
+  resident + 5 staged profile gets 37.8/36.0/41.9 at ~7.7 GiB freed and the
+  previous `HOT_MB=3072` default collapses to 24.4-35.8 tok/s while freeing
+  only ~5.0 GiB. The hot cache caused high miss/staging churn in speculative
+  verify (`HOT_ROUTES hits=746 misses=854`); static `HOT_EVERY=0` was equally
+  slow, so the hot cache is off by default again.
+- At the same ~7 GiB freed target, 23 resident + 5 staged is ~6 tok/s faster
+  than 16 mapped + 7 resident + 5 staged; 22 resident + 6 staged frees ~8.4
+  GiB at ~42/39/45 tok/s. The new default is `PRELOAD_LAYERS=23`,
+  `ZERO_COPY_MB=0`, `HOT_MB=0` (23 resident + 5 staged, ~7 GiB freed, ~93% of
+  full-resident decode).
+- DFlash2-only vs DFlash2+suffix on 23 resident: CODE greedy 44.19 vs 43.86
+  (within noise), PROSE 40.22 vs 40.52, REPEAT 44.14 vs 46.34, CODE sampled
+  41.34 vs 40.16, PROSE sampled 40.67 vs 44.23. On REPEAT the prior 28/28
+  suffix gain (48.5 -> 55.85 tok/s on raw `generate`) remains clear; under
+  the chat API template the suffix gain is smaller/noisier.
+- HR65536 vs HR131072 was within noise on both 28/28 (45.84/44.78/49.83 vs
+  46.87/44.01/49.28) and 16 mapped (37.08/36.54/42.09 vs 37.78/36.02/41.87);
+  keep `HEAD_ROWS=131072`.
+- Outputs match full 28/28 where the staged path is numerically equivalent, but
+  5 staged layers can change near-tie greedy tokens (e.g. REPEAT digest differs
+  between 28/28 and 23-resident). This is the expected paired-verify/staged
+  numeric sensitivity documented earlier, not a load failure.
+- Earlier `PRELOAD_LAYERS=999 ZERO_COPY_MB=0 HOT_MB=0` suggestion was **wrong**
+  for restoring 28/28: with `ZERO_COPY_MB=0` and unlimited preload it becomes
+  23 resident + 5 staged. Use `ZERO_COPY_MB=999999` (or both `999/999999/0`) for
+  full 28/28.
+
+Validation after updating defaults: `bash -n run-nemochonk-q3.sh`;
+`python3 -B -m py_compile nemo-launcher tests/launcher.py`;
+`python3 -B tests/launcher.py` 11/11; the 0.78 sweeps above confirm 23/28
+coverage (5 staged), and a cold-start `run-nemochonk-q3.sh generate` smoke
+with the new defaults logged `11776 of 14336 expert pairs resident`, `expert
+coverage 23/28 layers (5 staged)`, `warmed 7248 MiB`, and DFlash2 loaded;
+`git diff --check` clean.
+
 ## Recommended production invocation
 
 ```bash
@@ -446,24 +512,21 @@ STRATA_PRELOAD=0 STRATA_NEMO_FAST=1 STRATA_VK_MM=1 STRATA_VK_COOP_A8=1 \
 STRATA_DS_GPU_FRACTION=0.78 \
 STRATA_NEMO_PRESSURE_SOME_MAX=25 STRATA_NEMO_PRESSURE_FULL_MAX=25 \
 STRATA_NEMO_SWAP_DELTA_MAX_MB=1024 \
-STRATA_NEMO_PRELOAD_LAYERS=7 \
-STRATA_NEMO_ZERO_COPY_MB=24576 \
-STRATA_NEMO_HOT_MB=3072 \
+STRATA_NEMO_PRELOAD_LAYERS=23 \
+STRATA_NEMO_ZERO_COPY_MB=0 \
+STRATA_NEMO_HOT_MB=0 \
 taskset -c 2-9 ./target/release/rustingstrata bench \
   --model "$MODEL" --gpu --backend vulkan --ctx 2048 \
   --pp 64 --tg 128 --threads 8
 ```
 
-Defaults now active with `STRATA_NEMO_HOT_MB=3072`:
-
-- staged page-cache warm on (`STRATA_NEMO_WARM=0` to disable);
-- async route-history prefetch on (`STRATA_NEMO_PREFETCH=0` to disable);
-- hot cache adapts every 16 decode tokens (`STRATA_NEMO_HOT_EVERY=0` for static).
-
-`STRATA_NEMO_HOT_MB` itself remains **opt-in** (default 0) so the stream/cache
-feature does not change default runs that do not want the extra VRAM cache.
-For slightly more freed memory, `STRATA_NEMO_HOT_MB=2432` measured similar
-decode speed (39.4 tok/s, 153 miss events) at tg128.
+Defaults now active: staged page-cache warm on (`STRATA_NEMO_WARM=0` to
+disable), async route-history prefetch on (`STRATA_NEMO_PREFETCH=0` to
+disable), hot cache off (`STRATA_NEMO_HOT_MB=0`; it is opt-in and regressed
+combined DFlash2+suffix decode in the sweep). For ~8.4 GiB freed use
+`STRATA_NEMO_PRELOAD_LAYERS=22`; for 28/28 use
+`STRATA_NEMO_PRELOAD_LAYERS=999 STRATA_NEMO_ZERO_COPY_MB=999999
+STRATA_NEMO_HOT_MB=0`.
 
 ## Open items / next steps
 
