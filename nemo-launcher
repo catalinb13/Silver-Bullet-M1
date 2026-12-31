@@ -5,7 +5,7 @@ Zero external dependencies (Python 3 stdlib only: curses, urllib, subprocess).
 Usage:
   ./nemo-launcher              Launch interactive realtime TUI dashboard
   ./nemo-launcher start        Start server detached in the background
-  ./nemo-launcher stop         Gracefully stop the server (SIGTERM -> SIGKILL)
+  ./nemo-launcher stop         Gracefully stop the server (SIGTERM, optional --force)
   ./nemo-launcher restart      Restart server with current settings
   ./nemo-launcher status       Print one-shot glanceable status & metrics
   ./nemo-launcher logs [-f]    Show or follow server logs
@@ -26,6 +26,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -51,6 +52,7 @@ DEFAULT_CFG: dict[str, Any] = {
     "threads": 8,
     "vram_margin": 0,
     "gpu_fraction": "0.78",
+    "prose_tuning": False,
     "dflash": True,
     "dflash_quant": "q4",      # q4 | q5 | q6 | q8
     "dflash_block": 8,         # 2..16; adaptive controller sizes actual depth
@@ -63,8 +65,8 @@ DEFAULT_CFG: dict[str, Any] = {
     "suffix": True,            # context suffix drafting alongside DFlash2 (optimal)
     "suffix_draft_max": 15,    # max adaptive suffix depth (controller truncates false matches)
     "fuse_verify": True,       # fused target verify path
-    "preload_layers": 28,      # resident preload cap: fills budget (26 resident on 62 GiB) + 2 mapped
-    "zero_copy_mb": 4096,      # mapped layer read-only budget: covers remaining cold layers (28/28)
+    "preload_layers": 28,      # maximum resident layers, subject to the live memory budget
+    "zero_copy_mb": 4096,      # read-only mapping budget, typically two Q3 layers
     "hot_mb": 0,               # hot-expert cache off (3072 regressed combined DFlash2+suffix verify)
     "read_lines": 256,         # default read_file page size
     "cache_slots": 4,
@@ -76,6 +78,21 @@ DEFAULT_CFG: dict[str, Any] = {
     "pressure_relaxed": True,
     "verbose": False,
 }
+
+PROFILES = {
+    "tuned": {k: DEFAULT_CFG[k] for k in ("preload_layers", "zero_copy_mb", "hot_mb", "suffix_draft_max")},
+    "throughput": dict(preload_layers=28, zero_copy_mb=6144, hot_mb=0, suffix_draft_max=15),
+    "staged": dict(preload_layers=23, zero_copy_mb=0, hot_mb=0, suffix_draft_max=3),
+}
+
+# These profiles explicitly own the context, chunk and fraction as well as residency.
+PROFILES.update({
+    "m1-prose": dict(preload_layers=23, zero_copy_mb=3072, hot_mb=0, suffix_draft_max=15,
+                     ctx=180000, chunk=2048, gpu_fraction="0.82", prose_tuning=True),
+    "m1-32k": dict(PROFILES["throughput"], ctx=32768, chunk=512, gpu_fraction="0.90"),
+    "m1-180k": dict(PROFILES["throughput"], ctx=180000, chunk=512, gpu_fraction="0.81"),
+    "m1-desktop": dict(PROFILES["tuned"], ctx=180000, chunk=2048, gpu_fraction="0.78"),
+})
 
 SPARK = "▁▂▃▄▅▆▇█"
 
@@ -115,7 +132,7 @@ def validate_cfg(cfg: dict[str, Any]) -> str | None:
     if not isinstance(alias, str) or not alias or alias != alias.strip() or any(c.isspace() for c in alias):
         return "alias must be a non-empty model name without whitespace"
     for key, lo, hi in (
-        ("ctx", 64, 10_000_000), ("chunk", 1, 1_048_576), ("threads", 1, 512),
+        ("ctx", 64, 262_144), ("chunk", 1, 1_048_576), ("threads", 1, 512),
         ("vram_margin", 0, 1_000_000), ("dflash_head_rows", 1, 1_048_576),
         ("dflash_history", 1, 1_048_576), ("preload_layers", 0, 1_000_000),
         ("zero_copy_mb", 0, 10_000_000), ("hot_mb", 0, 10_000_000),
@@ -128,7 +145,7 @@ def validate_cfg(cfg: dict[str, Any]) -> str | None:
         v = cfg[key]
         if not is_int(v) or not lo <= v <= hi:
             return f"{key} must be an integer in {lo}..{hi}"
-    for key in ("dflash", "dflash_adapt", "suffix", "fuse_verify", "sidecache", "pressure_relaxed", "verbose"):
+    for key in ("prose_tuning", "dflash", "dflash_adapt", "suffix", "fuse_verify", "sidecache", "pressure_relaxed", "verbose"):
         if not isinstance(cfg.get(key), bool):
             return f"{key} must be true or false"
     if cfg.get("dflash_quant") not in ("q4", "q5", "q6", "q8"):
@@ -145,6 +162,10 @@ def validate_cfg(cfg: dict[str, Any]) -> str | None:
             v = float(cfg.get(key))
         except (TypeError, ValueError):
             return f"{key} must be a number"
+        if isinstance(cfg.get(key), bool):
+            return f"{key} must be a number"
+        if key == "dflash_q_scale" and not 0.05 <= v <= 20:
+            return "dflash_q_scale must be in 0.05..20"
         if not (v > 0 if positive else v >= 0) or v == float("inf") or v != v:
             return f"{key} must be a finite {'positive' if positive else 'non-negative'} number"
     frac = cfg.get("gpu_fraction")
@@ -159,7 +180,7 @@ def validate_cfg(cfg: dict[str, Any]) -> str | None:
     return None
 
 
-def load_cfg(warn: bool = True) -> dict[str, Any]:
+def load_cfg(warn: bool = True, strict: bool = False, sources: dict | None = None) -> dict[str, Any]:
     cfg = dict(DEFAULT_CFG)
     if CFG_FILE.exists():
         try:
@@ -169,12 +190,15 @@ def load_cfg(warn: bool = True) -> dict[str, Any]:
             for k, v in saved.items():
                 if k in DEFAULT_CFG:
                     cfg[k] = v
+                    if sources is not None: sources[k] = "saved"
             err = validate_cfg(cfg)
             if err:
+                if strict: raise ValueError(err)
                 if warn:
                     print(f"warning: {CFG_FILE}: {err}; using built-in defaults", file=sys.stderr)
                 return dict(DEFAULT_CFG)
         except Exception as exc:
+            if strict: raise ValueError(f"{CFG_FILE}: {exc}") from exc
             if warn:
                 print(f"warning: ignoring {CFG_FILE}: {exc}", file=sys.stderr)
             return dict(DEFAULT_CFG)
@@ -182,12 +206,14 @@ def load_cfg(warn: bool = True) -> dict[str, Any]:
 
 
 def save_cfg(cfg: dict[str, Any]) -> None:
-    try:
-        tmp = CFG_FILE.with_name(CFG_FILE.name + ".tmp")
-        tmp.write_text(json.dumps(cfg, indent=2) + "\n")
-        tmp.replace(CFG_FILE)
-    except Exception as exc:
-        print(f"warning: could not save {CFG_FILE}: {exc}", file=sys.stderr)
+    with tempfile.NamedTemporaryFile(dir=STATE_DIR, delete=False, mode="w") as out:
+        tmp = Path(out.name)
+        try:
+            print(json.dumps(cfg, indent=2), file=out)
+            out.flush()
+            tmp.replace(CFG_FILE)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def base_url(cfg: dict[str, Any]) -> str:
@@ -216,24 +242,47 @@ def rotate_log(path: Path, max_bytes: int = 16 << 20) -> bool:
     try:
         if path.exists() and path.stat().st_size > max_bytes:
             backup = path.with_name(path.name + ".1")
-            backup.unlink(missing_ok=True)
             path.replace(backup)
             return True
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"Log rotation failed: {exc}", file=sys.stderr)
     return False
+
+
+def write_log(stream, path: Path, limit: int = 16 << 20) -> None:
+    """Drain the engine pipe until EOF, keeping one bounded generation."""
+    out = path.open("ab", buffering=0)
+    try:
+        size = out.tell()
+        while chunk := stream.read1(65536):
+            while chunk:
+                if size >= limit:
+                    out.close()
+                    path.replace(path.with_name(path.name + ".1"))
+                    out = path.open("ab", buffering=0)
+                    size = 0
+                count = out.write(chunk[:limit - size])
+                if not count:
+                    raise OSError("no progress writing log")
+                size += count
+                chunk = chunk[count:]
+    finally:
+        out.close()
 
 
 def last_log_line(path: Path | None = None) -> str:
     path = LOG_FILE if path is None else path
     try:
-        lines = [ln.strip() for ln in path.read_text(errors="replace")[-8192:].splitlines() if ln.strip()]
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 8192))
+            lines = [ln.strip() for ln in stream.read().decode(errors="replace").splitlines() if ln.strip()]
         return lines[-1][:400] if lines else ""
     except Exception:
         return ""
 
 
 _child: subprocess.Popen | None = None
+_log_sink: subprocess.Popen | None = None
 
 
 def read_pid() -> int | None:
@@ -305,6 +354,10 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["STRATA_NEMO_PRELOAD_LAYERS"] = str(cfg.get("preload_layers", 28))
     env["STRATA_NEMO_ZERO_COPY_MB"] = str(cfg.get("zero_copy_mb", 4096))
     env["STRATA_NEMO_HOT_MB"] = str(cfg.get("hot_mb", 0))
+    if cfg.get("prose_tuning"):
+        env.setdefault("STRATA_DFLASH_SCORER", str(ROOT / "tools" / "df_scorer.json"))
+        env.setdefault("STRATA_NEMO_STAGE_MB", "512")
+        env.setdefault("STRATA_NEMO_PREFETCH", "0")
     env["STRATA_NEMO_READ_LINES"] = str(cfg["read_lines"])
     q = str(cfg["dflash_quant"]).lower()
     for k in ("STRATA_DFLASH_Q4", "STRATA_DFLASH_Q5", "STRATA_DFLASH_Q6"):
@@ -360,13 +413,32 @@ def build_cmd(cfg: dict[str, Any]) -> list[str]:
     return cmd
 
 
-def start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
+def start_server(cfg: dict[str, Any], *, restart=False, timeout=180, force=False) -> tuple[bool, str]:
     # Serialize the PID check and publication across dashboard and CLI launches.
     try:
         fd = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return _start_server(cfg)
+            try:
+                load_cfg(strict=True)
+            except ValueError as exc:
+                return False, f"Invalid saved config: {exc}"
+            if err := validate_cfg(cfg):
+                return False, f"Invalid config: {err}"
+            if restart and read_pid() is not None:
+                for path in (RUN_SCRIPT, BIN_PATH):
+                    if not path.is_file() or not os.access(path, os.X_OK):
+                        return False, f"Missing or non-executable: {path}"
+                ok, msg = stop_server(timeout=timeout, force=force)
+                if not ok:
+                    return ok, msg
+            ok, msg = _start_server(cfg)
+            if ok:
+                try:
+                    save_cfg(cfg)
+                except OSError as exc:
+                    return False, f"{msg}, but settings could not be saved: {exc}"
+            return ok, msg
         finally:
             os.close(fd)
     except BlockingIOError:
@@ -418,16 +490,20 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
             f" layers={cfg.get('preload_layers', 28)}p/{cfg.get('zero_copy_mb', 4096)}m/hot{cfg.get('hot_mb', 0)}\n"
         )
         log_f.flush()
-        global _child
-        proc = _child = subprocess.Popen(
-            cmd,
-            cwd=str(ROOT),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        global _child, _log_sink
+        # A detached pipe reader survives CLI exit and terminates on engine EOF.
+        sink = _log_sink = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_log_sink"],
+                                env=dict(os.environ, XDG_STATE_HOME=str(STATE_DIR.parent)),
+                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            proc = _child = subprocess.Popen(
+                cmd, cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL,
+                stdout=sink.stdin, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        finally:
+            sink.stdin.close()
+            threading.Thread(target=sink.wait, daemon=True).start()
     tmp = PID_FILE.with_name(PID_FILE.name + ".new")
     try:
         tmp.write_text(f"{proc.pid}\n")
@@ -449,6 +525,10 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
             except OSError:
                 pass
             _child = None
+            try:
+                sink.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
             tail = last_log_line(LOG_FILE)
             return False, f"Server exited with status {rc}" + (f": {tail}" if tail else "")
         time.sleep(0.05)
@@ -477,7 +557,7 @@ def wait_port_free(addr: str, timeout: float = 5.0) -> bool:
     return False
 
 
-def stop_server(timeout: float = 15.0, addr: str | None = None) -> tuple[bool, str]:
+def stop_server(timeout: float = 180, addr: str | None = None, *, force=False) -> tuple[bool, str]:
     pid = read_pid()
     if pid is None:
         pid_alive = False
@@ -513,6 +593,8 @@ def stop_server(timeout: float = 15.0, addr: str | None = None) -> tuple[bool, s
         return True
 
     for sig, seconds in ((signal.SIGTERM, timeout), (signal.SIGKILL, 2.0)):
+        if sig == signal.SIGKILL and not force:
+            return False, f"PID {pid} still draining after {timeout}s. Use stop --force to interrupt."
         try:
             if os.getpgid(pid) == pid:
                 os.killpg(pid, sig)
@@ -523,6 +605,11 @@ def stop_server(timeout: float = 15.0, addr: str | None = None) -> tuple[bool, s
         except OSError as exc:
             return False, f"Could not stop PID {pid}: {exc}"
         if exited(seconds):
+            if _child is not None and _child.pid == pid and _log_sink is not None:
+                try:
+                    _log_sink.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    return False, f"Stopped PID {pid}, still flushing logs"
             if PID_FILE.exists() and PID_FILE.read_text().strip() == str(pid):
                 PID_FILE.unlink(missing_ok=True)
             if addr and not wait_port_free(addr, timeout=5.0):
@@ -532,15 +619,21 @@ def stop_server(timeout: float = 15.0, addr: str | None = None) -> tuple[bool, s
     return False, f"PID {pid} is still running"
 
 
-def restart_server(cfg):
-    err = validate_cfg(cfg)
-    if err:
-        return False, f"Invalid config: {err}"
-    if read_pid() is not None:
-        ok, msg = stop_server(addr=cfg["addr"])
-        if not ok:
-            return ok, msg
-    return start_server(cfg)
+def restart_server(cfg, **options):
+    return start_server(cfg, restart=True, **options)
+
+
+def aurora_memory(drm=Path("/sys/class/drm")) -> dict[str, int]:
+    """Device-wide Aurora counters in bytes. No inference about per-process usage."""
+    for node in sorted(drm.glob("renderD*/device/gpu_memory")):
+        try:
+            values = {key: int(value) for key, value in
+                      (line.split() for line in node.read_text().splitlines())}
+        except (OSError, ValueError):
+            continue
+        if {"limit", "client_limit", "user_committed", "kernel_resident"} <= values.keys():
+            return values
+    return {}
 
 
 def read_mem_psi() -> dict[str, Any]:
@@ -801,6 +894,10 @@ def print_status(cfg: dict[str, Any]) -> int:
         st_lbl = "STARTING"
     else:
         st_lbl = "STOPPED"
+    gpu = aurora_memory()
+    if gpu:
+        print(f"Aurora GPU  {fmt_bytes(gpu['user_committed'])} committed by all users  "
+              f"global limit {fmt_bytes(gpu['limit'])}  client limit {fmt_bytes(gpu['client_limit'])}")
     print(f"Status   : {st_lbl}  PID={pid or '-'}  URL={base_url(cfg)}/v1")
     suffix_lbl = f"on(cap={cfg.get('suffix_draft_max', 15)})" if cfg.get('suffix', True) else "off"
     print(f"Settings : ctx={cfg['ctx']}  chunk={cfg['chunk']}  threads={cfg['threads']}  frac={cfg['gpu_fraction']}  "
@@ -872,22 +969,22 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                 elif ch == ord("q"):
                     break
                 elif ch == ord("Q"):
-                    ok, msg = stop_server(addr=mon.cfg["addr"])
+                    ok, msg = stop_server(addr=mon.running_cfg["addr"])
                     mon.flash(msg)
-                    break
+                    if ok or read_pid() is None:
+                        break
                 elif ch == ord("s"):
-                    mon.refresh_cfg()
+                    if not dirty_restart: mon.refresh_cfg()
                     ok, msg = start_server(mon.cfg)
                     if ok:
                         mon.running_cfg = dict(mon.cfg)
                         dirty_restart = False
                     mon.flash(msg)
                 elif ch == ord("x"):
-                    ok, msg = stop_server(addr=mon.cfg["addr"])
-                    dirty_restart = False
+                    ok, msg = stop_server(addr=mon.running_cfg["addr"])
                     mon.flash(msg)
                 elif ch == ord("r"):
-                    mon.refresh_cfg()
+                    if not dirty_restart: mon.refresh_cfg()
                     mon.flash("Restarting server...")
                     stdscr.refresh()
                     ok, msg = restart_server(mon.cfg)
@@ -899,21 +996,18 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                     choices = [512, 1024, 1536, 2048, 3072, 4096]
                     cur = mon.cfg["chunk"]
                     mon.cfg["chunk"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 2048
-                    save_cfg(mon.cfg)
                     dirty_restart = True
                     mon.flash(f"chunk -> {mon.cfg['chunk']} (press r to restart)")
                 elif ch == ord("b"):
                     choices = [2, 4, 8]
                     cur = mon.cfg["dflash_block"]
                     mon.cfg["dflash_block"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 8
-                    save_cfg(mon.cfg)
                     dirty_restart = True
                     mon.flash(f"DFlash block -> {mon.cfg['dflash_block']} (press r to restart)")
                 elif ch == ord("d"):
                     choices = ["q4", "q5", "q6", "q8"]
                     cur = mon.cfg["dflash_quant"]
                     mon.cfg["dflash_quant"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else "q4"
-                    save_cfg(mon.cfg)
                     dirty_restart = True
                     mon.flash(f"DFlash quant -> {mon.cfg['dflash_quant']} (press r to restart)")
                 elif ch == ord("u"):
@@ -923,14 +1017,12 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                     mon.cfg["suffix"] = nxt > 0
                     if nxt > 0:
                         mon.cfg["suffix_draft_max"] = nxt
-                    save_cfg(mon.cfg)
                     dirty_restart = True
                     mon.flash(f"suffix -> {'off' if nxt == 0 else f'cap {nxt}'} (press r to restart)")
                 elif ch == ord("t"):
                     choices = [4, 6, 7, 8]
                     cur = mon.cfg["threads"]
                     mon.cfg["threads"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 8
-                    save_cfg(mon.cfg)
                     dirty_restart = True
                     mon.flash(f"threads -> {mon.cfg['threads']} (press r to restart)")
                 elif ch == ord("f"):
@@ -939,7 +1031,6 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                     log_scroll = 0
                 elif ch == ord("v"):
                     mon.cfg["verbose"] = not mon.cfg.get("verbose", False)
-                    save_cfg(mon.cfg)
                     dirty_restart = True
                     mon.flash(f"verbose logs -> {mon.cfg['verbose']} (press r to restart)")
                 elif ch in (curses.KEY_UP, ord("k")):
@@ -1161,12 +1252,12 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                 help_lines = [
                     " NemoChonk Launcher Help ",
                     " s : Start server detached in background",
-                    " x : Stop server gracefully (SIGTERM -> SIGKILL)",
+                    " x : Stop server gracefully (SIGTERM)",
                     " r : Restart server applying staged setting changes",
                     " c : Cycle prefill --chunk (512 / 1024 / 1536 / 2048 / 3072 / 4096)",
-                    " b : Cycle DFlash2 block size (2 / 3 / 4)",
+                    " b : Cycle DFlash2 block size (2 / 4 / 8)",
                     " d : Cycle DFlash2 draft quant (q4 / q5 / q6 / q8)",
-                    " u : Cycle suffix draft cap (off / 1 / 3 / 16)",
+                    " u : Cycle suffix draft cap (off / 3 / 15)",
                     " t : Cycle CPU --threads (4 / 6 / 7 / 8)",
                     " f : Cycle log filter (ALL / EVENTS / ERRORS)",
                     " v : Toggle STRATA_VERBOSE=1 (for debugging)",
@@ -1193,15 +1284,23 @@ def main() -> int:
     p_start.add_argument("--threads", type=int)
     p_start.add_argument("--ctx", type=int)
     p_start.add_argument("--addr")
-    p_start.add_argument("--block", type=int, choices=[2, 3, 4])
+    p_start.add_argument("--block", type=int, choices=range(2, 17))
     p_start.add_argument("--quant", choices=["q4", "q5", "q6", "q8"])
     p_start.add_argument("--no-dflash", action="store_true")
     p_start.add_argument("--no-suffix", action="store_true")
     p_start.add_argument("--suffix-max", type=int, choices=range(1, 17))
     p_start.add_argument("--verbose", action="store_true")
 
-    sub.add_parser("stop", help="Stop background server")
-    sub.add_parser("restart", help="Restart background server")
+    p_start.add_argument("--dry-run", action="store_true")
+    lifecycle_commands = {}
+    for action in ("stop", "restart"):
+        lifecycle = lifecycle_commands[action] = sub.add_parser(action)
+        lifecycle.add_argument("--timeout", type=int, default=180, help="seconds to drain before returning")
+        lifecycle.add_argument("--force", action="store_true", help="kill only after drain timeout")
+        if action == "restart":
+            lifecycle.add_argument("--dry-run", action="store_true")
+    for command in (p_start, lifecycle_commands["restart"]):
+        command.add_argument("--profile", choices=PROFILES)
     sub.add_parser("status", help="Show one-shot status & metrics")
     p_logs = sub.add_parser("logs", help="Show or follow server logs")
     p_logs.add_argument("-f", "--follow", action="store_true")
@@ -1209,35 +1308,58 @@ def main() -> int:
     sub.add_parser("ui", help="Open interactive realtime TUI dashboard (default)")
 
     args = parser.parse_args()
-    cfg = load_cfg()
+    if getattr(args, "timeout", 0) < 0:
+        parser.error("--timeout cannot be negative")
+    sources = dict.fromkeys(DEFAULT_CFG, "default")
+    try:
+        cfg = load_cfg(strict=args.cmd in ("start", "restart"), sources=sources)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.cmd in ("start", "restart"):
+        if args.profile:
+            # A different named profile must also turn off persisted prose overrides.
+            cfg["prose_tuning"] = False
+            sources["prose_tuning"] = args.profile
+            sources.update(dict.fromkeys(PROFILES[args.profile], args.profile))
+            cfg.update(PROFILES[args.profile])
+        for key in ("preload_layers", "zero_copy_mb", "hot_mb"):
+            name = "STRATA_NEMO_" + key.upper()
+            if name in os.environ:
+                try:
+                    cfg[key] = int(os.environ[name])
+                    sources[key] = name
+                except ValueError:
+                    parser.error(f"{name} must be an integer")
 
     if args.cmd == "start":
-        if args.chunk is not None: cfg["chunk"] = args.chunk
-        if args.threads is not None: cfg["threads"] = args.threads
-        if args.ctx is not None: cfg["ctx"] = args.ctx
-        if args.addr is not None: cfg["addr"] = args.addr
-        if args.block is not None: cfg["dflash_block"] = args.block
-        if args.quant is not None: cfg["dflash_quant"] = args.quant
-        if args.no_dflash: cfg["dflash"] = False
-        if args.no_suffix: cfg["suffix"] = False
+        for arg, key in (("chunk", "chunk"), ("threads", "threads"), ("ctx", "ctx"), ("addr", "addr"),
+                         ("block", "dflash_block"), ("quant", "dflash_quant"), ("no_dflash", "dflash"),
+                         ("no_suffix", "suffix"), ("suffix_max", "suffix_draft_max"), ("verbose", "verbose")):
+            value = getattr(args, arg)
+            if value is not None and value is not False:
+                sources[key] = "CLI"
+                cfg[key] = False if arg.startswith("no_") else value
         if args.suffix_max is not None:
+            sources["suffix"] = "CLI"
             cfg["suffix"] = True
-            cfg["suffix_draft_max"] = args.suffix_max
-        if args.verbose: cfg["verbose"] = True
+    if args.cmd in ("start", "restart"):
         err = validate_cfg(cfg)
         if err:
             print(f"Invalid config: {err}", file=sys.stderr)
             return 1
-        save_cfg(cfg)
+        if args.dry_run:
+            print(json.dumps(dict(settings=cfg, sources=sources, command=build_cmd(cfg)), indent=2))
+            return 0
+    if args.cmd == "start":
         ok, msg = start_server(cfg)
         print(msg)
         return 0 if ok else 1
     if args.cmd == "stop":
-        ok, msg = stop_server(addr=cfg["addr"])
+        ok, msg = stop_server(args.timeout, addr=cfg["addr"], force=args.force)
         print(msg)
         return 0 if ok else 1
     if args.cmd == "restart":
-        ok, msg = restart_server(cfg)
+        ok, msg = restart_server(cfg, timeout=args.timeout, force=args.force)
         print(msg)
         return 0 if ok else 1
     if args.cmd == "status":
@@ -1255,4 +1377,14 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] == ["_log_sink"]:
+        try:
+            write_log(sys.stdin.buffer, LOG_FILE)
+        except OSError as exc:
+            # Keep draining if storage fails so a broken pipe cannot kill inference.
+            import syslog
+            syslog.syslog(syslog.LOG_ERR, f"NemoChonk log sink failed: {exc}")
+            while sys.stdin.buffer.read1(65536):
+                pass
+    else:
+        sys.exit(main())

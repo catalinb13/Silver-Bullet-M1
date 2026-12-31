@@ -276,8 +276,10 @@ impl DepthModel {
     /// Update online latencies and rate from one completed round. `drafted` is the verified
     /// width actually committed to verification; `requested` is the wider draft block that
     /// was available before depth pricing.
-    pub fn observe(&mut self, rows: usize, accepted: usize, _draft_ms: f32, verify_total_ms: f32, round_ms: f32, drafted: usize, requested: usize) {
+    pub fn observe(&mut self, rows: usize, accepted: usize, ctx_len: f32, verify_total_ms: f32, round_ms: f32, drafted: usize, requested: usize) {
         if rows < self.verify_ema.len() && verify_total_ms > 0.0 {
+            // The predictor adds the current context cost back at query time.
+            let verify_total_ms = (verify_total_ms - ctx_len * self.ctx_ms_per_tok).max(0.001);
             let a = if self.rounds < 6 { 1.0 / (self.rounds as f32 + 1.0) } else { 0.12 };
             self.verify_ema[rows] = if self.verify_ema[rows] > 0.0 {
                 (1.0 - a) * self.verify_ema[rows] + a * verify_total_ms
@@ -302,6 +304,15 @@ impl DepthModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_cost_is_counted_once() {
+        let mut m = DepthModel::from_env();
+        m.ctx_ms_per_tok = 0.001;
+        for _ in 0..10 { m.observe(2, 1, 10000.0, 35.0, 40.0, 1, 1); }
+        assert!((m.verify_cost_ms(2, 10000) - 35.0).abs() < 0.001);
+        assert!((m.verify_cost_ms(2, 20000) - 45.0).abs() < 0.001);
+    }
 
     #[test]
     fn depth_controller_prefers_short_when_confident_low() {

@@ -53,15 +53,6 @@ pub(crate) mod dev {
         /// set may borrow above its share). Free cells (`key == 0`) and cells touched in the
         /// current call (`stamp >= cur`) are never returned.
         fn victim(&self, cur: u64, layer: usize) -> Option<(usize, usize)> {
-            let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-            let total_cells: usize = self.cells.iter().map(Vec::len).sum();
-            for si in 0..2 {
-                for c in &self.cells[si] {
-                    if c.key != 0 { *counts.entry(c.layer).or_insert(0) += 1; }
-                }
-            }
-            let active_layers = counts.len() + usize::from(!counts.contains_key(&layer));
-            let fair = (total_cells / active_layers.max(1)).max(1);
             let oldest = |pred: &dyn Fn(usize) -> bool| -> Option<(usize, usize)> {
                 let mut best: Option<(usize, usize, u64)> = None;
                 for si in 0..2 {
@@ -73,6 +64,17 @@ pub(crate) mod dev {
                 best.map(|(si, ci, _)| (si, ci))
             };
             if let Some(v) = oldest(&|l| l == layer) { return Some(v); }
+            // In steady state almost every miss evicts from its own layer. Only
+            // build the donation histogram when that layer has no eligible cell.
+            let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            let total_cells: usize = self.cells.iter().map(Vec::len).sum();
+            for si in 0..2 {
+                for c in &self.cells[si] {
+                    if c.key != 0 { *counts.entry(c.layer).or_insert(0) += 1; }
+                }
+            }
+            let active_layers = counts.len() + usize::from(!counts.contains_key(&layer));
+            let fair = (total_cells / active_layers.max(1)).max(1);
             if let Some(v) = oldest(&|l| l != layer && counts.get(&l).copied().unwrap_or(0) > fair) { return Some(v); }
             oldest(&|_| true)
         }
@@ -1912,8 +1914,7 @@ pub(crate) mod dev {
             // Room for a prefill chunk of activations and outputs, so row batches reuse them instead of allocating per expert.
             let (x, y, stage) = (be.alloc(4 * SCRATCH).ok()?, be.alloc(4 * SCRATCH).ok()?, be.alloc(STAGE).ok()?);
             let budget = match gb {
-                // A unified-memory device has one heap shared with the host: the explicit budget is not capped by the
-                // driver's conservative budget figure (which reserves RAM for the desktop), only by the heap itself.
+                // A unified device gets the full request before the live driver and host caps below.
                 Some(g) if unified => (g * 1e9) as usize,
                 Some(g) => (g * 1e9 * f as f64 / total as f64) as usize,
                 None => (f.saturating_sub(56 << 20) as f64 * frac(f)) as usize,
@@ -4337,10 +4338,15 @@ pub(crate) mod dev {
                         let key = m.data.as_ptr() as usize;
                         let len = m.data.len();
                         if len > HOST_CELL { return None; }
-                        let mut slot0_free = cache.cells[0].iter().position(|c| c.key == 0);
-                        if slot0_free.is_none() { slot0_free = cache.cells[1].iter().position(|c| c.key == 0).map(|p| p + cache.cells[0].len()); }
-                        let loc = if let Some(flat) = slot0_free {
-                            if flat < cache.cells[0].len() { (0, flat) } else { (1, flat - cache.cells[0].len()) }
+                        // A full map rules out any free cells. During initial fill search
+                        // both slots, keeping the cell table authoritative for duplicate keys.
+                        let free = if cache.map.len() < total_cells {
+                            cache.cells.iter().enumerate().find_map(|(si, slot)| {
+                                slot.iter().position(|c| c.key == 0).map(|ci| (si, ci))
+                            })
+                        } else { None };
+                        let loc = if let Some(loc) = free {
+                            loc
                         } else {
                             let (si, ci) = cache.victim(cur, layer)?;
                             let old = cache.cells[si][ci].key;

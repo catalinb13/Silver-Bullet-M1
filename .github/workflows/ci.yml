@@ -1,6 +1,7 @@
 # Catches platform link errors before a release tag: the Windows build only ran on tags (issue #21).
 name: ci
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -21,6 +22,31 @@ jobs:
           persist-credentials: false
       - run: rustup update stable
       - run: cargo build --release --locked
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: cargo check --locked --tests
+  vulkan:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, vulkan]
+    timeout-minutes: 30
+    env:
+      STRATA_DS_GPU: '1'
+      STRATA_DS_BACKEND: vulkan
+      STRATA_TEST_BACKENDS: vulkan
+      STRATA_REQUIRE_VULKAN: '1'
+      RUST_TEST_THREADS: '1'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --test nemo_staging nemo_staged_experts
+      - run: cargo test --locked --test nemochonk_dev -- --skip cuda_nemo_iq
   regression:
     runs-on: ubuntu-22.04
     env:
@@ -35,4 +61,5 @@ jobs:
       - run: rustup update stable
       - run: cargo test --locked --lib -- --show-output
       - run: cargo test --locked --test gguf --test serve --test tokenizer --test quant
+      - run: cargo test --locked --test nemo_staging short_expert_batches
       - run: python3 -B tests/launcher.py

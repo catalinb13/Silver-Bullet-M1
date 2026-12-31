@@ -16,10 +16,9 @@ export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
 # Serving startup should not wait on a GitHub update check; set STRATA_NO_UPDATE_CHECK=0 to opt in.
 export STRATA_NO_UPDATE_CHECK="${STRATA_NO_UPDATE_CHECK:-1}"
-# Full expert-coverage default on NemoChonk Q3 (swept with DFlash2 + adaptive suffix):
-# preload fills the device weight budget with resident MoE layers (26 of 28, ~40.4 GiB
-# on a 62 GiB M1 Max) and a 4096 MiB read-only zero-copy mapping covers the remaining
-# two cold MoE layers. That gives 28/28 layer coverage with 0 staged layers: target
+# Target full coverage subject to live memory and context reservations. The 4096 MiB
+# mapping cap covers two Q3 layers. At 180k context the resident count can drop to
+# 22, leaving four staged. In an earlier run with 26 resident and two mapped, target
 # verify drops from ~32.5 to ~25.5 ms/round on prose (~41 -> ~50 tok/s), and repeat/code
 # prompts reach ~88-89 tok/s. Mapped layers stay file-backed/reclaimable, and the
 # preload gate backs off automatically under memory pressure. The hot-expert cache

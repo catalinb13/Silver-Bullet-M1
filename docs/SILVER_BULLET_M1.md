@@ -5,6 +5,9 @@ how it performs on an Apple M1 Max running Aurora Linux with Vulkan/Borealis, an
 the serving behavior verified for NemoChonk. Install and quick start are in the
 [README](../README.md).
 
+The sweeps below document earlier configurations. See the [launcher profiles](../README.md#3-start-serving)
+for current defaults and use `nemo-launcher start --dry-run` to check saved overrides.
+
 ## Goal and constraints
 
 - Original question: how does [`erfanzar/inferrax`](https://github.com/erfanzar/inferrax)
@@ -316,8 +319,7 @@ Remaining MTP gaps / next levers:
 ## 9. NemoChonk context suffix / n-gram decoding
 
 Implemented `--spec-type` for NemoChonk and ported it to `main`;
-DFlash2 + suffix cap 3 is now the default configuration
-in `run-nemochonk-q3.sh` and `nemo-launcher` (see below):
+This sweep used DFlash2 with suffix cap 3.
 
 - `src/ngram.rs` `NgramDrafter` is now wired into NemoChonk. `suffix_decode`
   handles standalone context suffix/ngram drafting; `spec_decode` accepts a
@@ -408,9 +410,8 @@ test passes; `memory` reserve-width test extended and passes.
   older configs inherit the new defaults via `load_cfg`).
 - `tools/nemo_speed.py --plain` disables both DFlash2 and suffix.
 
-Practical recommendation: DFlash2 + `--spec-type suffix --spec-draft-n-max 3`
-is the default for repetitive work; do not expect standalone default-width
-suffix to beat plain decode because `nt > 4` leaves the direct verify path.
+The earlier cap of 3 reflected a direct verify path limited to four rows.
+The current controller can use direct GPU MoE verification through 16 rows.
 
 ### 10. Combined DFlash2 + suffix + partial-residency sweep (2026-12-31)
 
@@ -450,7 +451,7 @@ Key findings:
   slow, so the hot cache is off by default again.
 - At the same ~7 GiB freed target, 23 resident + 5 staged is ~6 tok/s faster
   than 16 mapped + 7 resident + 5 staged; 22 resident + 6 staged frees ~8.4
-  GiB at ~42/39/45 tok/s. The new default is `PRELOAD_LAYERS=23`,
+  GiB at ~42/39/45 tok/s. This sweep selected `PRELOAD_LAYERS=23`,
   `ZERO_COPY_MB=0`, `HOT_MB=0` (23 resident + 5 staged, ~7 GiB freed, ~93% of
   full-resident decode).
 - DFlash2-only vs DFlash2+suffix on 23 resident: CODE greedy 44.19 vs 43.86
@@ -504,19 +505,19 @@ STRATA_NEMO_HOT_MB=0`.
 ### Production serving (nemo-launcher + Vibe 3.2.9)
 
 ```bash
-nemo-launcher start          # detached, 23-resident/5-staged defaults, ~14 s cold load
+nemo-launcher start          # detached, targets 28-layer coverage
 nemo-launcher status         # PID, coverage, cache hit, DFlash2 acceptance, VRAM/RAM/PSI
-nemo-launcher restart        # graceful SIGTERM drain (up to 15 s) then relaunch
+nemo-launcher restart        # relaunch only after successful drain
 nemo-launcher stop
 nemo-launcher logs -f        # follows rotation (tail -F)
 ```
 
-Launcher hardening: `launcher.json` is validated before launch/restart and written atomically; invalid or corrupt
-config falls back to built-in defaults with a warning; occupied ports and concurrent launches are rejected before
-spawning; early wrapper/model exits (for example missing model or draft file) are reported with the last log line
-and the PID file is removed; `nemo.log` rotates at 16 MiB to `nemo.log.1`; SIGTERM waits for active requests (up to 3 s
-quiet after the last one) before exiting, including during model loading; `stop` removes stale PID files without
-killing an unrelated process that reused the PID. Startup sets `STRATA_NO_UPDATE_CHECK=1` by default.
+Start and restart reject corrupt configuration before stopping the engine.
+The launcher serializes launches and saves settings atomically after its startup check.
+SIGTERM drains requests and lets the model close its session writer. The launcher
+returns an error after 180 seconds unless an explicit `--force` permits interruption.
+The log sink rotates at 16 MiB and retains one backup. Startup defaults to
+`STRATA_NO_UPDATE_CHECK=1`.
 
 Vibe config (`~/.vibe/config.toml`) uses provider `rustingstrata` at `http://127.0.0.1:8080/v1`, model
 `nemochonk-q3` alias `nemochonk`, and `[session_logging] generate_titles = false`: Vibe's session-title utility has a

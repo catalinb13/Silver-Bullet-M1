@@ -103,6 +103,9 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
     } else {
         eprintln!("SKIP: hip (filtered)");
     }
+    if std::env::var_os("STRATA_REQUIRE_VULKAN").is_some() {
+        assert!(v.iter().any(|(name, _)| *name == "vulkan"), "required Vulkan device unavailable");
+    }
     if let Some(sel) = sel {
         for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan" | "hip")) {
             eprintln!("SKIP: {name} (filtered)");

@@ -1,0 +1,191 @@
+# Silver Bullet M1 engineering audit
+
+Reviewed the working tree at `f2a80d37`, including local README edits. The focus is the documented Aurora Linux deployment, from launch through NemoChonk inference, replay, shutdown and performance measurement. This is a risk-ranked source review with isolated launcher tests. It does not certify kernel numerics, throughput, model quality, or other backends.
+
+## Remediation status
+
+The findings below describe the original review. The working tree now includes these changes.
+
+| Findings | Implementation | Verification |
+|---|---|---|
+| 1–3 | Launch lock covers restart and publication. Failed launches preserve settings. Explicit force is required after a drain timeout. Named profiles, source-aware dry runs and effective startup limits document the active configuration. | 26 launcher tests and 73 HTTP tests passed. |
+| 4–5 | Cache selection includes the staging budget. Side backups cover all live rows at risk or use normal parking. | Library tests and live RAM/NVMe replay, including checksum rejection. A 10,421-token replay after a side request hit every token in 15 ms. |
+| 6–7 | Responses identify the cache source. Benchmark rows carry request IDs and eligibility. Stream timing excludes empty deltas. The controller measures whole rounds and removes context cost before learning residuals. | 81 NemoChonk library tests passed. A live probe measured 319 ms to first generated delta. |
+| 8 | ARM64 checks, CPU staging and a manually dispatched Vulkan job with required device access. | Locally, one CPU staging case, one Vulkan staging case and 20 Vulkan kernel cases passed on the M1 Max. Hosted CI was not run. |
+| 9 | A pipe reader rotates the active log and exits at engine EOF. | Rotation and immediate-exit tests passed. |
+
+The isolated Q3 run used the default 180k context, Q4 draft, block 8 and suffix cap 15.
+The test harness set one RAM parking slot, a 2 GiB disk limit and verbose logging.
+It ran without the optional priority wrapper. The weight budget allowed 22 resident
+layers plus two read-only mapped layers. Four layers used staging. Single samples
+measured 42.4 tokens/s for code, 37.4 for prose and 48.6 for repetitive output.
+These are observations from this run. They do not establish an optimal configuration
+or a speedup over the original revision.
+
+## GPU memory and driver probe
+
+The M1 Max exposed 62.64 GiB of Linux RAM on kernel 7.4.0-aurora27 with drm_aurora.
+The engine logged Borealis Mesa 6e98bc6c87. The system Vulkan RPM passed verification.
+The separate user build bbc5b0c232 exposed the same 52.85 GiB heap through its ICD.
+Idle budgets were 49.63 and 50.50 GiB respectively. These snapshots fluctuate.
+The heap matches the earlier Tier-3 measurement. Its exact patch provenance remains
+unverified. Neither a driver replacement nor a larger heap was needed for this gain.
+
+With 4,096 MiB of mappings allowed, the driver reported 50,478 MiB free at engine
+startup. After the 11,629 MiB reserve, the weight cap was 38,849 MiB, already below
+the 0.78 fraction request. Raising the fraction alone would leave this cap unchanged.
+Read-only imports have a separate admission check against live RAM and pressure.
+
+Run `python3 tools/nemo_speed.py --probe --zero-copy-mb 6144` and substitute 4096
+for the baseline. Each row represents one isolated startup with 180k context configured,
+one RAM parking slot and short prompts. Rates are generated tokens per second.
+
+| Mapping cap MiB | Resident / mapped / staged | Available GiB at readiness | Code | Prose | Repetition |
+|---:|---|---:|---:|---:|---:|
+| 4096 | 22 / 2 / 4 | 9.21 | 42.45 | 37.53 | 54.22 |
+| 6144 | 22 / 4 / 2 | 6.56 | 46.35 | 40.81 | 58.13 |
+| 9216 | 21 / 6 / 1 | exited before ready | — | — | — |
+
+The 9,216 MiB run stopped preloading for insufficient headroom. The subsequent
+startup exit cause was not captured. The benchmark now prints the log tail on early
+exit. Code and repetition response hashes matched between successful runs. Prose
+diverged and draft acceptance changed. Keep 4,096 MiB for desktop use until the
+higher setting is validated with sustained long prompts and concurrent sessions.
+
+## Aurora M1 Max deployment
+
+On the installed 7.4.0-aurora27 kernel, [Aurora's GEM ledger](https://github.com/aurora-silicon/linux/blob/ec75a78e48849ad98960676830301ac0a168686d/drivers/gpu/drm/aurora/gem.rs#L234-L245)
+keeps 1/8 of RAM outside private GEM capacity. The per-client capacity deducts
+another 1/16 of the client pin limit. The machine reported 58,851,889,152 bytes
+globally and 56,750,035,968 per client. Mesa's heap is only 53 KiB below that
+client ceiling. The existing limit left enough space for the measured workloads.
+The separate 31.32 GiB per-client pin ceiling remains in place.
+
+The native release selected subgroup FP16 8×8×8 with FP32 accumulation on
+both drivers. The previous diagnostic only checked the 16×16×16 flag.
+The smaller 512-token chunk lowered the prefill reserve from 693 to 173 MiB.
+At 180k the alternate driver with a 2048-token chunk admitted 27 layers but
+then refused the verification snapshot with 5,794 MiB available against 6,107
+MiB reserved. The 512-token runs passed with all admission guards enabled.
+
+| Mesa revision | Profile | Resident / mapped / staged | Host available at readiness (GiB) | Code | Prose | Repetition |
+|---|---|---|---:|---:|---:|---:|
+| 6e98bc6c87 | m1-32k | 24 / 4 / 0 | 5.52 | 50.39 | 44.52 | 62.55 |
+| 6e98bc6c87 | m1-180k | 23 / 4 / 1 | 5.08 | 48.34 | 42.15 | 60.31 |
+| bbc5b0c232 | m1-180k | 23 / 4 / 1 | 5.02 | 46.29 | 43.21 | 54.00 |
+
+Rates are generated tokens/s, one short probe per configuration, with the
+configured context limit and one parking slot. Code and prose hashes matched
+between the two system-driver rows. Repetition differed. Cross-driver hashes
+differed on all three prompts. The system driver remains the deployment choice.
+No full-window latency, sustained multi-session stability or numerical equivalence
+claim follows from these probes. Use m1-desktop when running other heavy apps.
+
+Run `python3 -B tools/nemo_speed.py --probe --profile m1-180k` to reproduce.
+Pass `--icd /absolute/path/to/manifest.json` for an isolated comparison.
+Confirm the driver revision in the engine output. The aurora_before and
+aurora_ready counters are device-wide byte counts. `nemo-launcher status`
+also shows the global commitment and per-client ceiling on Aurora.
+
+## Original release priorities
+
+Fix configuration persistence and shutdown first. Both can surprise an operator during ordinary use. Next, establish what configuration actually ran and which cache path served each request. Those two facts determine whether benchmark comparisons support tuning decisions.
+
+### 1. High · A rejected start changes the next restart
+
+**Reproduced.** In an isolated state directory, I saved defaults, stubbed `read_pid` to return 1234 and invoked the real CLI entry point with `start --addr 127.0.0.1:8888`. It returned 1 for an already running server. Reloading the config returned port 8888 instead of 8080. Status and stop now consult the wrong address.
+
+`nemo-launcher:1214–1241` saves before acquiring the launch lock or checking for a running process. The fixed temporary filename at lines 184–191 also lets concurrent saves interfere. Save errors only print a warning. A malformed config falls back to defaults at lines 162–181, so a restart can stop a working custom deployment and replace it with defaults.
+
+Move persistence into the serialized launch operation after success. Keep active and pending settings distinct, use a unique temporary file, and propagate save errors. Test that duplicate starts, occupied ports, invalid saved JSON and immediate child exits preserve the last working config byte for byte.
+
+### 2. High · A normal restart can interrupt long requests
+
+`src/main.rs:4040–4079,6185` drains accepted work on SIGTERM. `nemo-launcher:480–542` sends SIGKILL after 15 seconds, including during restart. README lines 118–120 promise waiting without mentioning this cutoff. At the README's historical 407 tokens/s, a cold 32,000-token prefill alone would take about 79 seconds. This is an illustration, not a fresh measurement.
+
+Expose a drain timeout and explicit force option. Report remaining work and leave the old instance tracked if graceful stop times out. Test with a disposable child whose drain exceeds a shortened test deadline. Verify that a replacement cannot start until the child exits.
+
+The independent three-second watchdog at `src/main.rs:4046–4060` calls process exit when connections reach zero. That can bypass the spill join and directory cleanup at `src/nemochonk/parking.rs:374–380,630–660`. Coordinate teardown with an explicit completion signal. Stale directory pruning on a later launch already mitigates leftover files.
+
+### 3. High · Documented memory and speculation settings do not describe the launch
+
+| Setting | README lines 29–32, 51–54, 109–116 | Fresh launcher and shell |
+|---|---|---|
+| Preload cap | 23 | 28 |
+| Mapped budget | 0 MiB | 4096 MiB |
+| Suffix draft cap | 3 | 15 |
+
+See `nemo-launcher:55–69,292–310,344–360` and `run-nemochonk-q3.sh:27–31,99–109`. These are limits. Actual residency and chosen depth depend on runtime conditions. I passed the README override values 999 and 999999 through the real launcher environment builder with fresh defaults and got 28 and 4096. The launcher overwrites both variables. Historical memory numbers should stay attached to their measured profiles.
+
+Publish named profiles and a dry-run command that prints resolved arguments, environment and value sources. Generate the README table from the same definitions. Log actual resident, mapped and staged counts separately. Until then, set `preload_layers` and `zero_copy_mb` in launcher JSON or use the shell script directly.
+
+Additional drift makes experiments hard to reproduce.
+
+- The CLI accepts block sizes 2, 3 and 4, while the default is 8 and validation allows 2 through 16 (`nemo-launcher:56,136,1196`). The engine clamps to the loaded draft model at `chat.rs:1963`.
+- Launcher validation accepted a proposal scale of 21 and context of 1,000,000 in an isolated probe. DFlash silently substitutes 1.0 outside 0.05–20 (`dflash.rs:1087–1089`). NemoChonk serving enforces a host context ceiling of 262,144 (`chat.rs:1467–1473,1947,2545–2552`). Report effective limits and reject unsupported settings before stopping the old instance.
+
+### 4. Medium · The best disk match can hide a usable RAM hit
+
+`src/nemochonk/parking.rs:438–474` chooses one winner across tiers. `chat.rs:2075–2084` then discards it if staging memory is unavailable. With a matching 4k RAM prefix, a matching 8k disk prefix and insufficient staging space, the RAM candidate disappears from consideration. Without a live checkpoint the request can repeat the entire prefill. A second memory check at lines 2096–2109 can also defer a selected entry.
+
+Rank only eligible candidates, or retain the best candidate per tier. Add a deterministic test with an injected memory budget. Expect 4k reused under pressure and 8k when staging fits. Preserve the existing exact-match logits requirement.
+
+### 5. Medium · Side requests can displace the long session they were meant to protect
+
+`chat.rs:2024–2065` backs up at most prompt length plus 1,024 generated rows, then bypasses ordinary parking. At lines 2523–2534 a write beyond that backup switches sessions and clears checkpoints. This correctly avoids restoring overwritten state. It can still turn a short unrelated prompt with a long answer into a costly cold replay. The 12,288-row admission check cannot reject anything under the current 8,192 + 1,024 limits.
+
+Use the side path when the write bound fits, otherwise consider parking or extending the backup within budget. Count discarded backups and replayed tokens. Test plain and speculative writes just below and above the boundary, including verification rows later rolled back.
+
+### 6. Medium · Benchmark labels can misidentify what was measured
+
+`tools/nemo_speed.py:20–88` labels requests RAM, disk and exact by sequence. Only the separate retry sweep asserts exact reuse. A spill refusal, replay from another tier or cold miss can produce valid HTTP 200 timing rows under the same labels. The JSON and tool probes print digests without checking the response contract. Logs are printed separately after shutdown.
+
+Expose cache source, matched rows, spill outcome and request ID in benchmark telemetry. Fail or mark a sample ineligible if the intended tier was missed. Record the revision, model identifiers, resolved profile and hardware alongside results. Compare cold prefill, time to first streamed token, decode speed and mixed-session tail latency separately. Check JSON validity on completed answers and verify that tool choice none emits no calls.
+
+### 7. Medium · Controller measurements need clearer timing boundaries
+
+`chat.rs:938–1021,1318–1359,1400–1405` stops draft timing before depth selection and starts verification timing afterward. The reported round sum omits that interval. `controller.rs:210–226,279–287` learns observed verification time including context cost, then adds a context term to the estimate. The coefficient defaults to zero, so double counting only arises when users opt in.
+
+Measure wall time around the full round and expose selection time separately. For nonzero context scaling, learn residual cost or compare against a reference context. Test repeated observations at a fixed context before tuning the slope. No speedup is implied by these source findings.
+
+### 8. Medium · CI can stay green without exercising the fork's target
+
+`.github/workflows/ci.yml:10–38` builds x86-64-v3 Linux and Windows and runs library tests plus four Rust integration targets and the launcher suite. It omits the dedicated Nemo integration targets. `tests/nemo_staging.rs:5–10` returns successfully when the backend or device is absent. Its CPU comparison at line 39 can run independently.
+
+Add CPU staging coverage and an aarch64 build check. On a dedicated, serial Vulkan run, require a device and report executed case counts. Gate changes to verification kernels on batch versus single-row agreement, rollback and replay consistency. Keep large model runs separate from normal pull requests.
+
+The launcher suite also inherits the installed capability wrapper (`tests/launcher.py:258–274`, `run-nemochonk-q3.sh:40–44`). Explicitly disable it in ordinary tests and cover wrapper dispatch with a fixture.
+
+### 9. Medium · The log threshold does not bound disk usage
+
+`nemo-launcher:215–225,410–430` checks size only at launch and redirects both child streams to an open file. A long-running verbose process can exceed 16 MiB indefinitely. Rotation errors are swallowed. Set a live retention policy using a bounded log sink or service manager. Test crossing the threshold without restarting and verify continued log following and bounded total bytes.
+
+## Original audit verification and limits
+
+- The first launcher run encountered five sandbox socket errors and one local wrapper failure. With local sockets permitted and `NEMO_CAP_WRAPPER=/nonexistent python3 -B tests/launcher.py`, all 21 tests passed.
+- The failed-start, override and validation probes used temporary state and no inference process. Other findings are source-derived. No Rust build, GPU workload or model benchmark was run.
+- Start regression coverage with failed-start persistence, drain timeout, profile resolution and memory-constrained cache selection. These provide deterministic checks without loading the 95B model.
+
+## M1 Max prose tuning
+
+Reproduce with `python3 -B tools/nemo_speed.py --prose --profile m1-prose --ctx 180000 --chunk 2048`.
+Use `--preload-layers` and `--zero-copy-mb` to vary coverage. The Forge release
+build defers the host staging cache's layer histogram until same-layer eviction
+fails. Results measure the combined engine and profile. Each run used one parking
+slot, a 48-token warmup, three cold 128-token greedy essays and one sampled
+navigation response. Pooled throughput divides total greedy tokens by total
+decode time. The context setting reserves capacity. These short prompts do
+not measure decoding after filling the window.
+
+| Resident + mapped | Staged | Navigation | Climate | Libraries | Pooled | Sampled | Available GiB at readiness |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 22 + 0 | 6 | 37.36 | 38.56 | 42.71 | 39.42 | 36.75 | 12.26 |
+| 23 + 0 | 5 | 37.90 | 41.07 | 44.47 | 40.97 | 40.23 | 10.57 |
+| 23 + 1 | 4 | 38.63 | 42.38 | 45.92 | 42.10 | 41.44 | 9.41 |
+| 23 + 2 | 3 | 40.33 | 43.44 | 47.13 | 43.46 | 43.71 | 7.82 |
+| 23 + 2 repeat | 3 | 40.23 | 43.30 | 46.50 | 43.19 | 43.37 | 7.98 |
+
+Navigation output digests differed between 24 and 25 covered layers. The two
+25-layer runs agreed. Treat these as workload measurements, not identical token
+traces. The historical 50+ result in docs/SILVER_BULLET_M1.md used 2048 context
+and all 28 layers covered. A version regression remains unconfirmed.

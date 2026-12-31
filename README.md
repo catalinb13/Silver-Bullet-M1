@@ -18,18 +18,27 @@
 > own validation. Upstream RustingStrata supports more hardware and models; see
 > [RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata).
 
-Silver Bullet - M1 focuses on serving **NemoChonk Nano 95B-A7B** on unified memory: partial MoE
+Silver Bullet - M1 focuses on serving **NemoChonk Nano 95B-A7B** on unified memory: adaptive MoE
 residency, DFlash2 + suffix speculative decoding, 180k context, session parking/caching, and a
 lifecycle launcher. It also includes a tested Vibe 3.2.9 configuration.
 
 **Made with digital frens: [DeepSeek](https://www.deepseek.com/), Helium, and Astra.** 🤝
 
+## [Version 1.8.10](CHANGELOG.md)
+
+For prose on the 64 GB M1 Max, run `nemo-launcher restart --profile m1-prose`.
+The profile keeps **180,000 context and 2,048-token chunks**. Two runs averaged
+**43.46 and 43.19 tokens/s** across three short greedy essays, with 23 resident
+expert layers, two mapped and three staged. About 8 GiB remained available at
+startup. These [measurements](AUDIT.md#m1-max-prose-tuning) cover short prompts
+with the full context capacity configured. Performance at a full window is untested.
+
 ## What this fork adds
 
-- **NemoChonk partial residency**: 23 MoE layers resident + 5 staged by default (`PRELOAD_LAYERS=23`,
-  `ZERO_COPY_MB=0`, `HOT_MB=0`), with staged-page warming and route-history prefetch.
+- **NemoChonk expert coverage** varies by memory profile. The engine can keep
+  weights resident, map them read-only or stage experts on demand.
 - **DFlash2 + suffix speculation**: TensorFold DFlash2 drafter (Q8_0 checkpoint, Q4_0 in-memory
-  repack for Vulkan) plus context suffix decoding capped at 3 tokens, with adaptive plain fallback.
+  repack for Vulkan) plus context suffix decoding capped at 15 tokens, with adaptive plain fallback.
 - **Long-context serving**: 180 000-token context configured; 32k cold prefill measured at
   ~407 tok/s, cached replay ~0.13 s; over-limit requests fail with a clear 400.
 - **Session features**: prefix/anchor cache, RAM + NVMe session parking, side cache, streaming,
@@ -44,11 +53,12 @@ lifecycle launcher. It also includes a tested Vibe 3.2.9 configuration.
 
 ## Measured numbers (M1 Max, 62 GiB, Aurora Linux, Vulkan)
 
-One machine, short-prompt HTTP serving tests; treat these as orientation, not guarantees.
+These historical short-prompt measurements used the earlier residency and speculation settings.
+Use the effective coverage in the startup log when comparing new runs.
 
 | Metric | Result |
 |---|---|
-| Default 23 resident + 5 staged | ~41.8 GiB peak vs ~48.8 GiB full 28/28 (~6.9 GiB freed) |
+| Historical profile, 23 resident + 5 staged | ~41.8 GiB peak vs ~48.8 GiB full 28/28 (~6.9 GiB freed) |
 | CODE / PROSE / REPEAT greedy, ctx 2048 | **43.9 / 40.5 / 46.3 tok/s** (full 28/28: 46.9 / 44.0 / 49.3) |
 | 32k prompt cold prefill | ~407 tok/s; warm replay 0.13 s (fully cached) |
 | DFlash2 + suffix draft acceptance (stress sample) | ~53% (338/636) |
@@ -70,7 +80,7 @@ curl -fsSL https://raw.githubusercontent.com/catalinb13/Silver-Bullet-M1/main/in
 ```
 
 This fetches the repo into `~/.local/share/silver-bullet-m1` (or builds the checkout the script
-lives in), runs `cargo build --release --locked`, and links `rustingstrata` + `nemo-launcher` into
+lives in), builds with Forge when installed at `~/.forge/bin/forge` (otherwise Cargo), and links `rustingstrata` + `nemo-launcher` into
 `~/.local/bin`. If passwordless `sudo` is available it also installs the optional `CAP_SYS_NICE`
 wrapper for high Vulkan priority.
 
@@ -106,18 +116,68 @@ nemo-launcher logs -f
 ```
 
 OpenAI-compatible endpoint: `http://127.0.0.1:8080/v1` (model alias `nemochonk-q3`; Vibe alias
-`nemochonk`). Defaults: 180k context, chunk 2048, 8 threads, DFlash2 + suffix cap 3, 23 resident
-+ 5 staged layers.
+`nemochonk`). Fresh settings use a 180k context, 2048-token chunks, 8 threads, a 0.78 GPU
+fraction and adaptive Q4 DFlash2 with block size 8.
 
-**Full 28/28 residency override** (more VRAM, slightly faster):
+| Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap |
+|---|---:|---:|---:|---:|
+| tuned | 28 | 4096 | 0 | 15 |
+| throughput | 28 | 6144 | 0 | 15 |
+| staged | 23 | 0 | 0 | 3 |
+
+The M1 Max profiles also set context, prefill chunk size and GPU fraction.
+Use `nemo-launcher start --profile m1-32k` for short sessions, or
+`nemo-launcher start --profile m1-180k` for long sessions. These favor decode
+speed and leave less RAM for other applications. A smaller chunk can slow long
+prefills. Restore the original context and memory settings with
+`nemo-launcher restart --profile m1-desktop`.
+
+| Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap | Context | Chunk | GPU fraction |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| m1-prose | 23 | 3072 | 0 | 15 | 180000 | 2048 | 0.82 |
+| m1-32k | 28 | 6144 | 0 | 15 | 32768 | 512 | 0.90 |
+| m1-180k | 28 | 6144 | 0 | 15 | 180000 | 512 | 0.81 |
+| m1-desktop | 28 | 4096 | 0 | 15 | 180000 | 2048 | 0.78 |
+
+Use `nemo-launcher restart --profile m1-prose` for 180000 context and chunk
+2048 on the 64 GB M1 Max. With the default Q4 DFlash settings it covered 23
+resident and two mapped layers, staging three. It enables the greedy draft
+scorer, uses 512 MiB staging buffers and disables prefetch. Explicit environment
+overrides take precedence. For more free memory, set `STRATA_NEMO_ZERO_COPY_MB=0`
+when selecting the profile. This kept pooled prose above 40 tokens/s but dropped
+navigation below 40. See [measurements](AUDIT.md#m1-max-prose-tuning).
+Switch back with `nemo-launcher restart --profile m1-desktop`.
+
+The tuned profile is the default. Actual residency depends on free memory and the
+context reservation. A 180k run on the 62 GiB M1 Max covered 22 resident and two
+mapped layers, with four staged. Check `nemo-launcher status` for current coverage.
+Use `nemo-launcher start --profile throughput` on a quiet machine. In a short
+180k-configured [M1 Max probe](AUDIT.md#gpu-memory-and-driver-probe), this covered
+26 layers and left 6.56 GiB available at readiness. Use `--profile tuned` to
+restore desktop headroom. The tuned, throughput and staged profiles preserve context, chunk and GPU fraction. Existing settings persist across launches.
+`STRATA_NEMO_PRELOAD_LAYERS`, `STRATA_NEMO_ZERO_COPY_MB` and `STRATA_NEMO_HOT_MB`
+override the profile for CLI start and restart. Use `--dry-run` to preview without saving.
 
 ```bash
-STRATA_NEMO_PRELOAD_LAYERS=999 STRATA_NEMO_ZERO_COPY_MB=999999 STRATA_NEMO_HOT_MB=0 nemo-launcher restart
+nemo-launcher start --dry-run
+nemo-launcher restart --profile tuned
+nemo-launcher restart --profile staged --dry-run
 ```
 
-`nemo-launcher` settings persist in `~/.local/state/rustingstrata/launcher.json`. `nemo-launcher
-stop` and `restart` wait for active requests; `logs -f` follows rotation (`nemo.log` → `nemo.log.1`
-at 16 MiB).
+The launcher saves settings to `~/.local/state/rustingstrata/launcher.json` after the
+initial startup check. TUI changes stay pending until launch. Stop and restart allow
+180 seconds for draining by default. On timeout the engine stays tracked and restart
+aborts. Use `stop --timeout 30 --force` only if interrupting remaining work is acceptable.
+`logs -f` follows live rotation with one 16 MiB backup.
+
+## Pi
+
+Merge the `providers.rustingstrata` entry from [pi/models.example.json](pi/models.example.json)
+into `~/.pi/agent/models.json`. The example uses the launcher's default address, alias and
+180k context, with a 16,384-token reply limit. The `local` key is a placeholder for Pi.
+
+With the server running, select the model for one session with
+`pi --model rustingstrata/nemochonk-q3` or use `/model` inside Pi.
 
 ## Vibe 3.2.9
 
@@ -161,12 +221,19 @@ uses a 6 s first-output timeout that a cold NemoChonk prefill can miss.
 ## Development
 
 ```bash
-cargo build --release --locked
-cargo test --lib
-cargo test --test serve --test nemochonk_dev
+forge build --llvm --release --locked -j2 --bin rustingstrata
+forge test --lib -j2
+forge test --test serve -j2
+forge test --test nemo_staging -j2 short_expert_batches
+STRATA_REQUIRE_VULKAN=1 STRATA_TEST_BACKENDS=vulkan STRATA_DS_GPU=1 STRATA_DS_BACKEND=vulkan \
+  forge test -j2 --test nemochonk_dev --test nemo_staging -- --test-threads=1 --skip cuda_nemo_iq --skip short_expert_batches
 python3 -B tests/launcher.py
 python3 -B tools/nemo_speed.py --probe
 ```
+
+The benchmark reports the observed `cache_source` and request ID. Exclude rows with
+`eligible=false` from tier comparisons. Run the manual Vulkan CI job on a trusted
+ARM64 Linux runner labeled `vulkan`.
 
 This repo uses upstream's RustingStrata engine and local M1/NemoChonk modifications. Build and
 test commands, benchmark tables, and the branch history are in

@@ -1068,7 +1068,7 @@ impl Vk {
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
         let gemv_wgs = if intel { 128 } else { 0 };
-        // Apple/Borealis has no cooperative matrices here and the small per-invocation tile (gemm_f_mm / gemmi_mm) is
+        // On Apple/Borealis without the 16x16x16 path the small per-invocation tile (gemm_f_mm / gemmi_mm) is
         // faster than the subgroup fallback: measured 20 -> 27 tok/s prefill on NemoChonk Q3, M1 Max.
         let mm = tune_flag("STRATA_VK_MM", intel || dev_props.vendor_id == 0x106b)
             && limits.max_compute_work_group_invocations >= 512;
@@ -1136,11 +1136,12 @@ impl Vk {
         let s = |c: &[std::ffi::c_char]| unsafe { std::ffi::CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
         let yn = |b: bool| if b { "yes" } else { "no" };
         let amd = if v.0.amd_plain || v.0.amd_coherent { format!(", device-coherent memory {}", yn(v.0.amd_coherent)) } else { String::new() };
+        let f16_s = if v.0.coop { "yes (16x16x16)" } else if v.0.coop8 { "yes (8x8x8)" } else { "no" };
         let i8_s = match v.0.coop_i8 { 32 => "yes (16x16x32)", 16 => "yes (16x16x16)", _ => "no" };
         let igpu_s = if v.0.igpu { ", iGPU unified" } else { "" };
-        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {} int8 {i8_s}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
-            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
-        if !v.0.coop { crate::detail!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
+        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {f16_s} int8 {i8_s}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
+            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
+        if !v.0.coop { crate::detail!("vulkan: prefill attention: {} (no 16x16x16 path)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
         Ok(v)
     }
 

@@ -786,6 +786,7 @@ fn spec_decode(
         None => None,
     };
     let (mut rounds, mut tot_draft, mut tot_acc) = (0usize, 0usize, 0usize);
+    let mut t_rounds = 0.0f64;
     let (mut t_draft, mut t_verify, mut t_rb, mut t_commit) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let (mut v_submit, mut v_read, mut v_sample, mut v_bonus) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
@@ -844,7 +845,7 @@ fn spec_decode(
         // A short probe measures the actual single-token cost at this
         // context length, including draft maintenance. Never probe twice.
         if !fallback && rounds >= 16 && rounds % 8 == 0 && k_eff == blk - 1 {
-            let elapsed = t_draft + t_verify + t_rb + t_commit;
+            let elapsed = t_rounds;
             let rate = (rounds + tot_acc) as f64 / elapsed.max(1e-9);
             if let Some(plain) = plain_rate {
                 fallback = rate < 0.95 * plain;
@@ -1343,6 +1344,9 @@ fn spec_decode(
             accepted_tokens.extend_from_slice(&draft[..n_match]);
             if let Some(ng) = ngram.as_mut() { ng.accept(&accepted_tokens); }
         }
+        let round_s = t0.elapsed().as_secs_f64();
+        t_rounds += round_s;
+        let round_ms = round_s * 1e3;
         let observed_drafts = draft.len();
         if let Some(ctrl) = depth_ctrl.as_mut() {
             if suffix_used {
@@ -1355,8 +1359,8 @@ fn spec_decode(
                 // Track the verified width separately from the wider requested block.
                 (observed_drafts, ctrl_info.map(|x| x.0).unwrap_or(observed_drafts))
             };
-            ctrl.observe(verify_rows_eff, n_match, (r_draft * 1e3) as f32, (r_verify * 1e3) as f32,
-                ((r_draft + r_verify + r_rollback + r_commit) * 1e3) as f32,
+            ctrl.observe(verify_rows_eff, n_match, p0 as f32, (r_verify * 1e3) as f32,
+                round_ms as f32,
                 drafted_for_ctrl, requested_for_ctrl);
         }
         rounds += 1;
@@ -1402,7 +1406,8 @@ fn spec_decode(
                 "verify_ms": r_verify * 1e3,
                 "rollback_ms": r_rollback * 1e3,
                 "commit_ms": r_commit * 1e3,
-                "round_ms": (r_draft + r_verify + r_rollback + r_commit) * 1e3,
+                "round_ms": round_ms,
+                "selection_ms": (t1.duration_since(t0).as_secs_f64() - r_draft) * 1e3,
                 "ctrl_req": ctrl_info.map(|x| x.0),
                 "ctrl_k": ctrl_info.map(|x| x.1),
                 "tree": tree_used,
@@ -1437,7 +1442,7 @@ fn spec_decode(
         if suffix_rounds > 0 {
             crate::say!("dflash2: {suffix_rounds} suffix rounds, accepted {suffix_hits}/{suffix_proposed} suffix drafts");
         }
-        let tot_ms = (t_draft + t_verify + t_rb + t_commit) * 1e3;
+        let tot_ms = t_rounds * 1e3;
         crate::say!(
             "dflash2: {} rounds, avg_acc={:.2} tok/rd (accepted {tot_acc}/{tot_draft} drafts, {:.1}%), blk={blk}, draft={:.1}ms ({:.2}ms/rd), verify={:.1}ms ({:.2}ms/rd), rollback={:.1}ms, commit={:.1}ms, total={:.1}ms ({:.2} tok/s)",
             rounds,
@@ -1889,6 +1894,11 @@ fn capture_slot(
     Some(CacheSlot { toks: m.toks.clone(), gdn, df: df_snap, last_logits, anchor, last_used: 0 })
 }
 
+fn side_backup_rows(prompt: usize, generation: usize, live: usize) -> Option<usize> {
+    let rows = prompt.saturating_add(generation).min(live);
+    (rows <= 12288).then_some(rows)
+}
+
 /// Saved state of a long conversation while a short side request (title/smart_approve) borrows the GPU.
 struct SideBackup {
     toks: Vec<u32>,
@@ -1961,6 +1971,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
     let snap = match df.as_ref() {
         Some(d) => {
             let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, d.block_size);
+            crate::say!("nemochonk: effective context {max_ctx}, DFlash block {blk}, suffix/ngram cap {}", ngram_nt.saturating_sub(1));
             Some(m.init_verify_snap(snap_width_for(blk, ngram_nt), d.target_layers.len())?)
         }
         None if use_ngram => Some(m.init_verify_snap(ngram_nt, 1)?),
@@ -2033,8 +2044,8 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
             && ids.len() < m.toks.len()
             && lcp_live < 32
         {
-            let backup_rows = (ids.len() + max_gen.min(1024)).min(m.kv_prefix_len());
-            if backup_rows <= 12288 {
+            // Include the full decode bound. Larger writes use normal session parking.
+            if let Some(backup_rows) = side_backup_rows(ids.len(), max_gen, m.kv_prefix_len()) {
                 let row_bytes = if m.kv_f16() == Some(false) { PARK_KV_ROW_BYTES_F32 } else { PARK_KV_ROW_BYTES_F16 };
                 let est_bytes = backup_rows * row_bytes + (32 << 20) + (48 << 20);
                 let room_ok = room_for(est_bytes);
@@ -2058,6 +2069,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
 
         // Resolve the best prefix cache hit without wiping the target KV cache unnecessarily.
         // Compare in-VRAM checkpoints (`pcache`) against RAM-parked sessions (`parked`) and pick the longest match.
+        let mut cache_source = "live";
         let (keep, cached_logits, df_synced): (usize, Option<Vec<f32>>, bool) = if side_backup.is_some() {
             m.reset();
             if let Some(d) = df.as_mut() { d.reset(); }
@@ -2072,10 +2084,10 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
             writer.join();
             let mut parked = writer.pool.lock().unwrap();
             let pc_best = pcache.best_match(&ids, m.kv_prefix_len()).map(|i| (i, pcache.slots[i].toks.len()));
-            let pk_best = parked.peek_best_match(&ids).filter(|(loc, _, _)| match *loc {
-                ParkLoc::Ram(_) => true,
-                ParkLoc::Disk(i) => room_for(parked.disk[i].staging_bytes),
-            });
+            let staging_budget = if parked.disk.is_empty() { 0 } else {
+                crate::deepseek::mat::dev::mem_available_opt().unwrap_or(0).saturating_sub(PARK_HEADROOM_BYTES)
+            };
+            let pk_best = parked.best_available(&ids, staging_budget);
             let pc_len = pc_best.map_or(0, |(_, l)| l);
             let pk_len = pk_best.map_or(0, |(_, l, _)| l);
             let prev_len = m.toks.len();
@@ -2164,6 +2176,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                         crate::say!("nemochonk cache: restored {match_len}/{} tokens from {src_lbl} ({} MiB RAM{disk_tag}{fb_tag}, df_synced={sync})",
                             ids.len(), parked.total_mb());
                     }
+                    cache_source = src_lbl;
                     (match_len, lg, sync)
                 } else {
                     crate::say!("nemochonk cache: {src_lbl} restore failed for {match_len}-tok session; resetting cache");
@@ -2204,6 +2217,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                         crate::detail!("nemochonk cache: restored checkpoint at {cp_len}/{} tokens (df_synced={sync})", ids.len());
                     }
                     pcache.invalidate_after(cp_len);
+                    cache_source = "checkpoint";
                     (cp_len, lg, sync)
                 } else {
                     pcache.slots.clear();
@@ -2241,7 +2255,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         // Verification may write past the accepted tokens. Unknown high-water marks
         // (including errors) must invalidate all dependent state.
         let restore_side = |m: &mut NemoModel, df: &mut Option<super::dflash::NemoDFlash>, pcache: &mut PrefixCache, sb: Option<SideBackup>, written: Option<usize>| {
-            if written.is_none_or(|rows| sb.as_ref().is_some_and(|x| rows > x.kv.rows)) {
+            if written.is_none_or(|rows| sb.as_ref().is_some_and(|x| rows.min(x.dev_rows) > x.kv.rows)) {
                 m.reset();
                 if let Some(d) = df.as_mut() { d.reset(); }
                 pcache.slots.clear();
@@ -2498,7 +2512,8 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         );
         let drafted = drafted.filter(|(proposed, _)| *proposed > 0).map(|(proposed, accepted)| (kind, proposed, accepted));
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: drafted };
-        let timings = d.timings(t);
+        let mut timings = d.timings(t);
+        timings["cache_source"] = json!(if keep == 0 { "cold" } else { cache_source });
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {
             if !client_gone {
@@ -2524,7 +2539,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         // stayed within the backed-up KV rows. Otherwise keep the new conversation and drop stale checkpoints.
         if let Some(sb) = side_backup {
             let written = m.toks.len().max(ids.len() + out.len()).max(high_water);
-            if written <= sb.kv.rows {
+            if written.min(sb.dev_rows) <= sb.kv.rows {
                 restore_side(&mut m, &mut df, &mut pcache, Some(sb), Some(written));
             } else {
                 crate::detail!("nemochonk cache: side request wrote {written} rows > {} backup; switching to new session", sb.kv.rows);
@@ -2539,6 +2554,14 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_backup_covers_the_write_bound_or_uses_parking() {
+        assert_eq!(side_backup_rows(128, 1025, 180000), Some(1153));
+        assert_eq!(side_backup_rows(128, 12160, 180000), Some(12288));
+        assert_eq!(side_backup_rows(128, 12161, 180000), None);
+        assert_eq!(side_backup_rows(128, 20000, 3000), Some(3000));
+    }
 
     #[test]
     fn supported_context_caps_the_trained_context_at_the_host_kv_limit() {

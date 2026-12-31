@@ -4038,34 +4038,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone()));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
-            // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
-            // the server exits. The model thread does that itself, after saving the expert profile (`Serving::stopped`);
-            // this thread covers a server with no model or one loading. Two looks 0.2 s apart cover a connection counted
-            // just before the signal, and the model thread gets 3 s to save first.
-            let oc = open_conns.clone();
-            std::thread::spawn(move || {
-                let mut quiet: Option<Instant> = None;
-                let mut noted: Option<Instant> = None;
-                loop {
-                    std::thread::sleep(Duration::from_millis(200));
-                    if !stop.load(Relaxed) { quiet = None; continue; }
-                    let n = oc.load(Relaxed);
-                    if n == 0 {
-                        // A connection counted just before SIGTERM is covered by the quiet window, and
-                        // the model thread gets 3 s to drop the model and save its expert profile first.
-                        if quiet.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
-                            say!("stopped");
-                            std::process::exit(0);
-                        }
-                    } else {
-                        quiet = None;
-                        if noted.is_none_or(|last| last.elapsed() >= Duration::from_secs(5)) {
-                            say!("stopping: {n} requests to finish");
-                            noted = Some(Instant::now());
-                        }
-                    }
-                }
-            });
+            // Serving::stopped owns graceful termination. Let model loading return and
+            // destructors join outstanding session writes before exiting.
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
                 let mut c = match conn { Ok(c) => c, Err(e) => { say!("request {i}: {e:#}"); continue } };
                 // The peer of a connection that fails before its request is read: a probe or a scanner, not the

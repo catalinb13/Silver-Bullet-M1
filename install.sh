@@ -6,7 +6,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/catalinb13/Silver-Bullet-M1/main/install.sh | bash
 #
 # What it does: fetches this repo (or uses the checkout this script lives in), builds the release
-# binary with Cargo, and links `rustingstrata` and `nemo-launcher` into ~/.local/bin. If passwordless
+# binary with Forge when installed, and links `rustingstrata` and `nemo-launcher` into ~/.local/bin. If passwordless
 # sudo is available it also installs the optional CAP_SYS_NICE wrapper for high Vulkan priority.
 set -euo pipefail
 
@@ -85,7 +85,11 @@ if [[ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -n1)" != "$need" ]];
 fi
 
 say "==> Building release binary (this takes a minute on first run)"
-(cd "$ROOT" && cargo build --release --locked)
+if [[ -x "$HOME/.forge/bin/forge" ]]; then
+    (cd "$ROOT" && "$HOME/.forge/bin/forge" build --llvm --release --locked -j2 --bin rustingstrata)
+else
+    (cd "$ROOT" && cargo build --release --locked -j2 --bin rustingstrata)
+fi
 
 BIN="$ROOT/target/release/rustingstrata"
 [[ -x "$BIN" ]] || die "build did not produce $BIN"

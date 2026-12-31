@@ -1,5 +1,8 @@
 """Exercise the actual launcher with an isolated state directory and disposable child."""
 import fcntl
+import io
+import json
+import sys
 import os
 from pathlib import Path
 import runpy
@@ -13,8 +16,112 @@ class Launcher(unittest.TestCase):
     def setUp(self):
         state = tempfile.TemporaryDirectory()
         self.addCleanup(state.cleanup)
-        with patch.dict(os.environ, XDG_STATE_HOME=state.name):
-            self.ns = runpy.run_path(str(Path(__file__).resolve().parents[1] / "nemo-launcher"))["stop_server"].__globals__
+        env = patch.dict(os.environ, NEMO_CAP_WRAPPER="/nonexistent", XDG_STATE_HOME=state.name)
+        env.start()
+        self.addCleanup(env.stop)
+        self.ns = runpy.run_path(str(Path(__file__).resolve().parents[1] / "nemo-launcher"))["stop_server"].__globals__
+
+    def test_aurora_memory(self):
+        root = self.ns["CFG_FILE"].parent / "drm"
+        read = self.ns["aurora_memory"]
+        self.assertEqual(read(root), {})
+        node = root / "renderD129/device/gpu_memory"
+        node.parent.mkdir(parents=True)
+        for invalid in ("limit 42", "user_committed missing", "bad data row"):
+            node.write_text(invalid)
+            self.assertEqual(read(root), {})
+        expected = dict(limit=58_851_889_152, client_limit=56_750_035_968,
+                        kernel_resident=0, user_committed=1_900_000_000)
+        node.write_text("".join(f"{key} {value}\n" for key, value in expected.items()))
+        self.assertEqual(read(root), expected)
+
+    def test_failed_launch_preserves_config(self):
+        cfg = self.ns["DEFAULT_CFG"]
+        self.ns["save_cfg"](cfg)
+        before = self.ns["CFG_FILE"].read_bytes()
+        self.ns["read_pid"] = lambda: 1234
+        with patch.object(sys, "argv", ["nemo-launcher", "start", "--addr", "127.0.0.1:8888"]), patch("sys.stdout", io.StringIO()):
+            self.assertEqual(self.ns["main"](), 1)
+        self.assertEqual(self.ns["CFG_FILE"].read_bytes(), before)
+        self.ns["CFG_FILE"].write_text("{")
+        self.ns["stop_server"] = lambda *a, **k: self.fail("unexpected stop")
+        self.assertFalse(self.ns["restart_server"](cfg)[0])
+
+    def test_readme_matches_profiles(self):
+        readme = (self.ns["ROOT"] / "README.md").read_text()
+        for profile, values in self.ns["PROFILES"].items():
+            columns = ["preload_layers", "zero_copy_mb", "hot_mb", "suffix_draft_max"]
+            if profile.startswith("m1-"):
+                columns.extend(["ctx", "chunk", "gpu_fraction"])
+            row = "| " + " | ".join([profile, *(str(values[k]) for k in columns)]) + " |"
+            self.assertIn(row, readme)
+
+    def test_dry_run_profiles_and_overrides(self):
+        for profile, expected, mapped in (("tuned", 15, 4096), ("throughput", 15, 6144), ("staged", 3, 0)):
+            args = ["nemo-launcher", "start", "--dry-run", "--profile", profile, "--block", "8"]
+            with patch.object(sys, "argv", args), patch("sys.stdout", io.StringIO()) as out, patch.dict(os.environ, STRATA_NEMO_PRELOAD_LAYERS="20"):
+                self.assertEqual(self.ns["main"](), 0)
+                cfg = json.loads(out.getvalue())["settings"]
+                self.assertEqual(cfg["suffix_draft_max"], expected)
+                self.assertEqual(cfg["zero_copy_mb"], mapped)
+                self.assertEqual(cfg["preload_layers"], 20)
+        self.assertFalse(self.ns["CFG_FILE"].exists())
+
+    def test_m1_profiles_and_restore(self):
+        for profile, ctx, chunk, fraction in (("m1-32k", 32768, 512, "0.90"),
+                                               ("m1-180k", 180000, 512, "0.81"),
+                                               ("m1-desktop", 180000, 2048, "0.78")):
+            args = ["nemo-launcher", "restart", "--dry-run", "--profile", profile]
+            with patch.object(sys, "argv", args), patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(self.ns["main"](), 0)
+                data = json.loads(out.getvalue())
+            cfg = data["settings"]
+            self.assertEqual((cfg["ctx"], cfg["chunk"]), (ctx, chunk))
+            self.assertEqual(self.ns["build_env"](cfg)["STRATA_DS_GPU_FRACTION"], fraction)
+            self.assertEqual(data["sources"]["ctx"], profile)
+            self.assertFalse(self.ns["CFG_FILE"].exists())
+
+    def test_prose_profile_and_restore(self):
+        def preview(profile):
+            args = ["nemo-launcher", "start", "--dry-run", "--profile", profile]
+            with patch.object(sys, "argv", args), patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(self.ns["main"](), 0)
+                return json.loads(out.getvalue())["settings"]
+
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = preview("m1-prose")
+            self.assertEqual((cfg["preload_layers"], cfg["zero_copy_mb"]), (23, 3072))
+            self.assertEqual((cfg["ctx"], cfg["chunk"]), (180000, 2048))
+            env = self.ns["build_env"](cfg)
+            self.assertTrue(Path(env["STRATA_DFLASH_SCORER"]).is_file())
+            self.assertEqual(env["STRATA_NEMO_STAGE_MB"], "512")
+            self.assertEqual(env["STRATA_NEMO_PREFETCH"], "0")
+            self.ns["save_cfg"](cfg)
+            self.assertTrue(self.ns["load_cfg"]()["prose_tuning"])
+            restored = self.ns["build_env"](preview("m1-desktop"))
+            for key in ("STRATA_DFLASH_SCORER", "STRATA_NEMO_STAGE_MB", "STRATA_NEMO_PREFETCH"):
+                self.assertNotIn(key, restored)
+
+    def test_live_rotation(self):
+        log = self.ns["LOG_FILE"]
+        self.ns["write_log"](io.BytesIO(b"abcdefghijk"), log, 4)
+        self.assertEqual(log.read_bytes(), b"ijk")
+        self.assertEqual(log.with_name(log.name + ".1").read_bytes(), b"efgh")
+
+    def test_drain_timeout_leaves_child_tracked(self):
+        script = "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print(1,flush=True); time.sleep(20)"
+        with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, start_new_session=True) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), b"1\n")
+                self.ns["_child"] = child
+                self.ns["PID_FILE"].write_text(str(child.pid))
+                self.assertFalse(self.ns["stop_server"](.05)[0])
+                self.assertEqual(self.ns["read_pid"](), child.pid)
+                self.assertTrue(self.ns["PID_FILE"].exists())
+                self.assertTrue(self.ns["stop_server"](.05, force=True)[0])
+                self.assertEqual(child.returncode, -9)
+            finally:
+                child.kill()
 
     def test_transient_pressure_wait_is_bounded(self):
         busy = {"psi_some": 26, "psi_full": 23}
@@ -126,8 +233,8 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.run_script(["serve"], overrides), ["999", "999999", "512"])
 
     def test_restart_requires_shutdown(self):
-        self.ns.update(read_pid=lambda: 123, stop_server=lambda **kw: (False, "occupied"),
-                       start_server=lambda cfg: self.fail("unexpected start"))
+        self.ns.update(BIN_PATH=Path("/bin/true"), read_pid=lambda: 123, stop_server=lambda **kw: (False, "occupied"),
+                       _start_server=lambda cfg: self.fail("unexpected start"))
         self.assertEqual(self.ns["restart_server"](self.ns["DEFAULT_CFG"]), (False, "occupied"))
 
     def test_q8_disables_shell_default(self):
@@ -186,7 +293,7 @@ class Launcher(unittest.TestCase):
         self.assertIsNone(validate(cfg()))
         for bad in (
             {"addr": "not-an-addr"}, {"addr": "127.0.0.1:0"}, {"addr": "127.0.0.1:70000"},
-            {"addr": "::1:8080"}, {"ctx": 0}, {"ctx": "180000"}, {"chunk": True},
+            {"addr": "::1:8080"}, {"ctx": 0}, {"ctx": 262145}, {"dflash_q_scale": 21}, {"ctx": "180000"}, {"chunk": True},
             {"threads": 0}, {"vram_margin": -1}, {"gpu_fraction": "0"},
             {"gpu_fraction": "1.5"}, {"dflash_quant": "q3"}, {"dflash_block": 17},
             {"suffix_draft_max": 0}, {"preload_layers": -1}, {"sidecache": 1},
@@ -227,6 +334,8 @@ class Launcher(unittest.TestCase):
         ok, msg = self.ns["start_server"](cfg)
         self.assertFalse(ok)
         self.assertIn("exited with status 0", msg)
+        self.assertIsNotNone(self.ns["_log_sink"].poll())
+        self.assertFalse(self.ns["CFG_FILE"].exists())
         self.assertFalse(self.ns["PID_FILE"].exists())
 
     def test_invalid_config_does_not_stop_or_launch(self):

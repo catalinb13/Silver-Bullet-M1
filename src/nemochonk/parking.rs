@@ -7,7 +7,7 @@ pub(super) const PARK_ANCHOR_MAX_TOKS: usize = 16384;
 const PARK_LONG_TOKS: usize = 10240;
 pub(super) const PARK_KV_ROW_BYTES_F16: usize = 10_240;
 pub(super) const PARK_KV_ROW_BYTES_F32: usize = 20_480;
-const PARK_HEADROOM_BYTES: usize = 2usize << 30;
+pub(super) const PARK_HEADROOM_BYTES: usize = 2usize << 30;
 const PARK_DISK_HEADROOM_BYTES: u64 = 2u64 << 30;
 const PARK_MAGIC: &[u8; 8] = b"NMPARK01";
 const PARK_VERSION: u32 = 1;
@@ -438,7 +438,12 @@ impl ParkedSessions {
     /// Longest prefix match across RAM and NVMe tiers (checking both full `toks` and `fallback`).
     /// Never returns an exact-length match (`n == ids.len()`) unless `last_logits` is present.
     /// Prefers longer match -> non-fallback -> RAM over Disk -> most recently used.
-    pub(super) fn peek_best_match(&self, ids: &[u32]) -> Option<(ParkLoc, usize, bool)> {
+    #[cfg(test)]
+    fn peek_best_match(&self, ids: &[u32]) -> Option<(ParkLoc, usize, bool)> {
+        self.best_available(ids, usize::MAX)
+    }
+
+    pub(super) fn best_available(&self, ids: &[u32], staging_budget: usize) -> Option<(ParkLoc, usize, bool)> {
         let mut best: Option<(ParkLoc, usize, bool, bool, u64)> = None;
         let consider = |best: &mut Option<(ParkLoc, usize, bool, bool, u64)>, loc: ParkLoc, len: usize, fb: bool, is_ram: bool, used: u64| {
             let better = match *best {
@@ -460,6 +465,7 @@ impl ParkedSessions {
             }
         }
         for (idx, d) in self.disk.iter().enumerate() {
+            if d.staging_bytes > staging_budget { continue; }
             let n = d.toks.len();
             if n > 0 && n <= ids.len() && n <= d.kv_rows && (n < ids.len() || d.has_last_logits) && ids[..n] == d.toks[..] {
                 consider(&mut best, ParkLoc::Disk(idx), n, false, false, d.last_used);
@@ -838,6 +844,12 @@ mod tests {
             assert!(pool.peek_best_match(&root).is_some_and(|(_, len, fb)| len == 12000 && !fb));
             assert!(pool.peek_best_match(&sub1).is_some_and(|(_, len, fb)| len == sub1.len() && !fb));
             assert!(pool.peek_best_match(&sub2).is_some_and(|(_, len, fb)| len == sub2.len() && !fb));
+
+            // A longer disk hit must not mask a shorter usable RAM prefix.
+            pool.ram.push(mk(sub1[..1800].to_vec(), true, None, 1024, 1.0));
+            assert_eq!(pool.best_available(&sub1, 0).unwrap().1, 1800);
+            assert_eq!(pool.best_available(&sub1, usize::MAX).unwrap().1, sub1.len());
+            pool.ram.pop();
 
             // Confirm disk fallback match & full binary roundtrip integrity.
             let mut altered_sub1 = sub1[..2000].to_vec();

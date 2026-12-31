@@ -4,6 +4,10 @@ use rusting_strata::{deepseek::mat::{self, Mat}, quant::GgmlType};
 
 #[test]
 fn nemo_staged_experts_overwrite_reused_scratch() {
+    if std::env::var_os("STRATA_REQUIRE_VULKAN").is_some() {
+        assert_eq!(std::env::var("STRATA_DS_BACKEND").as_deref(), Ok("vulkan"));
+        assert!(mat::dev_info().is_some(), "required Vulkan device unavailable");
+    }
     if !matches!(std::env::var("STRATA_DS_BACKEND").as_deref(), Ok("cuda" | "vulkan")) {
         return eprintln!("SKIP: select CUDA or Vulkan with STRATA_DS_BACKEND");
     }
