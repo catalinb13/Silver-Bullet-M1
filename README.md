@@ -24,15 +24,6 @@ lifecycle launcher. It also includes a tested Vibe 3.2.9 configuration.
 
 **Made with digital frens: [DeepSeek](https://www.deepseek.com/), Helium, and Astra.** 🤝
 
-## [Version 1.8.10](CHANGELOG.md)
-
-For prose on the 64 GB M1 Max, run `nemo-launcher restart --profile m1-prose`.
-The profile keeps **180,000 context and 2,048-token chunks**. Two runs averaged
-**43.46 and 43.19 tokens/s** across three short greedy essays, with 23 resident
-expert layers, two mapped and three staged. About 8 GiB remained available at
-startup. These [measurements](AUDIT.md#m1-max-prose-tuning) cover short prompts
-with the full context capacity configured. Performance at a full window is untested.
-
 ## What this fork adds
 
 - **NemoChonk expert coverage** varies by memory profile. The engine can keep
@@ -52,6 +43,13 @@ with the full context capacity configured. Performance at a full window is untes
 - **Optional/experimental**: MTP head drafts, direct expert streaming, hot-expert cache.
 
 ## Measured numbers (M1 Max, 62 GiB, Aurora Linux, Vulkan)
+
+For prose on the 64 GB M1 Max, run `nemo-launcher restart --profile m1-prose`.
+The profile keeps **180,000 context and 2,048-token chunks**. Two runs averaged
+**43.46 and 43.19 tokens/s** across three short greedy essays, with 23 resident
+expert layers, two mapped and three staged. About 8 GiB remained available at
+startup. These [measurements](AUDIT.md#m1-max-prose-tuning) cover short prompts
+with the full context capacity configured. Performance at a full window is untested.
 
 These historical short-prompt measurements used the earlier residency and speculation settings.
 Use the effective coverage in the startup log when comparing new runs.
