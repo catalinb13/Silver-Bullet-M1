@@ -20,7 +20,7 @@
 
 Silver Bullet - M1 focuses on serving **NemoChonk Nano 95B-A7B** on unified memory: adaptive MoE
 residency, DFlash2 + suffix speculative decoding, 180k context, session parking/caching, and a
-lifecycle launcher. It also includes a tested Vibe 3.2.9 configuration.
+lifecycle launcher. It also includes a tested Vibe configuration.
 
 **Made with digital frens: [DeepSeek](https://www.deepseek.com/), Helium, and Astra.** 🤝
 
@@ -38,7 +38,7 @@ lifecycle launcher. It also includes a tested Vibe 3.2.9 configuration.
 - **`nemo-launcher`**: start/stop/restart/status/logs, TUI dashboard, config validation + atomic
   saves, occupied-port/early-exit detection, 16 MiB log rotation, stale-PID cleanup, and graceful
   SIGTERM draining.
-- **Vibe 3.2.9 integration** verified headless, with tool use, session resume across restart,
+- **Vibe integration** verified headless, with tool use, session resume across restart,
   concurrent sessions, and image-less local model config (`vibe/config.example.toml`).
 - **Optional/experimental**: MTP head drafts, direct expert streaming, hot-expert cache.
 
@@ -177,7 +177,7 @@ into `~/.pi/agent/models.json`. The example uses the launcher's default address,
 With the server running, select the model for one session with
 `pi --model rustingstrata/nemochonk-q3` or use `/model` inside Pi.
 
-## Vibe 3.2.9
+## Vibe
 
 Merge [vibe/config.example.toml](vibe/config.example.toml) into `~/.vibe/config.toml` (provider
 `rustingstrata` at `http://127.0.0.1:8080/v1`, model `nemochonk-q3` alias `nemochonk`, and
