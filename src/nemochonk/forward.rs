@@ -129,6 +129,8 @@ pub struct VerifySnap {
     prev_conv: Vec<Option<crate::backend::Buf>>,
     snap_qkv: Vec<Option<crate::backend::Buf>>,
     snap_st: Vec<Option<crate::backend::Buf>>,
+    /// Pre-block delta-net state per recurrent layer (tree branch rollback to accepted=0).
+    prev_state: Vec<Option<crate::backend::Buf>>,
     cur_buf: crate::backend::Buf,
     logits_buf: crate::backend::Buf,
     taps_dev: crate::backend::Buf,
@@ -2198,15 +2200,18 @@ impl<'a> NemoModel<'a> {
         let mut prev_conv = Vec::with_capacity(cfg.n_layer);
         let mut snap_qkv = Vec::with_capacity(cfg.n_layer);
         let mut snap_st = Vec::with_capacity(cfg.n_layer);
+        let mut prev_state = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             if cfg.recurrent(il) {
                 prev_conv.push(Some(b.alloc(4 * 3 * ch)?));
                 snap_qkv.push(Some(b.alloc(4 * max_nt * ch)?));
                 snap_st.push(Some(b.alloc(4 * max_nt * state_len)?));
+                prev_state.push(Some(b.alloc(4 * state_len)?));
             } else {
                 prev_conv.push(None);
                 snap_qkv.push(None);
                 snap_st.push(None);
+                prev_state.push(None);
             }
         }
         let cur_buf = b.alloc(4 * max_nt * cfg.n_embd)?;
@@ -2223,7 +2228,7 @@ impl<'a> NemoModel<'a> {
         let tile_pairs = b.alloc(4 * 2 * max_nt * tiles)?;
         let argmax_pairs = b.alloc(4 * 2 * max_nt)?;
         Ok(VerifySnap {
-            graph_tag, cap: max_nt, ch, state_len, prev_conv, snap_qkv, snap_st, cur_buf, logits_buf,
+            graph_tag, cap: max_nt, ch, state_len, prev_conv, snap_qkv, snap_st, prev_state, cur_buf, logits_buf,
             taps_dev, tap_tmp, ones, xs_dev, curs_dev, routed_dev, upd_dev, tile_pairs, argmax_pairs,
             argmax_used: std::sync::atomic::AtomicBool::new(false),
         })
@@ -2371,7 +2376,7 @@ impl<'a> NemoModel<'a> {
 
     pub fn rollback_verify(&mut self, snap: &VerifySnap, p0: usize, accepted: usize) {
         use crate::deepseek::mat::dev;
-        assert!(accepted > 0 && p0 + accepted <= self.toks.len());
+        assert!(p0 + accepted <= self.toks.len());
         // Both recurrent kernels leave their live buffers at the end of the
         // verified block. Only a rejected suffix requires restoring snapshots.
         if p0 + accepted < self.toks.len() {
@@ -2380,7 +2385,14 @@ impl<'a> NemoModel<'a> {
             let b = &*d.parts[0].be;
             b.batch(&mut || {
                 for il in 0..self.cfg.n_layer {
-                    if let (Some(g), Some(pc), Some(sq), Some(ss)) = (
+                    if accepted == 0 {
+                        if let (Some(g), Some(pc), Some(ps)) = (
+                            self.gdev.get(il).and_then(|x| x.as_ref()),
+                            snap.prev_conv[il].as_ref(), snap.prev_state[il].as_ref(),
+                        ) {
+                            b.nemo_restore_zero(pc, ps, g.conv_buf(), g.state_buf(), snap.ch, snap.state_len)?;
+                        }
+                    } else if let (Some(g), Some(pc), Some(sq), Some(ss)) = (
                         self.gdev.get(il).and_then(|x| x.as_ref()),
                         snap.prev_conv[il].as_ref(), snap.snap_qkv[il].as_ref(), snap.snap_st[il].as_ref(),
                     ) {
@@ -2971,7 +2983,8 @@ impl<'a> NemoModel<'a> {
                         let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
                         if let Some(vs) = snap {
                             d.nemo_gdp_chunk_snap_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min,
-                                vs.prev_conv[il].as_ref().unwrap(), vs.snap_qkv[il].as_ref().unwrap(), vs.snap_st[il].as_ref().unwrap())
+                                vs.prev_conv[il].as_ref().unwrap(), vs.snap_qkv[il].as_ref().unwrap(), vs.snap_st[il].as_ref().unwrap(),
+                                vs.prev_state[il].as_ref().unwrap())
                                 .expect("nemochonk: verify recurrent chunk");
                         } else {
                             d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min)

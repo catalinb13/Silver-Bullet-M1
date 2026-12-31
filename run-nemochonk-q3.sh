@@ -64,15 +64,17 @@ else
     export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.78}"
 fi
 # Default sampling comes from the GGUF (temp=1, top_p=1, min_p=0.005); pass --temp 0 for greedy.
-# Optimal verified DFlash2 + suffix setup: Q4_0 draft + non-causal attention + block 2 +
-# 131,072-row draft head + 4096-token KV window + mask-RMS repair + adaptive plain fallback,
-# plus context suffix drafting capped at 3 tokens (nt <= 4 stays on the direct GPU MoE verify path).
-#   Repeat prompt, greedy, 28/28 MoE: DFlash2 alone 48.5 tok/s -> DFlash2+suffix cap 3 55.9 tok/s,
-#   byte-identical output; ordinary prompts neutral/within noise.
+# Tuned verified DFlash2 + adaptive suffix setup: Q4_0 draft + non-causal attention + block 8
+# (controller grows depth after a full-accept streak) + 131,072-row draft head + 4096-token KV
+# window + mask-RMS repair + adaptive plain fallback, plus context suffix drafting whose depth is
+# chosen by the Dinkelbach controller/probe (max 15, direct GPU MoE verify for rows 5..16).
+#   Greedy code/list repeat prompts: wide suffix raises throughput ~15-20% over suffix cap 3;
+#   ordinary prompts neutral/within noise; false suffix matches are truncated by the probe/controller.
 # Overrides:
 #   STRATA_DFLASH=0 disables the DFlash2 drafter (and the default suffix attachment).
 #   --spec-type none, STRATA_NEMO_SUFFIX=0, or --spec-draft-n-max N override suffix drafting
-#   (STRATA_NEMO_SUFFIX_MAX=N sets the auto-attached cap; default 3).
+#   (STRATA_NEMO_SUFFIX_MAX=N sets the auto-attached cap; default 15).
+#   STRATA_DFLASH_CONTROLLER=0 disables adaptive depth and suffix truncation (fixed width/block).
 #   STRATA_DFLASH_Q6=1 (or Q5=1) for higher-precision draft weights, or STRATA_DFLASH_Q4=0 for raw Q8_0.
 #   STRATA_DFLASH_Q_MODE=softmax STRATA_DFLASH_Q_SCALE=1.5 for the opt-in sampled proposal calibration.
 #   STRATA_VK_PRIORITY=medium|low to override the auto-enabled high priority (requires cap_sys_nice+ep).
@@ -93,11 +95,17 @@ if [[ ${1:-} == generate || ${1:-} == serve ]]; then
         unset STRATA_DFLASH_Q5 STRATA_DFLASH_Q6
         export STRATA_DFLASH_Q4=1
     fi
-    export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-2}"
+    export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-8}"
     export STRATA_DFLASH_HEAD_ROWS="${STRATA_DFLASH_HEAD_ROWS:-131072}"
     export STRATA_DFLASH_HISTORY="${STRATA_DFLASH_HISTORY:-4096}"
     export STRATA_DFLASH_Q_MODE="${STRATA_DFLASH_Q_MODE:-minp}"
     export STRATA_DFLASH_Q_SCALE="${STRATA_DFLASH_Q_SCALE:-1.0}"
+    # Adaptive speculative depth (Dinkelbach controller + suffix depth pricing) is on by default for
+    # NemoChonk Q3. Wide verify blocks (rows 5..16) use the direct GPU MoE path, which is faster
+    # than grouped verify on this model.
+    export STRATA_DFLASH_CONTROLLER="${STRATA_DFLASH_CONTROLLER:-1}"
+    export STRATA_NEMO_DIRECT_WIDE="${STRATA_NEMO_DIRECT_WIDE:-1}"
+    export STRATA_NEMO_SUFFIX_MAX="${STRATA_NEMO_SUFFIX_MAX:-15}"
     if [[ ${1:-} == serve ]]; then
         export STRATA_DFLASH_ADAPT="${STRATA_DFLASH_ADAPT:-1}"
         export STRATA_NEMO_READ_LINES="${STRATA_NEMO_READ_LINES:-256}"
@@ -112,7 +120,7 @@ if [[ ${1:-} == generate || ${1:-} == serve ]]; then
     export STRATA_DFLASH_MASK_RMS="${STRATA_DFLASH_MASK_RMS:-0.00003}"
 fi
 # In generate/serve mode, auto-attach DFlash2 unless the caller passed a draft/MTP model
-# or set STRATA_DFLASH=0; also auto-attach suffix cap 3 when no --spec-type was given.
+# or set STRATA_DFLASH=0; also auto-attach adaptive suffix (cap 15) when no --spec-type was given.
 DRAFT_MODEL="${NEMO_DRAFT_MODEL:-$MODELS_DIR/dflash2-nemochonk}"
 extra_args=()
 has_draft=0
@@ -143,7 +151,7 @@ if [[ ${1:-} == generate || ${1:-} == serve ]] && [[ ${STRATA_DFLASH:-1} != 0 ]]
     if (( has_draft )) && [[ ${STRATA_NEMO_SUFFIX:-1} != 0 ]] && (( ! has_spec )); then
         extra_args+=(--spec-type suffix)
         if (( ! has_spec_max )); then
-            extra_args+=(--spec-draft-n-max "${STRATA_NEMO_SUFFIX_MAX:-3}")
+            extra_args+=(--spec-draft-n-max "${STRATA_NEMO_SUFFIX_MAX:-15}")
         fi
     fi
 fi

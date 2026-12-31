@@ -714,6 +714,12 @@ pub trait Backend: Send {
     }
     /// Restore the last three rows of [previous conv, accepted QKV] and
     /// the accepted delta state. All destinations are disjoint within a batch.
+    /// Restore the pre-block conv and delta-net state (used by tree verification branch rollback).
+    fn nemo_restore_zero(&self, prev_conv: &Buf, prev_state: &Buf, conv: &Buf, state: &Buf, ch: usize, state_len: usize) -> anyhow::Result<()> {
+        self.dtod(prev_conv, 0, conv, 0, 4 * 3 * ch)?;
+        self.dtod(prev_state, 0, state, 0, 4 * state_len)?;
+        Ok(())
+    }
     fn nemo_restore_prefix(&self, src: [&Buf; 3], dst: [&Buf; 2], ch: usize, state_len: usize, accepted: usize) -> anyhow::Result<()> {
         anyhow::ensure!(accepted > 0, "empty verification prefix");
         let [prev, qkv, snapshots] = src;

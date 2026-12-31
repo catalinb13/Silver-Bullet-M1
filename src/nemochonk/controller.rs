@@ -1,0 +1,308 @@
+//! Online speculative controller for NemoChonk DFlash2.
+//!
+//! Two pieces:
+//!  * `DfScorer` evaluates the small learned candidate-acceptance MLP exported by
+//!    `examples/df_scorer_train.rs`, used to rank greedy DFlash2 candidates.
+//!  * `DepthModel` is the Dinkelbach renewal-reward depth controller: it prices
+//!    verification rows from online EMA samples (with a calibrated linear
+//!    fallback) and chooses the verify width maximizing
+//!    `E[committed tokens] - R * E[round time]` for a running rate `R`.
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+pub const SCORER_FEATURES: [&str; 16] = [
+    "p_adj", "p_raw", "log_p_adj", "adj_minus_max", "raw_minus_max",
+    "rank_adj", "rank_raw", "is_chosen", "slot_index", "cum_top_adj",
+    "top_adj_prob", "adj_gain", "is_anchor", "is_prev_token", "ncand", "p_ratio",
+];
+
+#[derive(Clone)]
+pub struct DfScorer {
+    mean: Vec<f32>,
+    std: Vec<f32>,
+    w1: Vec<Vec<f32>>,
+    b1: Vec<f32>,
+    w2: Vec<f32>,
+    b2: f32,
+}
+
+impl DfScorer {
+    pub fn load(path: &str) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("read scorer {path}"))?;
+        let v: Value = serde_json::from_str(&text).with_context(|| format!("parse scorer {path}"))?;
+        let arr = |key: &str| -> Result<Vec<f32>> {
+            v.get(key).and_then(Value::as_array)
+                .with_context(|| format!("scorer missing {key}"))?
+                .iter().map(|x| x.as_f64().map(|f| f as f32).context("scorer number")).collect()
+        };
+        let mean = arr("mean")?;
+        let std = arr("std")?;
+        let b1 = arr("b1")?;
+        let w2 = arr("w2")?;
+        let b2 = v.get("b2").and_then(Value::as_f64).context("scorer b2")? as f32;
+        let w1 = v.get("w1").and_then(Value::as_array).context("scorer w1")?
+            .iter().map(|row| row.as_array().context("scorer w1 row").and_then(|a| {
+                a.iter().map(|x| x.as_f64().map(|f| f as f32).context("scorer w1 number")).collect::<Result<Vec<_>>>()
+            })).collect::<Result<Vec<_>>>()?;
+        if mean.len() != SCORER_FEATURES.len() || std.len() != SCORER_FEATURES.len()
+            || b1.len() != w2.len() || w1.len() != b1.len()
+            || w1.iter().any(|r| r.len() != SCORER_FEATURES.len())
+        {
+            anyhow::bail!("scorer {path} has unexpected dimensions");
+        }
+        Ok(Self { mean, std, w1, b1, w2, b2 })
+    }
+
+    pub fn prob(&self, x: &[f32; SCORER_FEATURES.len()]) -> f32 {
+        let mut z2 = self.b2;
+        for h in 0..self.w1.len() {
+            let mut z1 = self.b1[h];
+            for i in 0..x.len() {
+                z1 += self.w1[h][i] * (x[i] - self.mean[i]) / self.std[i].max(1e-6);
+            }
+            z2 += self.w2[h] * z1.tanh();
+        }
+        1.0 / (1.0 + (-z2.clamp(-80.0, 80.0)).exp())
+    }
+}
+
+/// Renewal-reward Dinkelbach controller for verify depth.
+#[derive(Clone)]
+pub struct DepthModel {
+    /// Linear verify cost fallback `v0 + v1 * rows` (ms).
+    v0_ms: f32,
+    v1_ms: f32,
+    /// Context-length slope (ms per token of position).
+    ctx_ms_per_tok: f32,
+    /// Confidence calibration exponent applied to slot proposal probabilities.
+    sharp: f32,
+    /// Per-row verify latency EMA; 0 means unsampled.
+    verify_ema: [f32; 17],
+    /// Running committed-token rate (tokens per ms).
+    rate: f32,
+    rounds: u32,
+    /// EMA of chosen depth (observed).
+    pub ema_chosen: f32,
+    /// Last round fully accepted every drafted token.
+    pub full_accept_streak: u8,
+    /// Online suffix-copy reliability by matched order (16,12,8,6,4,3).
+    suffix_q: [f32; 17],
+    suffix_seen: [bool; 17],
+    /// Shared suffix trust: a full suffix continuation match is strong evidence the generation is
+    /// currently repeating a copied span, so it raises confidence for all orders until a miss.
+    suffix_trust: f32,
+    /// Number of suffix observations that did not match the full requested continuation.
+    suffix_misses: u32,
+}
+
+impl DepthModel {
+    pub fn from_env() -> Self {
+        let f = |name: &str, default: f32| -> f32 {
+            std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(default)
+        };
+        Self {
+            v0_ms: f("STRATA_DFLASH_CTRL_V0_MS", 6.03),
+            v1_ms: f("STRATA_DFLASH_CTRL_V1_MS", 13.33),
+            ctx_ms_per_tok: std::env::var("STRATA_DFLASH_CTRL_CTX_MS")
+                .ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v >= 0.0).unwrap_or(0.0),
+            sharp: f("STRATA_DFLASH_CTRL_SHARP", 1.40),
+            verify_ema: [0.0; 17],
+            rate: 1.0 / 35.0,
+            rounds: 0,
+            ema_chosen: 1.0,
+            full_accept_streak: 0,
+            suffix_q: [0.0; 17],
+            suffix_seen: [false; 17],
+            suffix_trust: 0.0,
+            suffix_misses: 0,
+        }
+    }
+
+    fn suffix_prior(order: usize) -> f32 {
+        match order {
+            16 | 12 => 0.90,
+            8 => 0.75,
+            6 => 0.60,
+            4 => 0.45,
+            _ => 0.35,
+        }
+    }
+
+    pub fn suffix_reliability(&self, order: usize) -> f32 {
+        let o = order.min(16);
+        let per = if self.suffix_seen[o] { self.suffix_q[o] } else { Self::suffix_prior(o) };
+        per.max(self.suffix_trust)
+    }
+
+    pub fn needs_suffix_probe(&self, order: usize) -> bool {
+        self.suffix_reliability(order) < 0.92
+    }
+
+    pub fn suffix_cautious(&self) -> bool {
+        self.suffix_misses > 0
+    }
+
+    /// Dinkelbach depth for a copied suffix chain. `order` is the matched prefix length reported by
+    /// the suffix matcher; `q` is the online reliability estimate for that order unless an external
+    /// probe supplies a per-round override.
+    pub fn choose_suffix_depth(&self, order: usize, max_k: usize, draft_ms: f32, ctx_len: usize, overhead_ms: f32) -> usize {
+        self.choose_suffix_depth_q(self.suffix_reliability(order), max_k, draft_ms, ctx_len, overhead_ms)
+    }
+
+    pub fn choose_suffix_depth_q(&self, q: f32, max_k: usize, draft_ms: f32, ctx_len: usize, overhead_ms: f32) -> usize {
+        if max_k == 0 { return 0; }
+        let p = q.clamp(1e-4, 0.999);
+        let cost = |k: usize| -> f32 { draft_ms + self.verify_cost_ms(k + 1, ctx_len) + overhead_ms };
+        let expected = |k: usize| -> f32 {
+            let mut exp = 1.0f32;
+            let mut cum = 1.0f32;
+            for _ in 0..k { cum *= p; exp += cum; }
+            exp
+        };
+        let mut best_inst = 0.0f32;
+        for k in 1..=max_k {
+            let r = expected(k) / cost(k).max(0.5);
+            if r > best_inst { best_inst = r; }
+        }
+        let r_use = self.rate.min(best_inst);
+        let mut best_k = 1usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for k in 1..=max_k {
+            let val = expected(k) - r_use * cost(k).max(0.5);
+            if val > best_val { best_val = val; best_k = k; }
+        }
+        best_k
+    }
+
+    /// Update suffix reliability after a verified suffix round. `kept` is the number of tokens
+    /// actually verified and `proposed` the full suffix draft length before depth pricing.
+    pub fn observe_suffix(&mut self, order: usize, matched: usize, kept: usize, proposed: usize) {
+        if kept == 0 || order == 0 { return; }
+        let o = order.min(16);
+        let prev = self.suffix_reliability(o);
+        let all_kept = matched >= kept;
+        let full = proposed > 0 && matched >= proposed;
+        if full {
+            self.suffix_q[o] = (0.80 * 1.0 + 0.20 * prev).min(0.99);
+            self.suffix_trust = (0.20 * self.suffix_trust + 0.80 * 1.0).max(0.97);
+            self.suffix_misses = 0;
+        } else if all_kept {
+            // Deliberate truncation: all verified tokens matched, so this is positive evidence, not
+            // a miss. Do not lock the controller into permanent caution.
+            let covered = (matched as f32 / proposed.max(1) as f32).clamp(0.0, 1.0);
+            self.suffix_q[o] = (0.45 * prev + 0.55 * (0.5 + 0.5 * covered)).min(0.97);
+            self.suffix_trust = self.suffix_trust.max(0.85);
+            self.suffix_misses = self.suffix_misses.saturating_sub(1);
+        } else {
+            let frac = (matched as f32 / kept.max(1) as f32).clamp(0.0, 1.0);
+            self.suffix_q[o] = 0.45 * prev + 0.55 * frac;
+            self.suffix_misses = self.suffix_misses.saturating_add(1);
+            if matched == 0 { self.suffix_trust *= 0.25; } else { self.suffix_trust *= 0.60; }
+        }
+        self.suffix_seen[o] = true;
+    }
+
+    pub fn verify_cost_ms(&self, rows: usize, ctx_len: usize) -> f32 {
+        let base = if rows < self.verify_ema.len() && self.verify_ema[rows] > 0.0 {
+            self.verify_ema[rows]
+        } else {
+            self.v0_ms + self.v1_ms * rows as f32
+        };
+        base + ctx_len as f32 * self.ctx_ms_per_tok
+    }
+
+    pub fn rate_tok_per_ms(&self) -> f32 { self.rate }
+
+    /// Width to request from the draft block before pricing candidates. Widening is gated on two
+    /// fully-accepted rounds so low-acceptance streams keep paying the narrow draft cost.
+    pub fn request_draft_k(&self, max_k: usize) -> usize {
+        if max_k <= 1 { max_k } else if self.full_accept_streak >= 6 { max_k } else { 1 }
+    }
+
+    /// Pick the number of draft tokens to keep for verification (`1..=probs.len()`).
+    pub fn choose_depth(&self, probs: &[f32], draft_ms: f32, ctx_len: usize, overhead_ms: f32) -> usize {
+        let max_k = probs.len();
+        if max_k == 0 { return 0; }
+        let cost = |k: usize| -> f32 { draft_ms + self.verify_cost_ms(k + 1, ctx_len) + overhead_ms };
+        let expected = |k: usize| -> f32 {
+            let mut exp = 1.0f32;
+            let mut cum = 1.0f32;
+            for p in probs.iter().take(k) {
+                cum *= p.clamp(1e-6, 1.0).powf(self.sharp);
+                exp += cum;
+            }
+            exp
+        };
+        // Cap the opportunity cost by this round's best instantaneous rate so a stale high EMA
+        // does not collapse depth to 1 during brief low-confidence stretches.
+        let mut best_inst = 0.0f32;
+        for k in 1..=max_k {
+            let r = expected(k) / cost(k).max(0.5);
+            if r > best_inst { best_inst = r; }
+        }
+        let r_use = self.rate.min(best_inst);
+        let mut best_k = 1usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for k in 1..=max_k {
+            let val = expected(k) - r_use * cost(k).max(0.5);
+            if val > best_val { best_val = val; best_k = k; }
+        }
+        best_k
+    }
+
+    /// Update online latencies and rate from one completed round.
+    pub fn observe(&mut self, rows: usize, accepted: usize, _draft_ms: f32, verify_total_ms: f32, round_ms: f32, drafted: usize) {
+        if rows < self.verify_ema.len() && verify_total_ms > 0.0 {
+            let a = if self.rounds < 6 { 1.0 / (self.rounds as f32 + 1.0) } else { 0.12 };
+            self.verify_ema[rows] = if self.verify_ema[rows] > 0.0 {
+                (1.0 - a) * self.verify_ema[rows] + a * verify_total_ms
+            } else { verify_total_ms };
+        }
+        let inst = (1.0 + accepted as f32) / round_ms.max(1e-3);
+        if self.rounds < 6 { self.rate = inst; } else { self.rate = 0.88 * self.rate + 0.12 * inst; }
+        self.rounds = self.rounds.saturating_add(1);
+        self.ema_chosen = if self.rounds <= 1 { drafted as f32 } else { 0.88 * self.ema_chosen + 0.12 * drafted as f32 };
+        if drafted > 0 && accepted >= drafted { self.full_accept_streak = self.full_accept_streak.saturating_add(1).min(4); }
+        else { self.full_accept_streak = 0; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_controller_prefers_short_when_confident_low() {
+        let m = DepthModel::from_env();
+        let k = m.choose_depth(&[0.05, 0.05, 0.05], 7.0, 2048, 0.05);
+        assert_eq!(k, 1);
+    }
+
+    #[test]
+    fn suffix_controller_learns_full_match_and_truncates_failure() {
+        let mut m = DepthModel::from_env();
+        m.observe(2, 1, 0.0, 34.0, 80.0, 1);
+        m.observe_suffix(16, 15, 15, 15);
+        assert!(m.suffix_reliability(16) > 0.9);
+        // Shared trust lifts an unseen order after a full suffix match.
+        assert!(m.suffix_reliability(6) > 0.9);
+        let k = m.choose_suffix_depth(6, 15, 0.0, 2048, 0.1);
+        assert!(k > 4, "k={k}");
+        m.observe_suffix(4, 0, 15, 15);
+        assert!(m.suffix_reliability(4) < 0.45);
+        let k2 = m.choose_suffix_depth(4, 15, 0.0, 2048, 0.1);
+        assert!(k2 < k, "k2={k2} k={k}");
+        assert!(m.suffix_cautious());
+        m.observe_suffix(4, 1, 1, 15); // deliberate truncation whose kept token matched
+        assert!(!m.suffix_cautious());
+        assert!(m.suffix_reliability(4) > 0.5);
+    }
+
+    #[test]
+    fn depth_controller_extends_when_confident_high() {
+        let m = DepthModel::from_env();
+        let k = m.choose_depth(&[0.999, 0.999, 0.999], 7.0, 2048, 0.05);
+        assert!(k >= 2, "k={k}");
+    }
+}

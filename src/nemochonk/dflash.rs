@@ -115,6 +115,15 @@ impl DFlashSnap {
     }
 }
 
+/// Per-slot proposal diagnostics captured by the last `draft_block` call when tracing is enabled.
+#[derive(Clone, Default)]
+pub struct DraftSlot {
+    /// Candidate token ids, selector-adjusted scores, and raw head scores for this block position.
+    pub cands: Vec<(u32, f32, f32)>,
+    /// Token actually proposed at this position.
+    pub chosen: u32,
+}
+
 pub struct NemoDFlash<'a> {
     pub block_size: usize,
     pub mask_token_id: u32,
@@ -177,6 +186,10 @@ pub struct NemoDFlash<'a> {
     sel_succ_scratch: Vec<f32>,
     sel_q_scratch: Vec<f32>,
     sel_scores_scratch: Vec<f32>,
+    /// Candidate diagnostics for the last draft (empty unless tracing/scoring/control is enabled).
+    pub last_slots: Vec<DraftSlot>,
+    /// Learned candidate scorer (`STRATA_DFLASH_SCORER=<json>`), greedy re-ranking only.
+    scorer: Option<super::controller::DfScorer>,
 }
 
 fn vec_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
@@ -557,6 +570,11 @@ impl<'a> NemoDFlash<'a> {
             sel_succ_scratch: vec![0f32; sel_r],
             sel_q_scratch: vec![0f32; sel_r],
             sel_scores_scratch: vec![0f32; selector_top_k.clamp(1, 32)],
+            last_slots: Vec::new(),
+            scorer: match std::env::var("STRATA_DFLASH_SCORER") {
+                Ok(p) if !p.is_empty() => Some(super::controller::DfScorer::load(&p)?),
+                _ => None,
+            },
         })
     }
 
@@ -758,6 +776,12 @@ impl<'a> NemoDFlash<'a> {
     ) -> Result<(Vec<u32>, Option<Vec<Vec<(usize, f32)>>>)> {
         let k_eff = k_eff.min(self.block_size - 1);
         ensure!(k_eff > 0 && self.pos + k_eff + 1 <= self.kv_cap, "dflash draft out of range");
+        let trace = std::env::var_os("STRATA_DFLASH_TRACE_JSONL").is_some()
+            || self.scorer.is_some()
+            || std::env::var_os("STRATA_DFLASH_CONTROLLER").is_some()
+            || std::env::var_os("STRATA_DFLASH_TREE").is_some()
+            || std::env::var_os("STRATA_DFLASH_SUFFIX_PROBE").is_some();
+        self.last_slots.clear();
         let draft_prof = std::env::var_os("STRATA_DFLASH_DRAFT_PROF").is_some();
         let t_draft0 = std::time::Instant::now();
         let b_len = k_eff + 1;
@@ -999,11 +1023,14 @@ impl<'a> NemoDFlash<'a> {
                 &h_proj_vec
             };
             let t_topk_get = std::time::Instant::now();
+            let mut trace_slots = Vec::new();
             let (toks, qdists) = Self::select_path_topk(
                 sel, anchor, k_eff, &topk, k_top, h_proj, smp,
                 &mut self.sel_pred_scratch, &mut self.sel_succ_scratch,
                 &mut self.sel_q_scratch, &mut self.sel_scores_scratch,
+                &mut trace_slots, trace, self.scorer.as_ref(),
             )?;
+            if trace { self.last_slots = trace_slots; }
             if draft_prof {
                 let t_sel = std::time::Instant::now();
                 eprintln!(
@@ -1021,6 +1048,11 @@ impl<'a> NemoDFlash<'a> {
         } else {
             let topk = b.topk_rows(self.logits.addr(), head_rows, k_eff, 1)?
                 .context("dflash: GPU topk_rows returned None")?;
+            if trace {
+                self.last_slots = topk.iter().map(|&(id, score)| DraftSlot {
+                    cands: vec![(id, score, score)], chosen: id,
+                }).collect();
+            }
             let toks = topk.iter().map(|&(id, _)| id).collect();
             Ok((toks, None))
         }
@@ -1038,6 +1070,9 @@ impl<'a> NemoDFlash<'a> {
         succ_vec: &mut Vec<f32>,
         q_vec: &mut Vec<f32>,
         scores: &mut Vec<f32>,
+        slots: &mut Vec<DraftSlot>,
+        trace: bool,
+        scorer: Option<&super::controller::DfScorer>,
     ) -> Result<(Vec<u32>, Vec<Vec<(usize, f32)>>)> {
         let rank = sel.rank;
         let rb = sel.pred_ty.row_bytes(rank as u64);
@@ -1059,6 +1094,7 @@ impl<'a> NemoDFlash<'a> {
         scores.resize(k_top, 0.0);
         let mut toks = Vec::with_capacity(k_eff);
         let mut qdists = Vec::new();
+        let mut cum_top = 1.0f32;
         for pos in 0..k_eff {
             let cands = &topk[pos * k_top..(pos + 1) * k_top];
             let poff = pred as usize * rb;
@@ -1090,8 +1126,60 @@ impl<'a> NemoDFlash<'a> {
                 let ids: Vec<_> = order.iter().map(|&i| cands[i].0).collect();
                 eprintln!("df_rank pos={pos} raw={} ids={ids:?}", cands[0].0);
             }
+            // Optional learned candidate scorer: re-rank greedy proposals using the 16-feature
+            // MLP trained on recorded trace rounds. The target still verifies every token.
+            let choose_i = if let (Some(sc), true) = (scorer, smp.temp <= 0.0) {
+                let n = cands.len();
+                let adj_max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let raw_max = cands.iter().map(|&(_, u)| u).fold(f32::NEG_INFINITY, f32::max);
+                let mut exp_adj: Vec<f32> = scores.iter().map(|&s| (s - adj_max).exp()).collect();
+                let sum_adj: f32 = exp_adj.iter().sum();
+                let inv_adj = if sum_adj > 1e-20 { 1.0 / sum_adj } else { 0.0 };
+                for p in &mut exp_adj { *p *= inv_adj; }
+                let mut exp_raw: Vec<f32> = cands.iter().map(|&(_, u)| (u - raw_max).exp()).collect();
+                let sum_raw: f32 = exp_raw.iter().sum();
+                let inv_raw = if sum_raw > 1e-20 { 1.0 / sum_raw } else { 0.0 };
+                for p in &mut exp_raw { *p *= inv_raw; }
+                let top_adj = exp_adj[best_i].max(1e-9);
+                let denom_rank = (n.saturating_sub(1)).max(1) as f32;
+                let mut pick = best_i;
+                let mut best_p = f32::NEG_INFINITY;
+                for (j, &(idx, raw)) in cands.iter().enumerate() {
+                    let rank_adj = scores.iter().enumerate().filter(|&(k, &s)| s > scores[j] || (s == scores[j] && k < j)).count();
+                    let rank_raw = cands.iter().enumerate().filter(|&(k, &(_, u))| u > raw || (u == raw && k < j)).count();
+                    let x = [
+                        exp_adj[j],
+                        exp_raw[j],
+                        exp_adj[j].max(1e-9).ln(),
+                        (scores[j] - adj_max).clamp(-60.0, 0.0),
+                        (raw - raw_max).clamp(-60.0, 0.0),
+                        rank_adj as f32 / denom_rank,
+                        rank_raw as f32 / denom_rank,
+                        f32::from(j == best_i),
+                        pos as f32 / 15.0,
+                        cum_top,
+                        top_adj,
+                        (scores[j] - raw).clamp(-60.0, 60.0),
+                        f32::from(idx == anchor),
+                        f32::from(idx == pred),
+                        n as f32 / 32.0,
+                        (exp_adj[j] / top_adj).min(1e6),
+                    ];
+                    let p = sc.prob(&x);
+                    if p > best_p || (p == best_p && j == best_i) { best_p = p; pick = j; }
+                }
+                cum_top *= exp_adj[best_i].max(1e-9);
+                pick
+            } else { best_i };
+            if trace {
+                let mut cands_v = Vec::with_capacity(cands.len());
+                for (j, &(idx, raw)) in cands.iter().enumerate() {
+                    cands_v.push((idx, scores[j], raw));
+                }
+                slots.push(DraftSlot { cands: cands_v, chosen: 0 });
+            }
             if smp.temp <= 0.0 || q_mode == "argmax" {
-                pred = cands[best_i].0;
+                pred = cands[choose_i].0;
                 toks.push(pred);
             } else {
                 let (loc_i, q_local) = if q_mode == "softmax" {
@@ -1103,6 +1191,9 @@ impl<'a> NemoDFlash<'a> {
                 toks.push(pred);
                 let q_mapped = q_local.into_iter().map(|(j, p)| (cands[j].0 as usize, p)).collect();
                 qdists.push(q_mapped);
+            }
+            if trace {
+                slots.last_mut().unwrap().chosen = pred;
             }
         }
         Ok((toks, qdists))

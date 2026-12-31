@@ -3140,7 +3140,7 @@ impl Backend for Vk {
         self.gemvn(w, x, x_stride, y, y_stride, nt)
     }
     fn gemvn_argmax_supported(&self, w: &GpuTensor, nt: usize) -> bool {
-        (nt == 4 || (nt == 2 && w.cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q5K_M2_SX").is_none()))
+        ((3..=4).contains(&nt) || (nt == 2 && w.cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q5K_M2_SX").is_none()))
             && w.ty == GgmlType::Q5K && !w.soa && w.rows > 0 && w.cols.is_multiple_of(256)
             && (w.ptr & 15) == 0 && self.fast_float_gemv(w.ty)
             && std::env::var_os("STRATA_VK_NO_HEAD_ARGMAX").is_none()

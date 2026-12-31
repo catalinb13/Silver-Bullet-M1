@@ -466,6 +466,7 @@ pub(super) fn reserve_verify_snap(cfg: &NemoConfig, max_nt: usize, n_taps: usize
     let prev_conv = rec.saturating_mul(4 * 3).saturating_mul(ch);
     let snap_qkv = rec.saturating_mul(4usize.saturating_mul(max_nt)).saturating_mul(ch);
     let snap_st = rec.saturating_mul(4usize.saturating_mul(max_nt)).saturating_mul(state_len);
+    let prev_state = rec.saturating_mul(4).saturating_mul(state_len);
     let cur = 4usize.saturating_mul(max_nt).saturating_mul(cfg.n_embd);
     let logits = 4usize.saturating_mul(max_nt).saturating_mul(cfg.n_vocab);
     let taps = 4usize.saturating_mul(max_nt).saturating_mul(n_taps).saturating_mul(cfg.n_embd);
@@ -476,7 +477,7 @@ pub(super) fn reserve_verify_snap(cfg: &NemoConfig, max_nt: usize, n_taps: usize
     let tiles = cfg.n_vocab.div_ceil(16);
     let tile_pairs = 8usize.saturating_mul(max_nt).saturating_mul(tiles);
     let argmax = 8usize.saturating_mul(max_nt);
-    [prev_conv, snap_qkv, snap_st, cur, logits, taps, tap_tmp, ones, xs, small, tile_pairs, argmax]
+    [prev_conv, snap_qkv, snap_st, prev_state, cur, logits, taps, tap_tmp, ones, xs, small, tile_pairs, argmax]
         .into_iter().fold(0usize, usize::saturating_add)
 }
 
