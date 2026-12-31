@@ -29,9 +29,10 @@ class Launcher(unittest.TestCase):
 
     def test_expert_coverage_tracks_latest_launch(self):
         log = self.ns["LOG_FILE"]
-        log.write_text("nemochonk: expert coverage 27/28 layers (1 staged)\n")
+        log.write_text("nemochonk: expert coverage 23/28 layers (5 staged)\n")
         tail = self.ns["LogTailer"](log)
-        self.assertIn("degraded", tail.residency)
+        self.assertEqual(tail.residency, "23/28 layers covered, 5 staged")
+        self.assertNotIn("degraded", tail.residency)
         with log.open("a") as out:
             out.write("launcher: starting\n")
         tail.poll()
@@ -156,6 +157,111 @@ class Launcher(unittest.TestCase):
         self.assertEqual(disabled[disabled.index("--spec-type") + 1], "none")
         plain = self.ns["build_cmd"](dict(self.ns["DEFAULT_CFG"], dflash=False))
         self.assertNotIn("--spec-type", plain)
+        self.assertEqual(env["STRATA_NO_UPDATE_CHECK"], "1")
+        strict = self.ns["build_env"](dict(self.ns["DEFAULT_CFG"], pressure_relaxed=False))
+        self.assertEqual(
+            (strict["STRATA_NEMO_PRESSURE_SOME_MAX"], strict["STRATA_NEMO_PRESSURE_FULL_MAX"],
+             strict["STRATA_NEMO_SWAP_DELTA_MAX_MB"]), ("5", "2", "32"))
+
+    def test_config_validation_rejects_bad_values(self):
+        validate = self.ns["validate_cfg"]
+        def cfg(**update):
+            return dict(self.ns["DEFAULT_CFG"], **update)
+        self.assertIsNone(validate(cfg()))
+        for bad in (
+            {"addr": "not-an-addr"}, {"addr": "127.0.0.1:0"}, {"addr": "127.0.0.1:70000"},
+            {"addr": "::1:8080"}, {"ctx": 0}, {"ctx": "180000"}, {"chunk": True},
+            {"threads": 0}, {"vram_margin": -1}, {"gpu_fraction": "0"},
+            {"gpu_fraction": "1.5"}, {"dflash_quant": "q3"}, {"dflash_block": 5},
+            {"suffix_draft_max": 0}, {"preload_layers": -1}, {"sidecache": 1},
+            {"alias": "has space"}, {"dflash_mask_rms": float("nan")},
+        ):
+            self.assertIsNotNone(validate(cfg(**bad)), bad)
+
+    def test_corrupt_config_warns_and_falls_back(self):
+        self.ns["CFG_FILE"].write_text("{not json")
+        err = []
+        with patch("sys.stderr", new=type("E", (), {"write": lambda _, s: err.append(s), "flush": lambda _: None})()):
+            cfg = self.ns["load_cfg"]()
+        self.assertEqual(cfg, self.ns["DEFAULT_CFG"])
+        self.assertTrue(any("warning:" in s for s in err))
+        self.ns["CFG_FILE"].write_text('{"ctx": 0}')
+        err.clear()
+        with patch("sys.stderr", new=type("E", (), {"write": lambda _, s: err.append(s), "flush": lambda _: None})()):
+            self.assertEqual(self.ns["load_cfg"](), self.ns["DEFAULT_CFG"])
+        self.assertTrue(any("ctx" in s for s in err))
+
+    def test_log_rotation_keeps_one_backup(self):
+        log = self.ns["LOG_FILE"]
+        log.write_text("first\n" * 20)
+        self.assertTrue(self.ns["rotate_log"](log, max_bytes=10))
+        self.assertFalse(log.exists())
+        self.assertTrue(log.with_name(log.name + ".1").exists())
+        log.write_text("small\n")
+        self.assertFalse(self.ns["rotate_log"](log, max_bytes=100))
+
+    def test_start_reports_immediate_exit_and_clears_pid(self):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cfg = dict(self.ns["DEFAULT_CFG"], addr=f"127.0.0.1:{port}")
+        self.ns["BIN_PATH"] = Path("/bin/true")
+        self.ns["wait_for_pressure"] = lambda: 0
+        ok, msg = self.ns["start_server"](cfg)
+        self.assertFalse(ok)
+        self.assertIn("exited with status 0", msg)
+        self.assertFalse(self.ns["PID_FILE"].exists())
+
+    def test_invalid_config_does_not_stop_or_launch(self):
+        self.ns["read_pid"] = lambda: 123
+        self.ns["stop_server"] = lambda **kw: self.fail("unexpected stop")
+        ok, msg = self.ns["restart_server"](dict(self.ns["DEFAULT_CFG"], ctx=0))
+        self.assertFalse(ok)
+        self.assertIn("Invalid config", msg)
+
+    def test_stop_removes_stale_pid_file(self):
+        self.ns["PID_FILE"].write_text("99999999\n")
+        ok, msg = self.ns["stop_server"]()
+        self.assertFalse(ok)
+        self.assertIn("stale PID file", msg)
+        self.assertFalse(self.ns["PID_FILE"].exists())
+
+    def test_stop_refuses_unrelated_alive_pid_and_keeps_file(self):
+        with subprocess.Popen(["sleep", "30"]) as child:
+            try:
+                self.ns["PID_FILE"].write_text(f"{child.pid}\n")
+                ok, msg = self.ns["stop_server"]()
+                self.assertFalse(ok)
+                self.assertIn("unrelated process", msg)
+                self.assertTrue(self.ns["PID_FILE"].exists())
+                self.assertIsNone(child.poll())
+            finally:
+                child.kill()
+
+    def test_script_fails_fast_when_draft_model_missing(self):
+        env = dict(os.environ, NEMO_DRAFT_MODEL="/nonexistent/draft.gguf", STRATA_DFLASH="1", NEMO_BIN="/bin/true")
+        env.pop("NEMO_MODEL", None)
+        r = subprocess.run([
+            "bash", str(Path(__file__).resolve().parents[1] / "run-nemochonk-q3.sh"),
+            "serve", "--model", "/nonexistent/model.gguf", "--addr", "127.0.0.1:0",
+        ], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("draft model not found", r.stderr)
+        # Opting out of DFlash still dispatches to the binary (missing model is the binary's error).
+        env["STRATA_DFLASH"] = "0"
+        r = subprocess.run([
+            "bash", str(Path(__file__).resolve().parents[1] / "run-nemochonk-q3.sh"),
+            "serve", "--model", "/nonexistent/model.gguf", "--addr", "127.0.0.1:0",
+        ], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("draft model not found", r.stderr)
+
+    def test_config_file_save_is_valid_json(self):
+        cfg = dict(self.ns["DEFAULT_CFG"], ctx=4096)
+        self.ns["save_cfg"](cfg)
+        self.assertEqual(self.ns["load_cfg"](), cfg)
+        self.assertFalse(self.ns["CFG_FILE"].with_name(self.ns["CFG_FILE"].name + ".tmp").exists())
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -79,29 +80,157 @@ DEFAULT_CFG: dict[str, Any] = {
 SPARK = "▁▂▃▄▅▆▇█"
 
 
-def load_cfg() -> dict[str, Any]:
+def parse_addr(addr: str) -> tuple[str, int]:
+    if not isinstance(addr, str):
+        raise ValueError("addr must be a string like 127.0.0.1:8080")
+    addr = addr.strip()
+    if not addr or any(c.isspace() for c in addr):
+        raise ValueError("addr must be a host:port without whitespace")
+    host, sep, port_s = addr.rpartition(":")
+    if not sep or not host:
+        raise ValueError("addr must be host:port")
+    if host.startswith("["):
+        if not host.endswith("]") or len(host) <= 2:
+            raise ValueError("bracketed IPv6 addr must look like [::1]:8080")
+        host = host[1:-1]
+    elif ":" in host:
+        raise ValueError("IPv6 addr must be bracketed, e.g. [::1]:8080")
+    if not port_s.isdigit():
+        raise ValueError("addr port must be a number 1..65535")
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        raise ValueError("addr port must be a number 1..65535")
+    return host, port
+
+
+def validate_cfg(cfg: dict[str, Any]) -> str | None:
+    if not isinstance(cfg, dict):
+        return "config must be a JSON object"
+    is_int = lambda v: isinstance(v, int) and not isinstance(v, bool)
+    try:
+        parse_addr(cfg.get("addr"))
+    except ValueError as exc:
+        return str(exc)
+    alias = cfg.get("alias")
+    if not isinstance(alias, str) or not alias or alias != alias.strip() or any(c.isspace() for c in alias):
+        return "alias must be a non-empty model name without whitespace"
+    for key, lo, hi in (
+        ("ctx", 64, 10_000_000), ("chunk", 1, 1_048_576), ("threads", 1, 512),
+        ("vram_margin", 0, 1_000_000), ("dflash_head_rows", 1, 1_048_576),
+        ("dflash_history", 1, 1_048_576), ("preload_layers", 0, 1_000_000),
+        ("zero_copy_mb", 0, 10_000_000), ("hot_mb", 0, 10_000_000),
+        ("read_lines", 0, 1_000_000), ("cache_slots", 0, 1_048_576),
+        ("cache_mb", 0, 10_000_000), ("park_slots", 0, 1_048_576),
+        ("park_mb", 0, 10_000_000), ("park_disk_gb", 0, 100_000),
+    ):
+        if key not in cfg:
+            return f"missing setting: {key}"
+        v = cfg[key]
+        if not is_int(v) or not lo <= v <= hi:
+            return f"{key} must be an integer in {lo}..{hi}"
+    for key in ("dflash", "dflash_adapt", "suffix", "fuse_verify", "sidecache", "pressure_relaxed", "verbose"):
+        if not isinstance(cfg.get(key), bool):
+            return f"{key} must be true or false"
+    if cfg.get("dflash_quant") not in ("q4", "q5", "q6", "q8"):
+        return "dflash_quant must be one of q4, q5, q6, q8"
+    if cfg.get("dflash_block") not in (2, 3, 4) or not is_int(cfg.get("dflash_block")):
+        return "dflash_block must be 2, 3 or 4"
+    suffix_max = cfg.get("suffix_draft_max")
+    if not is_int(suffix_max) or not 1 <= suffix_max <= 16:
+        return "suffix_draft_max must be an integer in 1..16"
+    if cfg.get("dflash_q_mode") not in ("minp", "softmax", "argmax"):
+        return "dflash_q_mode must be minp, softmax or argmax"
+    for key, positive in (("dflash_mask_rms", False), ("dflash_q_scale", False)):
+        try:
+            v = float(cfg.get(key))
+        except (TypeError, ValueError):
+            return f"{key} must be a number"
+        if not (v > 0 if positive else v >= 0) or v == float("inf") or v != v:
+            return f"{key} must be a finite {'positive' if positive else 'non-negative'} number"
+    frac = cfg.get("gpu_fraction")
+    if not isinstance(frac, (str, int, float)) or isinstance(frac, bool):
+        return "gpu_fraction must be a number or comma-separated fractions in (0, 1]"
+    try:
+        parts = [float(p.strip()) for p in str(frac).split(",")]
+        if not parts or any(not (0.0 < f <= 1.0) for f in parts):
+            raise ValueError
+    except ValueError:
+        return "gpu_fraction must be a number or comma-separated fractions in (0, 1]"
+    return None
+
+
+def load_cfg(warn: bool = True) -> dict[str, Any]:
     cfg = dict(DEFAULT_CFG)
     if CFG_FILE.exists():
         try:
             saved = json.loads(CFG_FILE.read_text())
-            if isinstance(saved, dict):
-                for k, v in saved.items():
-                    if k in DEFAULT_CFG:
-                        cfg[k] = v
-        except Exception:
-            pass
+            if not isinstance(saved, dict):
+                raise ValueError("not a JSON object")
+            for k, v in saved.items():
+                if k in DEFAULT_CFG:
+                    cfg[k] = v
+            err = validate_cfg(cfg)
+            if err:
+                if warn:
+                    print(f"warning: {CFG_FILE}: {err}; using built-in defaults", file=sys.stderr)
+                return dict(DEFAULT_CFG)
+        except Exception as exc:
+            if warn:
+                print(f"warning: ignoring {CFG_FILE}: {exc}", file=sys.stderr)
+            return dict(DEFAULT_CFG)
     return cfg
 
 
 def save_cfg(cfg: dict[str, Any]) -> None:
     try:
-        CFG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
-    except Exception:
-        pass
+        tmp = CFG_FILE.with_name(CFG_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+        tmp.replace(CFG_FILE)
+    except Exception as exc:
+        print(f"warning: could not save {CFG_FILE}: {exc}", file=sys.stderr)
 
 
 def base_url(cfg: dict[str, Any]) -> str:
     return f"http://{cfg['addr']}"
+
+
+def addr_in_use(addr: str) -> tuple[bool, str | None]:
+    try:
+        host, port = parse_addr(addr)
+    except ValueError as exc:
+        return False, str(exc)
+    try:
+        with socket.create_connection((host, port), timeout=0.35):
+            return True, None
+    except ConnectionRefusedError:
+        return False, None
+    except socket.gaierror as exc:
+        return False, f"cannot resolve host {host!r}: {exc}"
+    except (TimeoutError, socket.timeout):
+        return True, None
+    except OSError:
+        return False, None
+
+
+def rotate_log(path: Path, max_bytes: int = 16 << 20) -> bool:
+    try:
+        if path.exists() and path.stat().st_size > max_bytes:
+            backup = path.with_name(path.name + ".1")
+            backup.unlink(missing_ok=True)
+            path.replace(backup)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def last_log_line(path: Path | None = None) -> str:
+    path = LOG_FILE if path is None else path
+    try:
+        lines = [ln.strip() for ln in path.read_text(errors="replace")[-8192:].splitlines() if ln.strip()]
+        return lines[-1][:400] if lines else ""
+    except Exception:
+        return ""
 
 
 _child: subprocess.Popen | None = None
@@ -198,6 +327,13 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
         env["STRATA_NEMO_PRESSURE_SOME_MAX"] = "25"
         env["STRATA_NEMO_PRESSURE_FULL_MAX"] = "25"
         env["STRATA_NEMO_SWAP_DELTA_MAX_MB"] = "1024"
+    else:
+        # The run script defaults to the relaxed launch window, so set the strict budget explicitly.
+        env["STRATA_NEMO_PRESSURE_SOME_MAX"] = "5"
+        env["STRATA_NEMO_PRESSURE_FULL_MAX"] = "2"
+        env["STRATA_NEMO_SWAP_DELTA_MAX_MB"] = "32"
+    # Server startup does not need a network update check; keep it offline and fast unless overridden.
+    env.setdefault("STRATA_NO_UPDATE_CHECK", "1")
     if cfg.get("verbose"):
         env["STRATA_VERBOSE"] = "1"
     else:
@@ -250,12 +386,20 @@ def wait_for_pressure() -> int:
 
 
 def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
+    err = validate_cfg(cfg)
+    if err:
+        return False, f"Invalid config: {err}"
     pid = read_pid()
     if pid is not None:
         return False, f"Already running (PID {pid})"
     code, _ = http_get_json(base_url(cfg) + "/health", timeout=0.4)
     if code in (200, 503):
         return False, f"Another server is already listening on {cfg['addr']}"
+    busy, addr_err = addr_in_use(cfg["addr"])
+    if addr_err:
+        return False, f"Invalid address {cfg['addr']}: {addr_err}"
+    if busy:
+        return False, f"Another process is already listening on {cfg['addr']}"
     if not RUN_SCRIPT.exists():
         return False, f"Missing {RUN_SCRIPT}"
     if not BIN_PATH.exists():
@@ -263,6 +407,7 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
     waited = wait_for_pressure()
     env = build_env(cfg)
     cmd = build_cmd(cfg)
+    rotate_log(LOG_FILE)
     with open(LOG_FILE, "a", buffering=1) as log_f:
         stamp = dt.datetime.now().strftime("%H:%M:%S")
         log_f.write(
@@ -283,7 +428,7 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    tmp = PID_FILE.with_suffix(".new")
+    tmp = PID_FILE.with_name(PID_FILE.name + ".new")
     try:
         tmp.write_text(f"{proc.pid}\n")
         tmp.replace(PID_FILE)
@@ -292,6 +437,21 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
         proc.wait()
         tmp.unlink(missing_ok=True)
         raise
+    # Catch an immediate wrapper/server failure (missing model or draft, bad flag, bind race) instead of
+    # reporting a successful launch that is already gone.
+    deadline = time.monotonic() + 0.75
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            try:
+                if PID_FILE.read_text().strip() == str(proc.pid):
+                    PID_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _child = None
+            tail = last_log_line(LOG_FILE)
+            return False, f"Server exited with status {rc}" + (f": {tail}" if tail else "")
+        time.sleep(0.05)
     return True, f"Started server PID {proc.pid}"
 
 
@@ -303,11 +463,8 @@ def cfg_mtime() -> float:
 
 
 def wait_port_free(addr: str, timeout: float = 5.0) -> bool:
-    import socket
-    host, _, port_s = addr.rpartition(":")
-    host = host.strip("[]") or "127.0.0.1"
     try:
-        port = int(port_s)
+        host, port = parse_addr(addr)
     except ValueError:
         return True
     deadline = time.time() + timeout
@@ -320,9 +477,26 @@ def wait_port_free(addr: str, timeout: float = 5.0) -> bool:
     return False
 
 
-def stop_server(timeout: float = 8.0, addr: str | None = None) -> tuple[bool, str]:
+def stop_server(timeout: float = 15.0, addr: str | None = None) -> tuple[bool, str]:
     pid = read_pid()
     if pid is None:
+        pid_alive = False
+        raw = ""
+        try:
+            raw = PID_FILE.read_text().strip()
+            if raw.isdigit() and int(raw) > 1:
+                os.kill(int(raw), 0)
+                pid_alive = True
+        except (OSError, ValueError):
+            pass
+        if PID_FILE.exists() and not pid_alive:
+            try:
+                PID_FILE.unlink(missing_ok=True)
+                return False, "Server is not running (removed stale PID file)"
+            except OSError:
+                pass
+        if PID_FILE.exists() and pid_alive:
+            return False, f"Server is not running (PID file names unrelated process {raw})"
         return False, "Server is not running"
     def exited(seconds: float) -> bool:
         if _child is not None and _child.pid == pid:
@@ -359,6 +533,9 @@ def stop_server(timeout: float = 8.0, addr: str | None = None) -> tuple[bool, st
 
 
 def restart_server(cfg):
+    err = validate_cfg(cfg)
+    if err:
+        return False, f"Invalid config: {err}"
     if read_pid() is not None:
         ok, msg = stop_server(addr=cfg["addr"])
         if not ok:
@@ -442,7 +619,7 @@ class LogTailer:
                 elif "expert coverage " in ln:
                     m = re.search(r"expert coverage (\d+/\d+) layers \((\d+) staged\)", ln)
                     if m:
-                        self.residency = f"{m[1]} layers covered, {m[2]} staged" + (" [degraded]" if int(m[2]) else "")
+                        self.residency = f"{m[1]} layers covered, {m[2]} staged"
                 elif "zero-copy mapped" in ln:
                     m = re.search(r"(\d+ layers, \d+ MiB mapped)", ln)
                     if m:
@@ -566,7 +743,7 @@ class Monitor:
         mt = cfg_mtime()
         if mt > self.cfg_mt:
             with self.lock:
-                self.cfg = load_cfg()
+                self.cfg = load_cfg(warn=False)
                 self.cfg_mt = mt
             return True
         return False
@@ -1035,18 +1212,22 @@ def main() -> int:
     cfg = load_cfg()
 
     if args.cmd == "start":
-        if args.chunk: cfg["chunk"] = args.chunk
-        if args.threads: cfg["threads"] = args.threads
-        if args.ctx: cfg["ctx"] = args.ctx
-        if args.addr: cfg["addr"] = args.addr
-        if args.block: cfg["dflash_block"] = args.block
-        if args.quant: cfg["dflash_quant"] = args.quant
+        if args.chunk is not None: cfg["chunk"] = args.chunk
+        if args.threads is not None: cfg["threads"] = args.threads
+        if args.ctx is not None: cfg["ctx"] = args.ctx
+        if args.addr is not None: cfg["addr"] = args.addr
+        if args.block is not None: cfg["dflash_block"] = args.block
+        if args.quant is not None: cfg["dflash_quant"] = args.quant
         if args.no_dflash: cfg["dflash"] = False
         if args.no_suffix: cfg["suffix"] = False
-        if args.suffix_max:
+        if args.suffix_max is not None:
             cfg["suffix"] = True
             cfg["suffix_draft_max"] = args.suffix_max
         if args.verbose: cfg["verbose"] = True
+        err = validate_cfg(cfg)
+        if err:
+            print(f"Invalid config: {err}", file=sys.stderr)
+            return 1
         save_cfg(cfg)
         ok, msg = start_server(cfg)
         print(msg)
@@ -1065,7 +1246,7 @@ def main() -> int:
         if not LOG_FILE.exists():
             print(f"No log file yet at {LOG_FILE}")
             return 1
-        cmd = ["tail", f"-n{args.lines}"] + (["-f"] if args.follow else []) + [str(LOG_FILE)]
+        cmd = ["tail", f"-n{args.lines}"] + (["-F"] if args.follow else []) + [str(LOG_FILE)]
         return subprocess.call(cmd)
 
     mon = Monitor(cfg)

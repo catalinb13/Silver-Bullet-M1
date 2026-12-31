@@ -10,6 +10,8 @@ export STRATA_PRELOAD=0
 export STRATA_NEMO_FAST=1
 export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
+# Serving startup should not wait on a GitHub update check; set STRATA_NO_UPDATE_CHECK=0 to opt in.
+export STRATA_NO_UPDATE_CHECK="${STRATA_NO_UPDATE_CHECK:-1}"
 # Partial-residency default on NemoChonk Q3 (swept with DFlash2 + suffix cap 3):
 # fill the device weight budget with resident preloaded layers instead of splitting
 # zero-copy mapped + resident layers. 23 MoE layers (36,132 MiB) stay resident and the
@@ -119,7 +121,15 @@ for a in "$@"; do
     esac
 done
 if [[ ${1:-} == generate || ${1:-} == serve ]] && [[ ${STRATA_DFLASH:-1} != 0 ]]; then
-    if (( ! has_draft && ! has_mtp )) && [[ -r "$DRAFT_MODEL" ]]; then
+    if (( ! has_draft && ! has_mtp )); then
+        if [[ ! -e "$DRAFT_MODEL" ]]; then
+            echo "run-nemochonk-q3.sh: draft model not found: $DRAFT_MODEL (set STRATA_DFLASH=0 to run without DFlash2)" >&2
+            exit 2
+        fi
+        if [[ ! -r "$DRAFT_MODEL" ]]; then
+            echo "run-nemochonk-q3.sh: draft model not readable: $DRAFT_MODEL (set STRATA_DFLASH=0 to run without DFlash2)" >&2
+            exit 2
+        fi
         extra_args+=(--draft-model "$DRAFT_MODEL")
         has_draft=1
     fi
