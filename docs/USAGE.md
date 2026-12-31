@@ -404,7 +404,9 @@ flags work with the Qwen-family models only.
   try one draft after two blocks with no matches and restore the cap after two consecutive matches.
   `STRATA_DFLASH_BLOCK` fixes the block size and disables this adjustment.
 - `PATH` is a `.gguf` file, a Hugging Face `.safetensors` file with its `config.json` next to it, or a directory holding
-  either. A safetensors DFlash checkpoint is converted once, to `model-dflash-q4_0.gguf` next to the source.
+  either. A safetensors DFlash checkpoint is converted once, to `model-dflash-q4_0.gguf` (or
+  `model-dflash-q8_0.gguf` with `STRATA_DFLASH_Q8=1`) next to the source. An explicit `q8_0` output filename stays
+  Q8_0 even when `STRATA_DFLASH_Q4` is set, because the runtime repacks Q8_0 sources to Q4_0 SoA in memory.
 - `--spec-type` takes a comma-separated list of `suffix`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`
   and `ngram-cache`. It pays on output that repeats the prompt: code edits, quoting, structured data.
 - NemoChonk drafts with `--spec-type` from its context, standalone or combined with DFlash2 (`--draft-model`). Standalone
@@ -412,7 +414,10 @@ flags work with the Qwen-family models only.
   verify path; `--spec-draft-n-max 3` stays in the width-four direct verify path, reserves a smaller snapshot and
   measured fastest on repetitive prompts (see [SILVER_BULLET_M1.md](SILVER_BULLET_M1.md)).
 - `run-nemochonk-q3.sh` and `nemo-launcher` default to DFlash2 + suffix cap 3 for NemoChonk (`--spec-type none` or
-  `STRATA_NEMO_SUFFIX=0` disables suffix; `--no-dflash` / `STRATA_DFLASH=0` disables the drafter). They also default to
+  `STRATA_NEMO_SUFFIX=0` disables suffix; `--no-dflash` / `STRATA_DFLASH=0` disables the drafter). The script resolves
+  models from `${STRATA_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/rusting_strata/models}/nemochonk` by default
+  (`NEMO_MODEL` / `NEMO_DRAFT_MODEL` override; `fetch-models.sh` installs the pinned NemoChonk Q3_K_XL model and
+  TensorFold DFlash2 drafter there and converts the drafter to Q8_0 once on first start). They also default to
   the swept partial-residency profile: `STRATA_NEMO_PRELOAD_LAYERS=23`, `STRATA_NEMO_ZERO_COPY_MB=0`,
   `STRATA_NEMO_HOT_MB=0` (23 resident + 5 staged MoE layers at `gpu_fraction=0.78`, ~7 GiB peak freed,
   page warm/prefetch on, hot cache off); override with the env vars or launcher keys `preload_layers`,

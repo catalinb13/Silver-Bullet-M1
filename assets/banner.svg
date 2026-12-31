@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="560" viewBox="0 0 1600 560" role="img" aria-label="Silver Bullet - M1 — a RustingStrata fork for Apple M1 Max on Aurora Linux">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070b16"/>
+      <stop offset="0.65" stop-color="#0e1424"/>
+      <stop offset="1" stop-color="#141f38"/>
+    </linearGradient>
+    <radialGradient id="aurora1" cx="0.55" cy="0.15" r="0.55">
+      <stop offset="0" stop-color="#14b8a6" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#14b8a6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="aurora2" cx="0.85" cy="0.2" r="0.55">
+      <stop offset="0" stop-color="#6366f1" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#cbd5e1"/>
+      <stop offset="0.18" stop-color="#ffffff"/>
+      <stop offset="0.38" stop-color="#94a3b8"/>
+      <stop offset="0.58" stop-color="#f8fafc"/>
+      <stop offset="0.82" stop-color="#cbd5e1"/>
+      <stop offset="1" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-20%" width="130%" height="160%">
+      <feDropShadow dx="3" dy="4" stdDeviation="3" flood-color="#000" flood-opacity="0.45"/>
+    </filter>
+    <style>
+      .title { font-family: 'Red Hat Display', 'Inter', 'Liberation Sans', sans-serif; font-weight: 900; font-size: 92px; letter-spacing: -1px; fill: #f8fafc; }
+      .accent { fill: #67e8f9; }
+      .sub { font-family: 'Red Hat Display', 'Inter', 'Liberation Sans', sans-serif; font-weight: 500; font-size: 34px; fill: #e2e8f0; }
+      .mono { font-family: 'GeistMono Nerd Font', 'Source Code Pro', monospace; font-size: 18px; fill: #94a3b8; }
+      .pill { font-family: 'Red Hat Display', 'Inter', 'Liberation Sans', sans-serif; font-weight: 500; font-size: 19px; fill: #bae6fd; }
+      .credit { font-family: 'Red Hat Display', 'Inter', 'Liberation Sans', sans-serif; font-weight: 700; font-size: 25px; fill: #f0f9ff; }
+      .muted { fill: #94a3b8; }
+      .badge { font-family: 'Red Hat Display', 'Inter', 'Liberation Sans', sans-serif; font-weight: 700; font-size: 17px; fill: #ffedd5; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="560" fill="url(#bg)"/>
+  <rect width="1600" height="560" fill="url(#aurora1)"/>
+  <rect width="1600" height="560" fill="url(#aurora2)"/>
+
+  <!-- strata arcs and grid -->
+  <g fill="none" stroke="#94a3b8" stroke-opacity="0.11" stroke-width="2">
+    <path d="M-130 240 A560 560 0 0 1 650 0"/>
+    <path d="M-90 240 A520 520 0 0 1 650 20"/>
+    <path d="M-50 240 A480 480 0 0 1 640 40"/>
+    <path d="M-10 240 A440 440 0 0 1 630 60"/>
+    <path d="M30 240 A400 400 0 0 1 620 80"/>
+  </g>
+  <g stroke="#94a3b8" stroke-opacity="0.07" stroke-width="1">
+    <path d="M40 560 L160 0 M98 560 L218 0 M156 560 L276 0 M214 560 L334 0 M272 560 L392 0 M330 560 L450 0 M388 560 L508 0 M446 560 L566 0 M504 560 L624 0"/>
+  </g>
+
+  <!-- stylised silver bullet pointing right -->
+  <g filter="url(#shadow)">
+    <polygon points="165,236 392,236 470,268 505,286 470,304 392,336 165,336 145,318 145,254" fill="url(#metal)"/>
+    <polygon points="165,236 392,236 470,268 505,286 470,288 392,250 165,250" fill="#ffffff" fill-opacity="0.58"/>
+    <path d="M165 326 L392 326" stroke="#0f172a" stroke-opacity="0.5" stroke-width="4"/>
+    <g stroke="#0f172a" stroke-opacity="0.35" stroke-width="2">
+      <path d="M220 236 L210 336 M292 236 L282 336 M364 236 L354 336"/>
+    </g>
+    <g stroke="#ffffff" stroke-opacity="0.32" stroke-width="1">
+      <path d="M223 236 L213 336 M295 236 L285 336 M367 236 L357 336"/>
+    </g>
+    <path d="M392 242 L468 271" stroke="#ffffff" stroke-opacity="0.75" stroke-width="3"/>
+  </g>
+  <g stroke="#a5f3fc" stroke-linecap="round">
+    <path d="M30 252 H150" stroke-opacity="0.45" stroke-width="2"/>
+    <path d="M30 286 H190" stroke-opacity="0.6" stroke-width="4"/>
+    <path d="M30 320 H130" stroke-opacity="0.35" stroke-width="2"/>
+  </g>
+  <g fill="#e2e8f0" fill-opacity="0.55">
+    <circle cx="55" cy="228" r="1"/><circle cx="86" cy="352" r="1.5"/><circle cx="116" cy="220" r="1"/>
+    <circle cx="492" cy="230" r="1.2"/><circle cx="508" cy="346" r="1"/><circle cx="464" cy="354" r="1.4"/>
+  </g>
+
+  <!-- title and copy -->
+  <text x="556" y="198" class="title" filter="url(#shadow)">Silver Bullet <tspan class="accent">- M1</tspan></text>
+  <text x="560" y="278" class="sub">A RustingStrata fork for Apple M1 Max on Aurora Linux</text>
+  <text x="560" y="324" class="mono">Vulkan / Borealis AGX  ·  NemoChonk 95B-A7B  ·  partial residency  ·  DFlash2 + suffix</text>
+
+  <!-- feature pills -->
+  <g>
+    <rect x="560" y="356" width="194" height="42" rx="21" fill="#0f172a" fill-opacity="0.65" stroke="#475569" stroke-opacity="0.7"/>
+    <text x="575" y="383" class="pill">23 resident + 5 staged</text>
+    <rect x="764" y="356" width="126" height="42" rx="21" fill="#0f172a" fill-opacity="0.65" stroke="#475569" stroke-opacity="0.7"/>
+    <text x="779" y="383" class="pill">~42 GiB peak</text>
+    <rect x="900" y="356" width="158" height="42" rx="21" fill="#0f172a" fill-opacity="0.65" stroke="#475569" stroke-opacity="0.7"/>
+    <text x="915" y="383" class="pill">~44 tok/s decode</text>
+    <rect x="1068" y="356" width="126" height="42" rx="21" fill="#0f172a" fill-opacity="0.65" stroke="#475569" stroke-opacity="0.7"/>
+    <text x="1083" y="383" class="pill">180k context</text>
+    <rect x="1204" y="356" width="106" height="42" rx="21" fill="#0f172a" fill-opacity="0.65" stroke="#475569" stroke-opacity="0.7"/>
+    <text x="1219" y="383" class="pill">Vibe ready</text>
+  </g>
+
+  <line x1="560" y1="444" x2="1544" y2="444" stroke="#475569" stroke-opacity="0.45"/>
+  <text x="560" y="490" class="credit"><tspan class="muted">Built with digital frens: </tspan>DeepSeek · Helium · Astra</text>
+
+  <!-- experimental badge -->
+  <rect x="1138" y="42" width="414" height="44" rx="22" fill="#78350f" fill-opacity="0.85" stroke="#fb923c" stroke-width="2"/>
+  <text x="1156" y="70" class="badge">EXPERIMENTAL  ·  NOT PRODUCTION READY</text>
+
+  <rect x="0" y="552" width="1600" height="8" fill="#0891b2"/>
+  <rect x="0" y="552" width="520" height="8" fill="url(#accent)"/>
+</svg>

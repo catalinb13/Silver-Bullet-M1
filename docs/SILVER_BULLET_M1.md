@@ -10,7 +10,7 @@ The repository keeps three local branches:
 
 | Branch | Role | Head at session end |
 |---|---|---|
-| `main` | Silver Bullet M1 fork; all production wins land here | `f6253eb1` + combined sweep defaults |
+| `main` | Silver Bullet M1 fork; all production wins land here | production fork (see `git log -1`) |
 | `backup/main` | Previous local `main` before the fork branch became main | `ee77a7cc` |
 | `experiment` | Scratch branch for trials; only measured wins are ported to `main` | `6084e773` |
 
@@ -20,10 +20,11 @@ Workflow:
   cherry-pick or fast-forward/merge the winning commit(s) onto `main`.
 - `backup/main` is the safety point for the old (1.8.9-based) tree. Do not
   develop on it.
-- `origin/main` is the upstream repository (`RustingStudio/RustingStrata`) and
-  remains a read-only reference at `v1.9.2` (`7badb0ae`). The fork is **not**
-  rebased or merged onto upstream: the local tree is ~108 commits ahead and a
-  trial merge produced 61 conflicts and a ~10x M1 Max slowdown versus this fork.
+- `upstream/main` (formerly `origin/main`) is the upstream repository
+  (`RustingStudio/RustingStrata`) and remains a read-only reference at `v1.9.2`
+  (`7badb0ae`); the public fork is `catalinb13/Silver-Bullet-M1`. The fork is
+  **not** rebased or merged onto upstream: the tree is over 120 commits ahead and
+  a trial merge produced 61 conflicts and a ~10x M1 Max slowdown versus this fork.
 - The old branch name `silver-bullet-m1` was renamed to `main`; the earlier
   safety branch `backup/pre-rebase-1.8.9-local` was collapsed into
   `backup/main` (same commit `ee77a7cc`).
@@ -527,6 +528,24 @@ combined DFlash2+suffix decode in the sweep). For ~8.4 GiB freed use
 `STRATA_NEMO_PRELOAD_LAYERS=22`; for 28/28 use
 `STRATA_NEMO_PRELOAD_LAYERS=999 STRATA_NEMO_ZERO_COPY_MB=999999
 STRATA_NEMO_HOT_MB=0`.
+
+### GitHub distribution (Silver Bullet - M1)
+
+Public fork: `https://github.com/catalinb13/Silver-Bullet-M1` (experimental, not production ready).
+
+```bash
+# Engine: clone/build/link rustingstrata + nemo-launcher into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/catalinb13/Silver-Bullet-M1/main/install.sh | bash
+# Models: pinned NemoChonk Q3_K_XL + TensorFold DFlash2 drafter (~52 GB, SHA-256 verified, resumable)
+curl -fsSL https://raw.githubusercontent.com/catalinb13/Silver-Bullet-M1/main/fetch-models.sh | bash
+```
+
+Models resolve by default from
+`${STRATA_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/rusting_strata/models}/nemochonk`
+(`NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf` and `dflash2-nemochonk/`); override with
+`STRATA_MODELS_DIR`, `NEMO_MODEL`, or `NEMO_DRAFT_MODEL`. The first launch converts the DFlash2
+safetensors checkpoint to `model-dflash-q8_0.gguf` in that directory (Q8_0 on disk, repacked to
+Q4_0 SoA in memory by the default launcher quant), then starts normally.
 
 ### Production serving (nemo-launcher + Vibe 3.2.9)
 

@@ -1,0 +1,42 @@
+# Example Vibe 3.2.9 configuration for Silver Bullet - M1.
+# Merge these sections into ~/.vibe/config.toml (do not overwrite existing entries blindly).
+api_timeout = 900
+api_stream_idle_timeout = 600
+active_model = "nemochonk"
+enable_model_catalog = false
+enable_builtin_models = false
+enable_telemetry = false
+default_approval_policy = "auto-approve"
+keep_awake = true
+
+# Vibe's background session titler has a 6 s first-output timeout; a cold
+# ~2.4k-token NemoChonk title prefill can exceed it. Disable titles for serving.
+[session_logging]
+generate_titles = false
+
+[[providers]]
+name = "rustingstrata"
+api_base = "http://127.0.0.1:8080/v1"
+api_key_env_var = ""
+backend = "generic"
+api_style = "openai"
+reasoning_field_name = "reasoning_content"
+emits_finish_reason = true
+
+[[models]]
+name = "nemochonk-q3"
+provider = "rustingstrata"
+alias = "nemochonk"
+display_name = "NemoChonk Nano 95B Q3_K_XL (local)"
+temperature = 1.0
+top_p = 1.0
+thinking = "max"
+thinking_levels = [
+    "low",
+    "high",
+    "max",
+]
+supports_images = false
+max_context_length = 180000
+max_output_tokens = 16384
+auto_compact_threshold = 150000
