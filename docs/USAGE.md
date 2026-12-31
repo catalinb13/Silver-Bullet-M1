@@ -417,7 +417,18 @@ flags work with the Qwen-family models only.
   `STRATA_NEMO_HOT_MB=0` (23 resident + 5 staged MoE layers at `gpu_fraction=0.78`, ~7 GiB peak freed,
   page warm/prefetch on, hot cache off); override with the env vars or launcher keys `preload_layers`,
   `zero_copy_mb`, `hot_mb` (`PRELOAD_LAYERS=22` frees ~8.4 GiB; `PRELOAD_LAYERS=999 ZERO_COPY_MB=999999
-  HOT_MB=0` restores 28/28).
+  HOT_MB=0` restores 28/28). If DFlash is enabled but the draft file is missing or unreadable, the script exits
+  with a clear error (`STRATA_DFLASH=0` runs without drafts).
+- Production serving for NemoChonk: use `nemo-launcher start`, `status`, `stop`, `restart`, or `logs -f`
+  (symlinked at `~/.local/bin/nemo-launcher`). It validates and atomically saves `launcher.json`, rejects an
+  occupied port or concurrent launch before spawning, reports early wrapper/model exits, rotates `nemo.log` at
+  16 MiB to `nemo.log.1`, waits for graceful SIGTERM drain during requests/startup, and clears stale PID files.
+  Startup defaults disable the GitHub update check (`STRATA_NO_UPDATE_CHECK=1`; set `0` to opt in). Vibe 3.2.9
+  connects to `http://127.0.0.1:8080/v1` with model alias `nemochonk`; set `[session_logging] generate_titles =
+  false` in `~/.vibe/config.toml` because Vibe's 6 s title timeout is shorter than a cold ~2.4k-token title
+  prefill. NemoChonk serves `/v1/chat/completions` (streaming, tools, JSON mode, `thinking_budget`,
+  `return_progress` prompt-progress chunks) and `/v1/messages/count_tokens`; `/v1/messages` replies 400 pointing to
+  `/v1/chat/completions`, and `/slots` is 501 (`slot state is not available for this model`).
 - Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
   `--mtp-model` with a warning.
 

@@ -528,6 +528,38 @@ combined DFlash2+suffix decode in the sweep). For ~8.4 GiB freed use
 `STRATA_NEMO_PRELOAD_LAYERS=999 STRATA_NEMO_ZERO_COPY_MB=999999
 STRATA_NEMO_HOT_MB=0`.
 
+### Production serving (nemo-launcher + Vibe 3.2.9)
+
+```bash
+nemo-launcher start          # detached, 23-resident/5-staged defaults, ~14 s cold load
+nemo-launcher status         # PID, coverage, cache hit, DFlash2 acceptance, VRAM/RAM/PSI
+nemo-launcher restart        # graceful SIGTERM drain (up to 15 s) then relaunch
+nemo-launcher stop
+nemo-launcher logs -f        # follows rotation (tail -F)
+```
+
+Launcher hardening: `launcher.json` is validated before launch/restart and written atomically; invalid or corrupt
+config falls back to built-in defaults with a warning; occupied ports and concurrent launches are rejected before
+spawning; early wrapper/model exits (for example missing model or draft file) are reported with the last log line
+and the PID file is removed; `nemo.log` rotates at 16 MiB to `nemo.log.1`; SIGTERM waits for active requests (up to 3 s
+quiet after the last one) before exiting, including during model loading; `stop` removes stale PID files without
+killing an unrelated process that reused the PID. Startup sets `STRATA_NO_UPDATE_CHECK=1` by default.
+
+Vibe config (`~/.vibe/config.toml`) uses provider `rustingstrata` at `http://127.0.0.1:8080/v1`, model
+`nemochonk-q3` alias `nemochonk`, and `[session_logging] generate_titles = false`: Vibe's session-title utility has a
+6 s first-output timeout, while a cold ~2.4k-token title prefill takes ~6.1 s on NemoChonk; disabling titles avoids
+the failed background call and its wasted prefill. Headless/structured sessions work without titles.
+
+Verified serving surface for NemoChonk: `/v1/chat/completions` (streaming/non-streaming, tools and `tool_choice`,
+parallel tool calls off, JSON object mode, stop sequences, `max_tokens`, reasoning effort low/high/max and
+`thinking_budget`, `return_progress` prompt-progress chunks including cancellation), `/v1/messages/count_tokens`
+(Anthropic-shaped count rendered with the same NemoChonk prompt/tool paging), `/tokenize`, `/detokenize`, `/props`,
+`/health`, `/api/stats`, `/metrics`; `/v1/messages` remains 400 with a pointer to `/v1/chat/completions` and `/slots`
+is 501. Requests are serialized by the single slot; prefix/anchor caching, RAM/NVMe park restore, side requests,
+disconnect cancellation at prefill chunk boundaries, and 32k+ prompt progress were verified. A 32k cold prompt
+prefilled at ~407 tok/s and replayed from cache in ~0.13 s; the 180k context boundary rejects over-limit prompts with
+the clear `prompt is too long` 400.
+
 ## Open items / next steps
 
 1. True next-layer route prediction and/or asynchronous GPU upload of predicted
