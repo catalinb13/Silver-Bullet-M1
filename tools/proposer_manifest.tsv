@@ -8,8 +8,6 @@ fit	models_md	file	docs/MODELS.md	0	448	64
 fit	usage_md	file	docs/USAGE.md	0	192	64
 fit	usage_md	file	docs/USAGE.md	0	448	64
 fit	hosting_md	file	docs/HOSTING.md	0	192	64
-fit	nemo_status_md	file	docs/NEMOCHONK_STATUS.md	0	192	64
-fit	nemo_status_md	file	docs/NEMOCHONK_STATUS.md	0	448	64
 fit	dc_nvidia_md	file	docs/datacenter-nvidia-results.md	0	256	64
 fit	amd_md	file	docs/AMD.md	0	128	64
 fit	calibration_md	file	docs/CALIBRATION.md	0	128	64

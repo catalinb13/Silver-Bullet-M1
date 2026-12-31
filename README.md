@@ -150,11 +150,9 @@ uses a 6 s first-output timeout that a cold NemoChonk prefill can miss.
 
 ## Docs
 
-- [docs/SILVER_BULLET_M1.md](docs/SILVER_BULLET_M1.md) — fork session log, production serving notes, measurements
+- [docs/SILVER_BULLET_M1.md](docs/SILVER_BULLET_M1.md) — technical deep dive, measurements, production serving notes
 - [docs/NEMOCHONK_ARCHITECTURE.md](docs/NEMOCHONK_ARCHITECTURE.md) — NemoChonk path and memory design
 - [docs/NEMOCHONK_SPEED.md](docs/NEMOCHONK_SPEED.md) — speed audit
-- [docs/NEMOCHONK_HANDOFF.md](docs/NEMOCHONK_HANDOFF.md) — handoff and history
-- [docs/NEMOCHONK_STATUS.md](docs/NEMOCHONK_STATUS.md) — detailed working log
 - [docs/USAGE.md](docs/USAGE.md) — commands, server API, flags
 - [docs/MODELS.md](docs/MODELS.md) — supported GGUF models and formats
 - [LICENSE.md](LICENSE.md) — RustingStrata License 1.0

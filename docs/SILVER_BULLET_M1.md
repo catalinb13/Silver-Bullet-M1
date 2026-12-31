@@ -1,33 +1,9 @@
-# Silver Bullet M1 — fork session log (2026-12-30)
+# Silver Bullet - M1 — technical notes and measurements
 
-This is the working record of the NemoChonk partial-residency work done on the
-local fork. It complements [NEMOCHONK_STATUS.md](NEMOCHONK_STATUS.md) (the main
-working log) and [NEMOCHONK_HANDOFF.md](NEMOCHONK_HANDOFF.md).
-
-## Branch layout and workflow
-
-The repository keeps three local branches:
-
-| Branch | Role | Head at session end |
-|---|---|---|
-| `main` | Silver Bullet M1 fork; all production wins land here | production fork (see `git log -1`) |
-| `backup/main` | Previous local `main` before the fork branch became main | `ee77a7cc` |
-| `experiment` | Scratch branch for trials; only measured wins are ported to `main` | `6084e773` |
-
-Workflow:
-
-- Build and try ideas on `experiment`; keep only reproducible wins, then
-  cherry-pick or fast-forward/merge the winning commit(s) onto `main`.
-- `backup/main` is the safety point for the old (1.8.9-based) tree. Do not
-  develop on it.
-- `upstream/main` (formerly `origin/main`) is the upstream repository
-  (`RustingStudio/RustingStrata`) and remains a read-only reference at `v1.9.2`
-  (`7badb0ae`); the public fork is `catalinb13/Silver-Bullet-M1`. The fork is
-  **not** rebased or merged onto upstream: the tree is over 120 commits ahead and
-  a trial merge produced 61 conflicts and a ~10x M1 Max slowdown versus this fork.
-- The old branch name `silver-bullet-m1` was renamed to `main`; the earlier
-  safety branch `backup/pre-rebase-1.8.9-local` was collapsed into
-  `backup/main` (same commit `ee77a7cc`).
+This is the technical deep dive behind Silver Bullet - M1: what the fork changes,
+how it performs on an Apple M1 Max running Aurora Linux with Vulkan/Borealis, and
+the serving behavior verified for NemoChonk. Install and quick start are in the
+[README](../README.md).
 
 ## Goal and constraints
 
@@ -41,9 +17,9 @@ Workflow:
 - Host: Apple M1 Max (52.85 GiB unified heap), Linux 7.3.0-96.fc45.aurora.aarch64,
   Vulkan Aurora/Borealis AGX, **no CUDA**. inferrax is macOS/Metal-only and could
   only be analyzed from source.
-- Model: `~/Projects/nemochonk-aurora/runtime-nocow/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf`
+- Model: `~/.local/share/rusting_strata/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf`
   (~47.6 GiB mapped; compressed btrfs).
-- MTP file: `~/Projects/nemochonk-aurora/models-mtp-nocow/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`.
+- MTP file: `~/.local/share/rusting_strata/models/nemochonk/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`.
 - Benchmarks: `forge build --release --bin rustingstrata`, then
   `taskset -c 2-9` with the common environment below and
   `bench --gpu --backend vulkan --ctx 2048 --pp 64 --tg 32 --threads 8`
@@ -73,31 +49,15 @@ STRATA_NEMO_PRELOAD_LAYERS=7"
   partition into resident VRAM preload, private read-only zero-copy host imports,
   and host staging.
 - Decision: do not copy inferrax wholesale and do not port upstream's
-  `Lend`/`ChunkDev`/`ways.rs`/`route.rs` refactor stack (#521/#531/#594/#698/#699/#702
-  and `df212d58`); local equivalents are faster and simpler.
+  `Lend`/`ChunkDev`/`ways.rs`/`route.rs` refactor stack (#521/#531/#594/#698/#699/#702);
+  local equivalents are faster and simpler.
 - Local vs upstream M1 Max check (Q3_K_XL, `--pp 64 --tg 32 --threads 8`,
   `taskset -c 2-9`): upstream v1.9.2 `7badb0ae` measured **22.5–30.9 pp /
   3.2–4.2 tg tok/s**; local fork measured **181.7 / 43.5 tok/s**.
 
-## Commits landed this session
-
-All commits are on `main` (formerly `silver-bullet-m1`), based on
-`ee77a7cc`:
-
-| Commit | Summary |
-|---|---|
-| `61af3035` | Optional NemoChonk MTP head drafts (`src/nemochonk/forward/mtp.rs`, hooks in `forward.rs`, `dev.rs`, `chat.rs`, `main.rs`); auto-discovery, trace/check env vars, deterministic verify/rollback fixes. |
-| `d9f92d42` | Prompt expert cache reseed: `Dev::reseed`, `NemoModel.uses`, `dev_moe_stage2(..., count_uses)`, `strata_nemo_reseed`. |
-| `772acf11` | `src/expert_stream.rs`: backend-independent direct-read slab stream cache foundation (`Span`, `Slab`, reader pool, pins, SLRU-ish promotion, stats, unit tests). |
-| `a83e49c7` | Opt-in NemoChonk stream wiring (`src/nemochonk/stream.rs`, `forward.rs`, `dev.rs`/`mat.rs` overrides); parity verified but warm-prefill slower, so default off. |
-| `b3c6ff05` | Decode fallback for staged experts now runs on GPU via `Mat::staged()` + `nemo_moe_finish_dev` staging path instead of whole-layer CPU `moe()`; guarded by `STRATA_NEMO_NO_DEV_STAGE`. |
-| `0308b913` | Bounded hot-expert VRAM cache for staged decode layers (`STRATA_NEMO_HOT_MB`, `STRATA_NEMO_HOT_EVERY`, `HOT_SWAPS`, `HOT_GAIN`, `HOT_TRACE`) plus `Dev::fill_cap`/`expert_cache_bytes()`. |
-| `1b9c90c` | Default staged-page cache warm (`warm_staged_pages`) and asynchronous route-history prefetch (`prefetch_predicted` + `weights::Prefetch`). |
-| `1b9c90c` + this doc | Documentation of the session and branch workflow. |
-
 ## Detailed results
 
-### 1. MTP heads (`61af3035`)
+### 1. MTP heads
 
 - Added optional `--mtp-model` (and auto-discovery near the model) with
   `STRATA_NEMO_MTP_TRACE`, `STRATA_NEMO_CHECK_MTP`, `STRATA_NEMO_MTP_MIN_CTX`,
@@ -112,20 +72,20 @@ All commits are on `main` (formerly `silver-bullet-m1`), based on
 - DFlash2 (`--draft-model`, `spec_decode`, `src/nemochonk/dflash.rs`) remains
   independent and takes precedence over `--mtp-model`.
 
-### 2. Prompt expert cache reseed (`d9f92d42`)
+### 2. Prompt expert cache reseed
 
 - `Dev::reseed` + prompt use counts (`NemoModel.uses`) re-seed the per-expert
   cache from actual prompt expert usage. Smoke test:
   `PROF reseed: 0 experts in 1 ms` (no-op when cache already covered).
 - This became the foundation for the hot-expert cache below.
 
-### 3. Expert stream foundation and NemoChonk wiring (`772acf11`, `a83e49c7`)
+### 3. Expert stream foundation and NemoChonk wiring
 
 - `src/expert_stream.rs` (~600 lines): exact byte spans, power-of-two slab
   classes, reader threads (`STRATA_EXPERT_STREAM_THREADS`, default 4), SLRU-ish
   protected/probationary promotion, layer/key pins, in-flight byte budget,
   stats; 6 unit tests.
-- `a83e49c7` registers 56 MoE expert tensors when `STRATA_NEMO_STREAM=1`
+- The stream path registers 56 MoE expert tensors when `STRATA_NEMO_STREAM=1`
   (`STRATA_NEMO_STREAM_MB`, default 512) and feeds slab slices via `overrides`
   to `Dev::nemo_moe_chunk_experts_dev`.
 - Runtime checks:
@@ -139,7 +99,7 @@ All commits are on `main` (formerly `silver-bullet-m1`), based on
     vs `680 ms` off (double copy, no GPU overlap), so the feature stays opt-in
     and default off; cold-storage evidence still missing.
 
-### 4. Decode staging fallback fix (`b3c6ff05`)
+### 4. Decode staging fallback fix
 
 - Problem: when a decode-selected expert was missing from cache, the fallback
   called the whole-layer CPU `moe()` path, costing ~5–15 tok/s.
@@ -181,7 +141,7 @@ Notes:
   `preload_layers`, `zero_copy_mb`, `hot_mb`; for full 28/28 use
   `PRELOAD_LAYERS=999 ZERO_COPY_MB=999999 HOT_MB=0`.
 
-### 6. Bounded hot-expert cache for staged layers (`0308b913`)
+### 6. Bounded hot-expert cache for staged layers
 
 User insight: speed depends not only on how many experts fit, but **which**
 experts are resident at each moment.
@@ -225,7 +185,7 @@ experts are resident at each moment.
   - `STRATA_NEMO_HOT_WARM=1` (`madvise(WILLNEED)`) reported
     `8160.0MiB in 263 ms` with no clear throughput gain.
   - `STRATA_NEMO_HOT_WARM=2` (touch every page) took ~10.4 s single-threaded;
-    initially rejected, later made default in parallel form in `1b9c90c`.
+    initially rejected, later made default in parallel form.
   - Early adaptive swaps (`HOT_EVERY=8`) showed no clear gain over static seeding
     and high variance.
   - Initial `fill_cap` bug gave `HOT_SEED seeded=0`; fixed by excluding pinned
@@ -233,7 +193,7 @@ experts are resident at each moment.
 - Parity: `generate -n 48` hot on/off identical; `forge test --lib
   deepseek::mat` 51/51 and `nemochonk` 71/71 passed after final tuning.
 
-### 7. Default page-cache warm + async route-history prefetch (`1b9c90c`)
+### 7. Default page-cache warm + async route-history prefetch
 
 - **`warm_staged_pages`** runs by default during model load when any MoE layer
   is staged (`STRATA_NEMO_WARM=0` disables; `STRATA_NEMO_WARM_THREADS` overrides
@@ -265,7 +225,7 @@ experts are resident at each moment.
   still pays a one-time GPU auto-fill copy for experts not seen in the prompt
   (e.g. `--tg 128` first rep can dip below 35 while later reps run ~40–43).
   True async VRAM upload / next-layer gate prediction remains a larger follow-up.
-- Parity/validation after `1b9c90c`:
+- Parity/validation after the page-warm/prefetch change:
   - `generate -n 32` with hot cache off vs on: identical output.
   - `forge test --lib nemochonk`: 71 passed.
   - `forge test --lib deepseek::mat`: 51 passed.
@@ -355,8 +315,8 @@ Remaining MTP gaps / next levers:
 
 ## 9. NemoChonk context suffix / n-gram decoding
 
-Implemented `--spec-type` for NemoChonk on `experiment` and ported it to
-`main` in `6084e773`; DFlash2 + suffix cap 3 is now the default configuration
+Implemented `--spec-type` for NemoChonk and ported it to `main`;
+DFlash2 + suffix cap 3 is now the default configuration
 in `run-nemochonk-q3.sh` and `nemo-launcher` (see below):
 
 - `src/ngram.rs` `NgramDrafter` is now wired into NemoChonk. `suffix_decode`
@@ -529,24 +489,6 @@ combined DFlash2+suffix decode in the sweep). For ~8.4 GiB freed use
 `STRATA_NEMO_PRELOAD_LAYERS=999 STRATA_NEMO_ZERO_COPY_MB=999999
 STRATA_NEMO_HOT_MB=0`.
 
-### GitHub distribution (Silver Bullet - M1)
-
-Public fork: `https://github.com/catalinb13/Silver-Bullet-M1` (experimental, not production ready).
-
-```bash
-# Engine: clone/build/link rustingstrata + nemo-launcher into ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/catalinb13/Silver-Bullet-M1/main/install.sh | bash
-# Models: pinned NemoChonk Q3_K_XL + TensorFold DFlash2 drafter (~52 GB, SHA-256 verified, resumable)
-curl -fsSL https://raw.githubusercontent.com/catalinb13/Silver-Bullet-M1/main/fetch-models.sh | bash
-```
-
-Models resolve by default from
-`${STRATA_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/rusting_strata/models}/nemochonk`
-(`NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf` and `dflash2-nemochonk/`); override with
-`STRATA_MODELS_DIR`, `NEMO_MODEL`, or `NEMO_DRAFT_MODEL`. The first launch converts the DFlash2
-safetensors checkpoint to `model-dflash-q8_0.gguf` in that directory (Q8_0 on disk, repacked to
-Q4_0 SoA in memory by the default launcher quant), then starts normally.
-
 ### Production serving (nemo-launcher + Vibe 3.2.9)
 
 ```bash
@@ -578,20 +520,3 @@ is 501. Requests are serialized by the single slot; prefix/anchor caching, RAM/N
 disconnect cancellation at prefill chunk boundaries, and 32k+ prompt progress were verified. A 32k cold prompt
 prefilled at ~407 tok/s and replayed from cache in ~0.13 s; the 180k context boundary rejects over-limit prompts with
 the clear `prompt is too long` 400.
-
-## Open items / next steps
-
-1. True next-layer route prediction and/or asynchronous GPU upload of predicted
-   expert misses to avoid the first-use auto-fill dip; currently only page-cache
-   prefetch and previous-route prefetch exist.
-2. If the stream path is revisited: benchmark cold storage on an uncompressed
-   model copy, and convert `StreamCache` to read directly into existing mapped
-   `HostStage`/`HostCache` cells to remove the double copy; keep
-   `STRATA_NEMO_STREAM` default off until cold measurements and parity pass.
-3. Optional standalone upstream #698/#699/#702 Vulkan MTP/decode kernels only if
-   a benchmark shows a gap; do not port the larger refactor stack.
-4. Benchmark `STRATA_NEMO_HOT_EVERY` and `HOT_MB` across longer generations for
-   final tuning; current data is `--tg 32`/`--tg 128` bench prose.
-5. Cleanup temporary investigation directories when no longer needed:
-   `/tmp/inferrax`, `/tmp/rs-upstream`; keep `/tmp/rustingstrata-local-1.8.9-backup`
-   until a new good build/rollback point is confirmed.

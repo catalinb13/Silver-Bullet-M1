@@ -32,7 +32,6 @@ Raw results of single runs:
 
 ## NemoChonk (Apple M1 Max / Borealis Vulkan)
 
+- [SILVER_BULLET_M1.md](SILVER_BULLET_M1.md): fork technical notes, production serving behavior and measurements.
 - [NEMOCHONK_ARCHITECTURE.md](NEMOCHONK_ARCHITECTURE.md): NemoChonk architecture overview.
-- [NEMOCHONK_STATUS.md](NEMOCHONK_STATUS.md): working optimization log (through Round 54: `56.7-58.1 tok/s` DFlash2 `Q4_B2`).
-- [NEMOCHONK_HANDOFF.md](NEMOCHONK_HANDOFF.md): 180k context handoff, ordering contract, and memory admission rules.
-- `hardware/VP_VULKANINFO_Apple_M1_Max_(G13C_C0)_26_99_99.json`: captured Vulkan device/capability profile.
+- [NEMOCHONK_SPEED.md](NEMOCHONK_SPEED.md): NemoChonk speed audit and tuning evidence.
