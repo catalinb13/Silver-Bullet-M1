@@ -368,32 +368,30 @@ Measured (COMMON env, `--ctx 2048 --threads 8 -n 128`, greedy unless noted):
 Tests: `forge test --lib nemochonk` 72/72; `ops` new filtered-accept parity
 test passes; `memory` reserve-width test extended and passes.
 
-### Default DFlash2 + suffix + partial-residency configuration
+### Default DFlash2 + suffix + target-residency configuration
 
-- After the combined sweep in §10, the default partial-residency profile is
-  **23 resident + 5 staged** with zero-copy mapping and hot cache off:
-  `STRATA_NEMO_PRELOAD_LAYERS=23`, `STRATA_NEMO_ZERO_COPY_MB=0`,
-  `STRATA_NEMO_HOT_MB=0` (~7 GiB peak freed vs 28/28; staged-page warm and
-  route-history prefetch default-on; stream remains opt-in). Override via env
-  or launcher config keys `preload_layers`, `zero_copy_mb`, `hot_mb`. Earlier
-  in the same session the defaults were briefly the 16-layer profile
-  (`PRELOAD_LAYERS=7`, `ZERO_COPY_MB=24576`, `HOT_MB=3072`); that was
-  superseded because `HOT_MB=3072` regressed combined speculative decode and
-  the resident-preload profile is faster at similar peak memory. The hybrid
-  throughput numbers above were measured on 28/28; §10 reports the combined
-  sweep across prompts and memory profiles.
-- `run-nemochonk-q3.sh` now auto-attaches DFlash2 and
-  `--spec-type suffix --spec-draft-n-max 3` for both `generate` and `serve`
-  when no draft/MTP/spec-type was supplied. Overrides: `STRATA_DFLASH=0`
-  disables DFlash2 and the default suffix attachment; `--spec-type none` or
-  `STRATA_NEMO_SUFFIX=0` disables suffix; `STRATA_NEMO_SUFFIX_MAX=N` changes
-  the auto cap.
-- `nemo-launcher` defaults `suffix=True` and `suffix_draft_max=3`, forwards
-  `--spec-type suffix --spec-draft-n-max 3` in `build_cmd` (or
-  `--spec-type none` when disabled), shows suffix state in status/TUI/logs,
-  and supports `--no-suffix`, `--suffix-max N`, and TUI key `u` cycling
-  off/1/3/16 (persisted in `launcher.json`; older configs inherit the new
-  defaults via `load_cfg`).
+- Later tuning (adaptive Dinkelbach controller, adaptive suffix probing, direct-wide
+  verify, and full expert coverage) supersedes the historical §10 sweep below.
+  Current defaults: `STRATA_DFLASH_BLOCK=8` with `STRATA_DFLASH_CONTROLLER=1`,
+  `STRATA_NEMO_DIRECT_WIDE=1`, `STRATA_NEMO_SUFFIX_MAX=15`, and full expert coverage via
+  `STRATA_NEMO_PRELOAD_LAYERS=28`, `STRATA_NEMO_ZERO_COPY_MB=4096`, `STRATA_NEMO_HOT_MB=0`.
+  On the 62 GiB M1 Max this preloads 26 resident MoE layers and maps the remaining 2
+  read-only (28/28 coverage, 0 staged). Measured greedy, ctx 2048, 8 threads, n=128:
+  prose verify ~32.5 -> ~25.5 ms/round (~41 -> ~50 tok/s base, ~52 with scorer), fib/list
+  ~88-89 tok/s. Mapped layers are file-backed/reclaimable; `PRELOAD_LAYERS=23
+  ZERO_COPY_MB=0` restores the older ~5.8 GiB-smaller partial-residency footprint.
+- `run-nemochonk-q3.sh` auto-attaches DFlash2 and `--spec-type suffix
+  --spec-draft-n-max 15` for both `generate` and `serve` when no draft/MTP/spec-type
+  was supplied. Overrides: `STRATA_DFLASH=0` disables DFlash2 and the default suffix
+  attachment; `--spec-type none` or `STRATA_NEMO_SUFFIX=0` disables suffix;
+  `STRATA_NEMO_SUFFIX_MAX=N` changes the auto cap; `STRATA_DFLASH_CONTROLLER=0` falls
+  back to fixed-width drafting/verification.
+- `nemo-launcher` defaults `suffix=True`, `suffix_draft_max=15`, `dflash_block=8`,
+  `preload_layers=28`, and `zero_copy_mb=4096`, forwards
+  `--spec-type suffix --spec-draft-n-max 15` in `build_cmd` (or `--spec-type none` when
+  disabled), shows suffix state in status/TUI/logs, and supports `--no-suffix`,
+  `--suffix-max N`, and TUI key `u` cycling off/3/15 (persisted in `launcher.json`;
+  older configs inherit the new defaults via `load_cfg`).
 - `tools/nemo_speed.py --plain` disables both DFlash2 and suffix.
 
 Practical recommendation: DFlash2 + `--spec-type suffix --spec-draft-n-max 3`

@@ -410,20 +410,21 @@ flags work with the Qwen-family models only.
 - `--spec-type` takes a comma-separated list of `suffix`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`
   and `ngram-cache`. It pays on output that repeats the prompt: code edits, quoting, structured data.
 - NemoChonk drafts with `--spec-type` from its context, standalone or combined with DFlash2 (`--draft-model`). Standalone
-  `--spec-type` takes precedence over `--mtp-model` with a warning. Verification wider than four rows uses the grouped
-  verify path; `--spec-draft-n-max 3` stays in the width-four direct verify path, reserves a smaller snapshot and
-  measured fastest on repetitive prompts (see [SILVER_BULLET_M1.md](SILVER_BULLET_M1.md)).
-- `run-nemochonk-q3.sh` and `nemo-launcher` default to DFlash2 + suffix cap 3 for NemoChonk (`--spec-type none` or
-  `STRATA_NEMO_SUFFIX=0` disables suffix; `--no-dflash` / `STRATA_DFLASH=0` disables the drafter). The script resolves
+  `--spec-type` takes precedence over `--mtp-model` with a warning. Verification wider than four rows uses the direct
+  GPU MoE verify path when `STRATA_NEMO_DIRECT_WIDE=1` (enabled by default in the NemoChonk script); the adaptive
+  suffix controller sizes suffix depth up to 15 and truncates false matches.
+- `run-nemochonk-q3.sh` and `nemo-launcher` default to DFlash2 + adaptive suffix (max 15) for NemoChonk (`--spec-type none`
+  or `STRATA_NEMO_SUFFIX=0` disables suffix; `--no-dflash` / `STRATA_DFLASH=0` disables the drafter). The tuned
+  defaults use block 8 with the Dinkelbach depth controller, fused argmax, and direct-wide verify. The script resolves
   models from `${STRATA_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/rusting_strata/models}/nemochonk` by default
   (`NEMO_MODEL` / `NEMO_DRAFT_MODEL` override; `fetch-models.sh` installs the pinned NemoChonk Q3_K_XL model and
-  TensorFold DFlash2 drafter there and converts the drafter to Q8_0 once on first start). They also default to
-  the swept partial-residency profile: `STRATA_NEMO_PRELOAD_LAYERS=23`, `STRATA_NEMO_ZERO_COPY_MB=0`,
-  `STRATA_NEMO_HOT_MB=0` (23 resident + 5 staged MoE layers at `gpu_fraction=0.78`, ~7 GiB peak freed,
-  page warm/prefetch on, hot cache off); override with the env vars or launcher keys `preload_layers`,
-  `zero_copy_mb`, `hot_mb` (`PRELOAD_LAYERS=22` frees ~8.4 GiB; `PRELOAD_LAYERS=999 ZERO_COPY_MB=999999
-  HOT_MB=0` restores 28/28). If DFlash is enabled but the draft file is missing or unreadable, the script exits
-  with a clear error (`STRATA_DFLASH=0` runs without drafts).
+  TensorFold DFlash2 drafter there and converts the drafter to Q8_0 once on first start). They also default to full
+  expert coverage: `STRATA_NEMO_PRELOAD_LAYERS=28`, `STRATA_NEMO_ZERO_COPY_MB=4096`, `STRATA_NEMO_HOT_MB=0`
+  (26 resident MoE layers plus 2 read-only mapped layers = 28/28, 0 staged on a 62 GiB M1 Max; mapped pages are
+  file-backed/reclaimable and preload backs off under memory pressure). Override with the env vars or launcher keys
+  `preload_layers`, `zero_copy_mb`, `hot_mb` (`PRELOAD_LAYERS=23 ZERO_COPY_MB=0` restores the older ~5.8 GiB-smaller
+  partial-residency footprint with 5 staged layers). If DFlash is enabled but the draft file is missing or unreadable,
+  the script exits with a clear error (`STRATA_DFLASH=0` runs without drafts).
 - Production serving for NemoChonk: use `nemo-launcher start`, `status`, `stop`, `restart`, or `logs -f`
   (symlinked at `~/.local/bin/nemo-launcher`). It validates and atomically saves `launcher.json`, rejects an
   occupied port or concurrent launch before spawning, reports early wrapper/model exits, rotates `nemo.log` at

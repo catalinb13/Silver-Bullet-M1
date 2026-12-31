@@ -53,7 +53,7 @@ DEFAULT_CFG: dict[str, Any] = {
     "gpu_fraction": "0.78",
     "dflash": True,
     "dflash_quant": "q4",      # q4 | q5 | q6 | q8
-    "dflash_block": 2,         # 2 | 3 | 4
+    "dflash_block": 8,         # 2..16; adaptive controller sizes actual depth
     "dflash_head_rows": 131072, # 65536 | 131072
     "dflash_history": 4096,    # draft KV window matching the trained SWA window
     "dflash_adapt": True,      # probe/fallback to plain when speculation is slower
@@ -61,10 +61,10 @@ DEFAULT_CFG: dict[str, Any] = {
     "dflash_q_mode": "minp",   # minp | softmax | argmax (sampled proposal q)
     "dflash_q_scale": 1.0,     # proposal q calibration scale
     "suffix": True,            # context suffix drafting alongside DFlash2 (optimal)
-    "suffix_draft_max": 3,     # cap 3 keeps nt <= 4 on the direct GPU verify path
+    "suffix_draft_max": 15,    # max adaptive suffix depth (controller truncates false matches)
     "fuse_verify": True,       # fused target verify path
-    "preload_layers": 23,      # resident MoE preload cap: 23 resident + 5 staged (~7 GiB freed)
-    "zero_copy_mb": 0,         # mapped layer cap: 0 = no zero-copy split, fill budget with resident preloads
+    "preload_layers": 28,      # resident preload cap: fills budget (26 resident on 62 GiB) + 2 mapped
+    "zero_copy_mb": 4096,      # mapped layer read-only budget: covers remaining cold layers (28/28)
     "hot_mb": 0,               # hot-expert cache off (3072 regressed combined DFlash2+suffix verify)
     "read_lines": 256,         # default read_file page size
     "cache_slots": 4,
@@ -133,8 +133,8 @@ def validate_cfg(cfg: dict[str, Any]) -> str | None:
             return f"{key} must be true or false"
     if cfg.get("dflash_quant") not in ("q4", "q5", "q6", "q8"):
         return "dflash_quant must be one of q4, q5, q6, q8"
-    if cfg.get("dflash_block") not in (2, 3, 4) or not is_int(cfg.get("dflash_block")):
-        return "dflash_block must be 2, 3 or 4"
+    if not is_int(cfg.get("dflash_block")) or not 2 <= cfg.get("dflash_block") <= 16:
+        return "dflash_block must be an integer in 2..16"
     suffix_max = cfg.get("suffix_draft_max")
     if not is_int(suffix_max) or not 1 <= suffix_max <= 16:
         return "suffix_draft_max must be an integer in 1..16"
@@ -302,8 +302,8 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["STRATA_DFLASH_Q_MODE"] = str(cfg["dflash_q_mode"])
     env["STRATA_DFLASH_Q_SCALE"] = str(cfg["dflash_q_scale"])
     env["STRATA_NEMO_FUSE_VERIFY"] = "1" if cfg["fuse_verify"] else "0"
-    env["STRATA_NEMO_PRELOAD_LAYERS"] = str(cfg.get("preload_layers", 23))
-    env["STRATA_NEMO_ZERO_COPY_MB"] = str(cfg.get("zero_copy_mb", 0))
+    env["STRATA_NEMO_PRELOAD_LAYERS"] = str(cfg.get("preload_layers", 28))
+    env["STRATA_NEMO_ZERO_COPY_MB"] = str(cfg.get("zero_copy_mb", 4096))
     env["STRATA_NEMO_HOT_MB"] = str(cfg.get("hot_mb", 0))
     env["STRATA_NEMO_READ_LINES"] = str(cfg["read_lines"])
     q = str(cfg["dflash_quant"]).lower()
@@ -354,7 +354,7 @@ def build_cmd(cfg: dict[str, Any]) -> list[str]:
     ]
     if cfg.get("dflash", True):
         if cfg.get("suffix", True):
-            cmd += ["--spec-type", "suffix", "--spec-draft-n-max", str(cfg.get("suffix_draft_max", 3))]
+            cmd += ["--spec-type", "suffix", "--spec-draft-n-max", str(cfg.get("suffix_draft_max", 15))]
         else:
             cmd += ["--spec-type", "none"]
     return cmd
@@ -414,8 +414,8 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
             f"[{stamp}] launcher: starting chunk={cfg['chunk']} threads={cfg['threads']} ctx={cfg['ctx']} "
             f"pressure_wait={waited}s frac={cfg['gpu_fraction']} "
             f"dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']}/adapt={int(cfg['dflash_adapt'])})"
-            f" suffix={'on(cap=' + str(cfg.get('suffix_draft_max', 3)) + ')' if cfg.get('suffix', True) else 'off'}"
-            f" layers={cfg.get('preload_layers', 23)}p/{cfg.get('zero_copy_mb', 0)}m/hot{cfg.get('hot_mb', 0)}\n"
+            f" suffix={'on(cap=' + str(cfg.get('suffix_draft_max', 15)) + ')' if cfg.get('suffix', True) else 'off'}"
+            f" layers={cfg.get('preload_layers', 28)}p/{cfg.get('zero_copy_mb', 4096)}m/hot{cfg.get('hot_mb', 0)}\n"
         )
         log_f.flush()
         global _child
@@ -802,9 +802,9 @@ def print_status(cfg: dict[str, Any]) -> int:
     else:
         st_lbl = "STOPPED"
     print(f"Status   : {st_lbl}  PID={pid or '-'}  URL={base_url(cfg)}/v1")
-    suffix_lbl = f"on(cap={cfg.get('suffix_draft_max', 3)})" if cfg.get('suffix', True) else "off"
+    suffix_lbl = f"on(cap={cfg.get('suffix_draft_max', 15)})" if cfg.get('suffix', True) else "off"
     print(f"Settings : ctx={cfg['ctx']}  chunk={cfg['chunk']}  threads={cfg['threads']}  frac={cfg['gpu_fraction']}  "
-          f"layers={cfg.get('preload_layers', 23)}p/{cfg.get('zero_copy_mb', 0)}m/hot{cfg.get('hot_mb', 0)}  "
+          f"layers={cfg.get('preload_layers', 28)}p/{cfg.get('zero_copy_mb', 4096)}m/hot{cfg.get('hot_mb', 0)}  "
           f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']})  "
           f"suffix={suffix_lbl}  adapt={'on' if cfg['dflash_adapt'] else 'off'}  mask_rms={cfg['dflash_mask_rms']}  q={cfg['dflash_q_mode']}/{cfg['dflash_q_scale']}  prio={cap}")
     if tail.residency:
@@ -903,9 +903,9 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                     dirty_restart = True
                     mon.flash(f"chunk -> {mon.cfg['chunk']} (press r to restart)")
                 elif ch == ord("b"):
-                    choices = [2, 3, 4]
+                    choices = [2, 4, 8]
                     cur = mon.cfg["dflash_block"]
-                    mon.cfg["dflash_block"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 2
+                    mon.cfg["dflash_block"] = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 8
                     save_cfg(mon.cfg)
                     dirty_restart = True
                     mon.flash(f"DFlash block -> {mon.cfg['dflash_block']} (press r to restart)")
@@ -917,9 +917,9 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                     dirty_restart = True
                     mon.flash(f"DFlash quant -> {mon.cfg['dflash_quant']} (press r to restart)")
                 elif ch == ord("u"):
-                    choices = [0, 1, 3, 16]
-                    cur = mon.cfg.get("suffix_draft_max", 3) if mon.cfg.get("suffix", True) else 0
-                    nxt = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 3
+                    choices = [0, 3, 15]
+                    cur = mon.cfg.get("suffix_draft_max", 15) if mon.cfg.get("suffix", True) else 0
+                    nxt = choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else 15
                     mon.cfg["suffix"] = nxt > 0
                     if nxt > 0:
                         mon.cfg["suffix_draft_max"] = nxt
@@ -1000,7 +1000,7 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
 
             # ── Config & Sampling Strip ───────────────────────────────
             restart_mark = " *restart*" if dirty_restart else ""
-            suffix_lbl = f"ON(cap={mon.cfg.get('suffix_draft_max', 3)})" if mon.cfg.get('suffix', True) else "OFF"
+            suffix_lbl = f"ON(cap={mon.cfg.get('suffix_draft_max', 15)})" if mon.cfg.get('suffix', True) else "OFF"
             cfg_line = (
                 f" ctx={mon.cfg['ctx']//1000}k  chunk={mon.cfg['chunk']}  threads={mon.cfg['threads']}  "
                 f"frac={mon.cfg['gpu_fraction']}  dflash={'ON' if mon.cfg['dflash'] else 'OFF'}"

@@ -16,18 +16,19 @@ export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
 # Serving startup should not wait on a GitHub update check; set STRATA_NO_UPDATE_CHECK=0 to opt in.
 export STRATA_NO_UPDATE_CHECK="${STRATA_NO_UPDATE_CHECK:-1}"
-# Partial-residency default on NemoChonk Q3 (swept with DFlash2 + suffix cap 3):
-# fill the device weight budget with resident preloaded layers instead of splitting
-# zero-copy mapped + resident layers. 23 MoE layers (36,132 MiB) stay resident and the
-# remaining 5 are staged, freeing ~7 GiB peak memory (~41.7 GiB vs ~48.8 GiB for 28/28)
-# while keeping decode within ~5-7% of all-resident. Zero-copy mapping is off
-# (ZERO_COPY_MB=0) and the hot-expert cache is off (HOT_MB=0; HOT_MB=3072 measured
-# slower with speculative verify). Staged-page warm and route-history prefetch stay
-# on by default when layers are staged (STRATA_NEMO_WARM=0 / STRATA_NEMO_PREFETCH=0).
-# Overrides: STRATA_NEMO_PRELOAD_LAYERS=22 -> ~8.4 GiB freed; for 28/28 use
-# STRATA_NEMO_PRELOAD_LAYERS=999 STRATA_NEMO_ZERO_COPY_MB=999999 STRATA_NEMO_HOT_MB=0.
-export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-23}"
-export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-0}"
+# Full expert-coverage default on NemoChonk Q3 (swept with DFlash2 + adaptive suffix):
+# preload fills the device weight budget with resident MoE layers (26 of 28, ~40.4 GiB
+# on a 62 GiB M1 Max) and a 4096 MiB read-only zero-copy mapping covers the remaining
+# two cold MoE layers. That gives 28/28 layer coverage with 0 staged layers: target
+# verify drops from ~32.5 to ~25.5 ms/round on prose (~41 -> ~50 tok/s), and repeat/code
+# prompts reach ~88-89 tok/s. Mapped layers stay file-backed/reclaimable, and the
+# preload gate backs off automatically under memory pressure. The hot-expert cache
+# stays off (HOT_MB=0; HOT_MB=3072 measured slower with speculative verify).
+# Overrides: STRATA_NEMO_PRELOAD_LAYERS=23 STRATA_NEMO_ZERO_COPY_MB=0 restores the old
+# partial-residency default (23 resident + 5 staged, ~5.8 GiB lower resident footprint);
+# STRATA_NEMO_PRELOAD_LAYERS=0 disables expert preloading.
+export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-28}"
+export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-4096}"
 export STRATA_NEMO_HOT_MB="${STRATA_NEMO_HOT_MB:-0}"
 # The one-time preload decompression can briefly raise PSI or swap a page out;
 # keep all MoE layers resident instead of stranding layers on CPU/staging.

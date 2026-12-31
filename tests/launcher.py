@@ -87,7 +87,7 @@ class Launcher(unittest.TestCase):
         for sub in ("serve", "generate"):
             self.assertEqual(self.run_script([sub, "--model", "custom.gguf"]),
                     [sub, "--draft-model", "/dev/null", "--spec-type", "suffix",
-                     "--spec-draft-n-max", "3", "--model", "custom.gguf"])
+                     "--spec-draft-n-max", "15", "--model", "custom.gguf"])
 
     def test_script_uses_portable_draft_dir_and_q8_conversion(self):
         with tempfile.TemporaryDirectory() as models:
@@ -120,7 +120,7 @@ class Launcher(unittest.TestCase):
         probe = self.ns["STATE_DIR"] / "probe-bin"
         probe.write_text("#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$STRATA_NEMO_PRELOAD_LAYERS\" \"$STRATA_NEMO_ZERO_COPY_MB\" \"$STRATA_NEMO_HOT_MB\"\n")
         probe.chmod(0o755)
-        self.assertEqual(self.run_script(["serve"], {"NEMO_BIN": str(probe)}), ["23", "0", "0"])
+        self.assertEqual(self.run_script(["serve"], {"NEMO_BIN": str(probe)}), ["28", "4096", "0"])
         overrides = {"NEMO_BIN": str(probe), "STRATA_NEMO_PRELOAD_LAYERS": "999",
                      "STRATA_NEMO_ZERO_COPY_MB": "999999", "STRATA_NEMO_HOT_MB": "512"}
         self.assertEqual(self.run_script(["serve"], overrides), ["999", "999999", "512"])
@@ -138,7 +138,7 @@ class Launcher(unittest.TestCase):
         env = self.ns["build_env"](self.ns["DEFAULT_CFG"])
         want = {
             "STRATA_DS_GPU_FRACTION": "0.78",
-            "STRATA_DFLASH_BLOCK": "2",
+            "STRATA_DFLASH_BLOCK": "8",
             "STRATA_DFLASH_HEAD_ROWS": "131072",
             "STRATA_DFLASH_HISTORY": "4096",
             "STRATA_DFLASH_ADAPT": "1",
@@ -147,8 +147,8 @@ class Launcher(unittest.TestCase):
             "STRATA_DFLASH_Q_SCALE": "1.0",
             "STRATA_DFLASH_Q4": "1",
             "STRATA_NEMO_FUSE_VERIFY": "1",
-            "STRATA_NEMO_PRELOAD_LAYERS": "23",
-            "STRATA_NEMO_ZERO_COPY_MB": "0",
+            "STRATA_NEMO_PRELOAD_LAYERS": "28",
+            "STRATA_NEMO_ZERO_COPY_MB": "4096",
             "STRATA_NEMO_HOT_MB": "0",
             "STRATA_NEMO_READ_LINES": "256",
             "STRATA_NEMO_CACHE_SLOTS": "4",
@@ -166,7 +166,7 @@ class Launcher(unittest.TestCase):
         self.assertEqual(off["STRATA_DFLASH_ADAPT"], "0")
         cmd = self.ns["build_cmd"](self.ns["DEFAULT_CFG"])
         self.assertEqual(cmd[cmd.index("--spec-type") + 1], "suffix")
-        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "3")
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "15")
         custom = self.ns["build_cmd"](dict(self.ns["DEFAULT_CFG"], suffix_draft_max=1))
         self.assertEqual(custom[custom.index("--spec-draft-n-max") + 1], "1")
         disabled = self.ns["build_cmd"](dict(self.ns["DEFAULT_CFG"], suffix=False))
@@ -188,7 +188,7 @@ class Launcher(unittest.TestCase):
             {"addr": "not-an-addr"}, {"addr": "127.0.0.1:0"}, {"addr": "127.0.0.1:70000"},
             {"addr": "::1:8080"}, {"ctx": 0}, {"ctx": "180000"}, {"chunk": True},
             {"threads": 0}, {"vram_margin": -1}, {"gpu_fraction": "0"},
-            {"gpu_fraction": "1.5"}, {"dflash_quant": "q3"}, {"dflash_block": 5},
+            {"gpu_fraction": "1.5"}, {"dflash_quant": "q3"}, {"dflash_block": 17},
             {"suffix_draft_max": 0}, {"preload_layers": -1}, {"sidecache": 1},
             {"alias": "has space"}, {"dflash_mask_rms": float("nan")},
         ):
