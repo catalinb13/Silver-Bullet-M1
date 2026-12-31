@@ -232,6 +232,26 @@ const SPV: &[(&str, &[u8])] = &[
 ("gemvn_q5k_f16_m4", include_bytes!("spv/gemvn_q5k_f16_m4.spv")),
 ("gemvn_q5k_f16_m4_argmax", include_bytes!("spv/gemvn_q5k_f16_m4_argmax.spv")),
 ("gemvn_q5k_f16_sx_argmax", include_bytes!("spv/gemvn_q5k_f16_sx_argmax.spv")),
+("gemvn_q5k_f16_sx_m3", include_bytes!("spv/gemvn_q5k_f16_sx_m3.spv")),
+("gemvn_q5k_f16_sx_argmax_m3", include_bytes!("spv/gemvn_q5k_f16_sx_argmax_m3.spv")),
+("gemvn_q6k_f16_m3_l4_sx", include_bytes!("spv/gemvn_q6k_f16_m3_l4_sx.spv")),
+("gemvn_q6k_f16_m3_l8_sx", include_bytes!("spv/gemvn_q6k_f16_m3_l8_sx.spv")),
+("gemvn_q6k_f16_m3_l16_sx", include_bytes!("spv/gemvn_q6k_f16_m3_l16_sx.spv")),
+("gemvn_q6k_f16_m3_ns", include_bytes!("spv/gemvn_q6k_f16_m3_ns.spv")),
+("gemvn_q6k_f16_m3_soa", include_bytes!("spv/gemvn_q6k_f16_m3_soa.spv")),
+("gemvn_q5_0_f16_m3_soa", include_bytes!("spv/gemvn_q5_0_f16_m3_soa.spv")),
+("gemvn_q8_m3_sx", include_bytes!("spv/gemvn_q8_m3_sx.spv")),
+("gemvn_q8_m3_sx_l32", include_bytes!("spv/gemvn_q8_m3_sx_l32.spv")),
+("gemvn_q6k_m3_lim_soa", include_bytes!("spv/gemvn_q6k_m3_lim_soa.spv")),
+("gemvn_q8_m3_lim_soa", include_bytes!("spv/gemvn_q8_m3_lim_soa.spv")),
+("gemvn_q8_m3_add_soa", include_bytes!("spv/gemvn_q8_m3_add_soa.spv")),
+("gemvn_f32_l16_m3", include_bytes!("spv/gemvn_f32_l16_m3.spv")),
+("gemvn_f32_m3", include_bytes!("spv/gemvn_f32_m3.spv")),
+("gemvn_bf16_l32_m3", include_bytes!("spv/gemvn_bf16_l32_m3.spv")),
+("gemvn_bf16_m3", include_bytes!("spv/gemvn_bf16_m3.spv")),
+("gemvn_q6k_m4_lim_soa", include_bytes!("spv/gemvn_q6k_m4_lim_soa.spv")),
+("gemvn_q8_m4_lim_soa", include_bytes!("spv/gemvn_q8_m4_lim_soa.spv")),
+("gemvn_q8_m4_add_soa", include_bytes!("spv/gemvn_q8_m4_add_soa.spv")),
 ("argmax_tiles", include_bytes!("spv/argmax_tiles.spv")),
     ("nemo_wr", include_bytes!("spv/nemo_wr.spv")),
     ("moe_gemm_u4_iq3s_soa", include_bytes!("spv/moe_gemm_u4_iq3s_soa.spv")),
@@ -2262,12 +2282,15 @@ impl Vk {
                     }
                     let (kname, rpw) = match ty {
                         Q6K if cnt <= 2 => q6k_f16_m2_kernel(rows, cols),
+                        Q6K if cnt == 3 => q6k_f16_m3_kernel(rows, cols),
                         Q6K => ("gemvn_q6k_f16_m4_soa", 16),
                         Q8_0 => ("gemvn_q8_f16_m2_soa", 16),
                         Q4_0 => q4_f16_m2_kernel(cols, self.0.wave64),
                         Q5_0 => ("gemvn_q5_0_f16_m2_soa", 16),
                         Q5K if cnt <= 2 && cols <= 3072 && (cols & 255) == 0 && std::env::var_os("STRATA_VK_NO_Q5K_M2_SX").is_none() => ("gemvn_q5k_f16_sx", 128),
                         Q5K if cnt <= 2 => ("gemvn_q5k_f16_m2", 16),
+                        Q5K if cnt == 3 && cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q5K_SX_M3").is_none()
+                            => ("gemvn_q5k_f16_sx_m3", 128),
                         Q5K => ("gemvn_q5k_f16_m4", 16),
                         _ => return Ok(false),
                     };
@@ -2293,6 +2316,10 @@ impl Vk {
                     && std::env::var_os("STRATA_VK_NO_Q8_M2_SX").is_none()
                     => ("gemvn_q8_m2_sx", 16),
                 (Q8_0, 1..=2) => ("gemvn_q8_m2_soa", 16),
+                // Optimized magic-bias FP16 Q8_0 M=3 kernel handles 3 verify rows without a 4th padded row.
+                (Q8_0, 3) if cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q8_M3_SX").is_none() => {
+                    if rows <= 768 { ("gemvn_q8_m3_sx_l32", 4) } else { ("gemvn_q8_m3_sx", 16) }
+                }
                 // Few-row Q8_0 matrices (attn_k/v 256 rows, ffn_latent_down 768, attn_gate 1536) leave the
                 // LPR=8 kernel with too few threads: 4 lanes per 32-element block, 32 of them per row, fills it.
                 (Q8_0, _) if rows <= 768 => ("gemvn_q8_l32_m4_soa", 4),
@@ -2303,10 +2330,14 @@ impl Vk {
                 // Few-row matrices (routers, ssm_alpha/beta) need more lanes per row than LPR=8
                 // gives, or the grid is only a couple of workgroups: 2 WGs for a 24x3072 BF16 gate.
                 (F32, 1..=2) if rows <= 2048 => ("gemvn_f32_l16_m2", 8),
+                (F32, 3) if rows <= 2048 => ("gemvn_f32_l16_m3", 8),
+                (F32, 3) => ("gemvn_f32_m3", 16),
                 (F32, 1..=4) if rows <= 2048 => ("gemvn_f32_l16_m4", 8),
                 (F32, 1..=4) => ("gemvn_f32_m4", 16),
                 (F32, _) => ("gemvn_f32_m8", 16),
                 (BF16, 1..=2) if rows <= 256 => ("gemvn_bf16_l32_m2", 4),
+                (BF16, 3) if rows <= 256 => ("gemvn_bf16_l32_m3", 4),
+                (BF16, 3) => ("gemvn_bf16_m3", 16),
                 (BF16, 1..=4) if rows <= 256 => ("gemvn_bf16_l32_m4", 4),
                 (BF16, 1..=4) => ("gemvn_bf16_m4", 16),
                 (BF16, _) => ("gemvn_bf16_m8", 16),
@@ -2366,6 +2397,20 @@ fn q6k_f16_m2_kernel(rows: usize, cols: usize) -> (&'static str, usize) {
         ("gemvn_q6k_f16_m2_l16_sx", 16)
     } else {
         ("gemvn_q6k_f16_m2_ns", 32)
+    }
+}
+
+fn q6k_f16_m3_kernel(rows: usize, cols: usize) -> (&'static str, usize) {
+    if std::env::var_os("STRATA_VK_NO_Q6K_M3_SX").is_some() || !cols.is_multiple_of(256) {
+        ("gemvn_q6k_f16_m3_soa", 16)
+    } else if cols <= 3072 && rows >= 8192 {
+        ("gemvn_q6k_f16_m3_l4_sx", 64)
+    } else if cols <= 3072 && rows >= 2048 {
+        ("gemvn_q6k_f16_m3_l8_sx", 32)
+    } else if cols <= 3072 {
+        ("gemvn_q6k_f16_m3_l16_sx", 16)
+    } else {
+        ("gemvn_q6k_f16_m3_ns", 32)
     }
 }
 
@@ -3063,11 +3108,19 @@ impl Backend for Vk {
     }
     fn gemvn_relu_sqr(&self, w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize, nt: usize, lim: f32) -> anyhow::Result<bool> {
         if std::env::var_os("STRATA_VK_NO_RELU_FUSE").is_some() { return Ok(false); }
-        if nt != 2 || !w.soa || !matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0) || !w.cols.is_multiple_of(256)
+        if !(2..=4).contains(&nt) || !w.soa || !matches!(w.ty, GgmlType::Q6K | GgmlType::Q8_0) || !w.cols.is_multiple_of(256)
             || (x & 15) != 0 || (xs & 3) != 0 || (w.ptr & 15) != 0 || (y & 3) != 0 || w.scale != 1.0 {
             return Ok(false);
         }
-        let (kname, rpw) = match w.ty {
+        let (kname, rpw) = if nt > 2 {
+            match w.ty {
+                GgmlType::Q6K if nt == 3 => ("gemvn_q6k_m3_lim_soa", 16),
+                GgmlType::Q6K => ("gemvn_q6k_m4_lim_soa", 16),
+                _ if nt == 3 => ("gemvn_q8_m3_lim_soa", 16),
+                _ => ("gemvn_q8_m4_lim_soa", 16),
+            }
+        } else {
+            match w.ty {
             GgmlType::Q6K if w.cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q6K_M2_SX").is_none() => {
                 if w.rows >= 10240 || (5120..=8192).contains(&w.rows) || (3584..=4096).contains(&w.rows) {
                     ("gemvn_q6k_m2_lim_l4_sx", 64)
@@ -3081,6 +3134,7 @@ impl Backend for Vk {
                 ("gemvn_q8_m2_lim_l16_sx", 16)
             }
             _ => ("gemvn_q8_m2_lim_soa", 16),
+            }
         };
         self.run(kname, &[], [w.rows.div_ceil(rpw), 1, 1],
             &[&w.ptr, &x, &y, &(w.rows as u32), &(w.cols as u32), &(xs as u32), &(ys as u32), &(nt as u32), &w.scale, &lim])?;
@@ -3088,11 +3142,12 @@ impl Backend for Vk {
     }
     fn gemvn_add(&self, w: &GpuTensor, x: u64, xs: usize, y: u64, ys: usize, add: u64, nt: usize) -> anyhow::Result<bool> {
         if std::env::var_os("STRATA_VK_NO_ADD_FUSE").is_some() { return Ok(false); }
-        if nt != 2 || w.ty != GgmlType::Q8_0 || !w.soa || !w.cols.is_multiple_of(256)
+        if !(2..=4).contains(&nt) || w.ty != GgmlType::Q8_0 || !w.soa || !w.cols.is_multiple_of(256)
             || (x & 15) != 0 || (xs & 3) != 0 || (w.ptr & 15) != 0 || (y & 3) != 0 || (add & 3) != 0 || w.scale != 1.0 {
             return Ok(false);
         }
-        self.run("gemvn_q8_m2_add_soa", &[], [w.rows.div_ceil(16), 1, 1],
+        let kname = if nt == 3 { "gemvn_q8_m3_add_soa" } else if nt == 4 { "gemvn_q8_m4_add_soa" } else { "gemvn_q8_m2_add_soa" };
+        self.run(kname, &[], [w.rows.div_ceil(16), 1, 1],
             &[&w.ptr, &x, &y, &(w.rows as u32), &(w.cols as u32), &(xs as u32), &(ys as u32), &(nt as u32), &w.scale, &add])?;
         Ok(true)
     }
@@ -3152,7 +3207,9 @@ impl Backend for Vk {
         let x16 = self.x16_scratch();
         self.run("f32_to_f16", &[], [(w.cols / 2).div_ceil(256), pad_nt, 1],
                  &[&x, &x16, &(w.cols as u32), &(x_stride as u32), &(nt as u32), &(pad_nt as u32)])?;
-        let (kname, rpw) = if nt == 2 { ("gemvn_q5k_f16_sx_argmax", 128) } else { ("gemvn_q5k_f16_m4_argmax", 16) };
+        let (kname, rpw) = if nt == 2 { ("gemvn_q5k_f16_sx_argmax", 128) }
+            else if nt == 3 && w.cols <= 3072 && std::env::var_os("STRATA_VK_NO_Q5K_SX_M3").is_none() { ("gemvn_q5k_f16_sx_argmax_m3", 128) }
+            else { ("gemvn_q5k_f16_m4_argmax", 16) };
         let tiles = w.rows.div_ceil(rpw);
         self.run(kname, &[], [tiles, 1, 1],
                  &[&w.ptr, &x16, &tile_pairs, &(w.rows as u32), &(w.cols as u32), &(w.cols as u32), &(w.rows as u32), &(nt as u32), &w.scale, &tile_pairs])?;

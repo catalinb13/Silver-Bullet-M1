@@ -399,7 +399,10 @@ flags work with the Qwen-family models only.
   bias runs without drafts.
 - `--draft-model` takes a DFlash or DFlash2 draft made for this target, or a smaller model with the same vocabulary. It
   replaces the target's own MTP head. A DFlash file that does not fit the target is refused. `--mtp N` caps the drafts
-  per step (default 4, or the block size minus one for DFlash).
+  per step (default 4, or the block size minus one for DFlash). With the Dinkelbach depth controller enabled
+  (`STRATA_DFLASH_CONTROLLER=1`), the requested draft width ramps from 1 to 2 after two consecutive fully accepted
+  rounds, then to 4, then to the block size; the controller prices verify depth using online per-row latency and the
+  measured target curve. Three-row verification uses dedicated Vulkan kernels rather than padded four-row kernels.
   With partially offloaded experts, the default cap drops to three. Eight-token DFlash2 drafts with a selector
   try one draft after two blocks with no matches and restore the cap after two consecutive matches.
   `STRATA_DFLASH_BLOCK` fixes the block size and disables this adjustment.

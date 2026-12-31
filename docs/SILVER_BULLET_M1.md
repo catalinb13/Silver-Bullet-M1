@@ -380,6 +380,20 @@ test passes; `memory` reserve-width test extended and passes.
   prose verify ~32.5 -> ~25.5 ms/round (~41 -> ~50 tok/s base, ~52 with scorer), fib/list
   ~88-89 tok/s. Mapped layers are file-backed/reclaimable; `PRELOAD_LAYERS=23
   ZERO_COPY_MB=0` restores the older ~5.8 GiB-smaller partial-residency footprint.
+- Depth-controller and 3-row verify fixes (2026-12-31): `request_draft_k` now ramps
+  requested width `1 -> 2 -> 4 -> max_k` after 2/4/6 fully-accepted requested-width
+  rounds (previously a 6-round gate was unreachable because the streak was capped at 4);
+  verify observations use the actual verified width, and truncated narrow rounds do not
+  ramp requested width. `verify_cost_ms` anchors unseen row widths to the nearest measured
+  EMA and uses the measured target curve (~27 ms at 2 rows, ~34 ms at 3, ~42 ms at 4).
+  New `MAX_M=3` Vulkan kernels specialize the 3-row verify path for Q6_K/Q5_K/Q8_0/F32/BF16
+  GEMVs, fused `relu_sqr`/`add`, and fused Q5_K argmax, avoiding the unused 4th padded row
+  of the old m4 fallback. On a block-3 probe (`n=32`, greedy, ctx 2048): rows-3 verify
+  mean **37.77 -> 34.34 ms (-9.1%)**, stage total **48.0 -> 44.1 ms/pass**, decode
+  **32.40 -> 34.44 tok/s (+6.3%)**; greedy text was identical with the new kernels on/off.
+  Residual: 3-row verify still costs ~7 ms more than 2-row, and prose acceptance ~50-58%
+  keeps Dinkelbach mostly at depth 1; further gains need 3-row GDN/attention/route work or
+  higher drafter acceptance.
 - `run-nemochonk-q3.sh` auto-attaches DFlash2 and `--spec-type suffix
   --spec-draft-n-max 15` for both `generate` and `serve` when no draft/MTP/spec-type
   was supplied. Overrides: `STRATA_DFLASH=0` disables DFlash2 and the default suffix

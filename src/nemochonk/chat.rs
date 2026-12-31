@@ -1349,13 +1349,15 @@ fn spec_decode(
                 let suffix_req = ctrl_info.map(|x| x.0).unwrap_or(observed_drafts);
                 ctrl.observe_suffix(suffix_order, n_match, observed_drafts, suffix_req);
             }
-            let drafted_for_ctrl = if suffix_used || copied.is_some() {
-                0
+            let (drafted_for_ctrl, requested_for_ctrl) = if suffix_used || copied.is_some() {
+                (0, 0)
             } else {
-                ctrl_info.map(|x| x.0).unwrap_or(observed_drafts)
+                // Track the verified width separately from the wider requested block.
+                (observed_drafts, ctrl_info.map(|x| x.0).unwrap_or(observed_drafts))
             };
             ctrl.observe(verify_rows_eff, n_match, (r_draft * 1e3) as f32, (r_verify * 1e3) as f32,
-                ((r_draft + r_verify + r_rollback + r_commit) * 1e3) as f32, drafted_for_ctrl);
+                ((r_draft + r_verify + r_rollback + r_commit) * 1e3) as f32,
+                drafted_for_ctrl, requested_for_ctrl);
         }
         rounds += 1;
         tot_draft += k_eff;

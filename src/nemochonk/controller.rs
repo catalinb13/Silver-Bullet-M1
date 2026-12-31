@@ -102,8 +102,12 @@ impl DepthModel {
             std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(default)
         };
         Self {
-            v0_ms: f("STRATA_DFLASH_CTRL_V0_MS", 6.03),
-            v1_ms: f("STRATA_DFLASH_CTRL_V1_MS", 13.33),
+            // Measured target verify curve: ~27 ms at 2 rows, ~34 ms at 3, ~42 ms at 4
+            // after the row-3 kernels. Unobserved row counts anchor to the nearest EMA
+            // instead of relying on this linear fallback, so the controller learns the
+            // local curve as it goes.
+            v0_ms: f("STRATA_DFLASH_CTRL_V0_MS", 10.0),
+            v1_ms: f("STRATA_DFLASH_CTRL_V1_MS", 8.0),
             ctx_ms_per_tok: std::env::var("STRATA_DFLASH_CTRL_CTX_MS")
                 .ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v >= 0.0).unwrap_or(0.0),
             sharp: f("STRATA_DFLASH_CTRL_SHARP", 1.40),
@@ -204,8 +208,18 @@ impl DepthModel {
     }
 
     pub fn verify_cost_ms(&self, rows: usize, ctx_len: usize) -> f32 {
-        let base = if rows < self.verify_ema.len() && self.verify_ema[rows] > 0.0 {
-            self.verify_ema[rows]
+        let known = self.verify_ema.get(rows).copied().filter(|&v| v > 0.0);
+        let base = if let Some(v) = known {
+            v
+        } else if let Some((r0, c0)) = self.verify_ema.iter().enumerate()
+            .filter(|&(r, &v)| r > 0 && v > 0.0)
+            .min_by_key(|&(r, _)| r.abs_diff(rows))
+            .map(|(r, &v)| (r, v))
+        {
+            // Anchor unseen widths to the nearest measured width; otherwise the old steep
+            // linear fallback overprices rows 3+ and prevents the EMA from ever learning them.
+            let delta = rows as f32 - r0 as f32;
+            (c0 + self.v1_ms * delta).max(self.v0_ms)
         } else {
             self.v0_ms + self.v1_ms * rows as f32
         };
@@ -217,7 +231,15 @@ impl DepthModel {
     /// Width to request from the draft block before pricing candidates. Widening is gated on two
     /// fully-accepted rounds so low-acceptance streams keep paying the narrow draft cost.
     pub fn request_draft_k(&self, max_k: usize) -> usize {
-        if max_k <= 1 { max_k } else if self.full_accept_streak >= 6 { max_k } else { 1 }
+        if max_k <= 1 { return max_k; }
+        // Ramp the draft width instead of jumping straight to the full block; this keeps
+        // draft cost low until the accepted chain justifies deeper proposals.
+        match self.full_accept_streak {
+            0 | 1 => 1,
+            2 | 3 => max_k.min(2),
+            4 | 5 => max_k.min(4),
+            _ => max_k,
+        }
     }
 
     /// Pick the number of draft tokens to keep for verification (`1..=probs.len()`).
@@ -251,8 +273,10 @@ impl DepthModel {
         best_k
     }
 
-    /// Update online latencies and rate from one completed round.
-    pub fn observe(&mut self, rows: usize, accepted: usize, _draft_ms: f32, verify_total_ms: f32, round_ms: f32, drafted: usize) {
+    /// Update online latencies and rate from one completed round. `drafted` is the verified
+    /// width actually committed to verification; `requested` is the wider draft block that
+    /// was available before depth pricing.
+    pub fn observe(&mut self, rows: usize, accepted: usize, _draft_ms: f32, verify_total_ms: f32, round_ms: f32, drafted: usize, requested: usize) {
         if rows < self.verify_ema.len() && verify_total_ms > 0.0 {
             let a = if self.rounds < 6 { 1.0 / (self.rounds as f32 + 1.0) } else { 0.12 };
             self.verify_ema[rows] = if self.verify_ema[rows] > 0.0 {
@@ -263,8 +287,15 @@ impl DepthModel {
         if self.rounds < 6 { self.rate = inst; } else { self.rate = 0.88 * self.rate + 0.12 * inst; }
         self.rounds = self.rounds.saturating_add(1);
         self.ema_chosen = if self.rounds <= 1 { drafted as f32 } else { 0.88 * self.ema_chosen + 0.12 * drafted as f32 };
-        if drafted > 0 && accepted >= drafted { self.full_accept_streak = self.full_accept_streak.saturating_add(1).min(4); }
-        else { self.full_accept_streak = 0; }
+        if drafted > 0 && accepted >= drafted {
+            if requested == 0 || drafted >= requested {
+                self.full_accept_streak = self.full_accept_streak.saturating_add(1).min(8);
+            } else {
+                // Depth pricing deliberately kept less than the requested block; drop
+                // back to the narrow request instead of paying for unused draft slots.
+                self.full_accept_streak = 0;
+            }
+        } else { self.full_accept_streak = 0; }
     }
 }
 
@@ -282,7 +313,7 @@ mod tests {
     #[test]
     fn suffix_controller_learns_full_match_and_truncates_failure() {
         let mut m = DepthModel::from_env();
-        m.observe(2, 1, 0.0, 34.0, 80.0, 1);
+        m.observe(2, 1, 0.0, 34.0, 80.0, 1, 1);
         m.observe_suffix(16, 15, 15, 15);
         assert!(m.suffix_reliability(16) > 0.9);
         // Shared trust lifts an unseen order after a full suffix match.
@@ -304,5 +335,48 @@ mod tests {
         let m = DepthModel::from_env();
         let k = m.choose_depth(&[0.999, 0.999, 0.999], 7.0, 2048, 0.05);
         assert!(k >= 2, "k={k}");
+    }
+
+    #[test]
+    fn request_draft_k_ramps_and_resets() {
+        let mut m = DepthModel::from_env();
+        assert_eq!(m.request_draft_k(7), 1);
+        m.observe(2, 1, 0.0, 25.0, 30.0, 1, 1);
+        assert_eq!(m.request_draft_k(7), 1);
+        m.observe(2, 1, 0.0, 25.0, 30.0, 1, 1);
+        assert_eq!(m.request_draft_k(7), 2);
+        for _ in 0..4 { m.observe(2, 1, 0.0, 25.0, 30.0, 1, 1); }
+        assert_eq!(m.request_draft_k(7), 7);
+        m.observe(3, 1, 0.0, 27.0, 30.0, 2, 2);
+        assert_eq!(m.request_draft_k(7), 1);
+    }
+
+    #[test]
+    fn truncated_depth_does_not_ramp_requested_width() {
+        let mut m = DepthModel::from_env();
+        for _ in 0..4 { m.observe(2, 1, 0.0, 25.0, 30.0, 1, 1); }
+        assert_eq!(m.request_draft_k(7), 4);
+        // Requested 4, controller kept 1 and it matched: drop back to narrow.
+        m.observe(2, 1, 0.0, 25.0, 30.0, 1, 4);
+        assert_eq!(m.request_draft_k(7), 1);
+        // Two accepted narrow rounds reopen width 2; full-width acceptances then ramp to 4.
+        m.observe(2, 1, 0.0, 25.0, 30.0, 1, 1);
+        assert_eq!(m.request_draft_k(7), 1);
+        m.observe(2, 1, 0.0, 25.0, 30.0, 1, 1);
+        assert_eq!(m.request_draft_k(7), 2);
+        m.observe(3, 2, 0.0, 40.0, 45.0, 2, 2);
+        assert_eq!(m.request_draft_k(7), 2);
+        m.observe(3, 2, 0.0, 40.0, 45.0, 2, 2);
+        assert_eq!(m.request_draft_k(7), 4);
+    }
+
+    #[test]
+    fn verify_cost_anchors_unseen_rows_to_nearest_observation() {
+        let mut m = DepthModel::from_env();
+        m.observe(2, 0, 0.0, 25.0, 30.0, 1, 1);
+        let c2 = m.verify_cost_ms(2, 0);
+        let c3 = m.verify_cost_ms(3, 0);
+        assert!((c2 - 25.0).abs() < 0.01, "c2={c2}");
+        assert!(c3 > c2 && c3 - c2 < 15.0, "c2={c2} c3={c3}");
     }
 }
