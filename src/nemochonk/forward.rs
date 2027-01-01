@@ -1050,11 +1050,17 @@ fn import_spilled_experts(
         if let Some(be) = dev.parts.first().map(|p| &p.be)
             && be.name() == "vulkan"
         {
-            let free = match be.mem_info() {
+            let mut free = match be.mem_info() {
                 Ok((free, _)) => free,
                 Err(_) if grow => { stopped = Some("Vulkan budget unavailable".into()); break; }
                 Err(_) => usize::MAX,
             };
+            // On Aurora drm_aurora, EXT_external_memory_host imports are capped independently by
+            // `client_unreclaimable_limit` / `unreclaimable_limit` (31.32 GiB on 64 GiB M1 Max),
+            // which Vulkan's unified heap budget alone does not reveal.
+            if let Some(gm) = crate::vulkan::aurora_gpu_memory() {
+                free = free.min(gm.unreclaimable_free() as usize);
+            }
             let needed = if grow { layer_mapped.saturating_add(memory::MIB * 1024) } else { layer_mapped };
             if needed > free {
                 crate::detail!("nemochonk: skipping zero-copy layer {il}, needs {} MiB, Vulkan has {} MiB free", needed >> 20, free >> 20);

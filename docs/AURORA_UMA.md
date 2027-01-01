@@ -128,3 +128,55 @@ with short prompts. Full-context throughput and coverage remain unverified.
 The [matched launcher comparison](../AUDIT.md#open-m1-max-prose-throughput-regression)
 found a throughput regression even with adaptive mapping disabled. Keep the
 profile experimental until the historical 25-layer baseline is reproducible.
+
+## Full-stack symbiosis findings (Borealis + `drm_aurora` + Linux MM)
+
+Measured and source-verified on G13C C0 (`7.4.0-aurora29`, Borealis `git-2529224ca8`,
+plus cloned `aurora-silicon/mesa` and `aurora-silicon/linux` HEADs). Reproduce with
+`bash tools/aurora-symbiosis-bench.sh`.
+
+### Dual-ledger limits (`drm_aurora`)
+
+`high_memory=1` raises `client_limit` to 60.19 GiB and `limit` to 60.68 GiB, while
+the two sub-ledgers in `drivers/gpu/drm/aurora/gem.rs` stay capped independently at
+31.32 GiB (`ram / 2`):
+
+- Regular Vulkan allocations (types 0, 1, 2) charge `private_held` (`held_limit`).
+- `VK_EXT_external_memory_host` imports (both anonymous RW and `MAP_SHARED PROT_READ`
+  with `hk_host_memory_read_only=true`) charge `user_unreclaimable`
+  (`client_unreclaimable_limit`).
+
+Strata now parses `/sys/class/drm/card0/device/gpu_memory` via `AuroraGpuMem` in
+`src/vulkan/mod.rs` and caps read-only import admission in `src/nemochonk/forward.rs`
+against `unreclaimable_free()`.
+
+### 48 MiB SLC cliff vs DRAM streaming
+
+| Working set | Memory type | Operation | GPU-ts GB/s | Wall GB/s |
+| --- | --- | --- | ---: | ---: |
+| 32 MiB (in SLC) | Type 0 | `READ4x` / `XOR4x` | 352.7 / 342.5 | 281.9 / 296.5 |
+| 32 MiB (in SLC) | Type 2 (cached) | `READ4x` / `XOR4x` | **355.8** / 336.4 | **306.5** / 287.4 |
+| 256 MiB (DRAM) | Type 0 | `READ4x` / `XOR4x` | 246.7 / 235.7 | 217.9 / 209.7 |
+| 256 MiB (DRAM) | Type 2 (cached) | `READ4x` / `XOR4x` | 245.3 / 236.4 | 199.4 / 210.6 |
+
+Copy wall bandwidth (256 MiB) measured identically across `Q0 EXCLUSIVE` (223.6 GB/s),
+`Q0 CONCURRENT` (223.0 GB/s), and `Q2 TRANSFER` (223.6 GB/s).
+`tools/aurora-tile-bench.sh` measured **254.0 µs** with `DONT_CARE` vs **307.8 µs**
+with `STORE` (-17.5%) on an unused 1080p RGBA8 color attachment.
+
+### Submit latency & CPU placement
+
+Using a real 1-word compute write (preventing empty-dispatch elision):
+
+- E-cores (`0-1`): **99.8–112.6 µs** median (1-in-flight)
+- P-cores (`2-9`): **74.1–79.1 µs** median (1-in-flight)
+- P-cores + `MESA_VK_ENABLE_SUBMIT_THREAD=1`: **95.4–95.7 µs** median (p90 **189.6 µs**) — avoid for 1-in-flight decode
+- 16-in-flight floor: **54–60 µs / submit** (dominated by kernel ioctl / firmware / completion workqueue)
+
+### Deliverables added
+
+- `tools/aurora-symbiosis-bench.sh` — reproducible SLC/DRAM, copy, `ZERO_ALLOC`, and submit-latency suite.
+- `tools/aurora-drirc-borealis.conf` (installed to `~/.drirc`) — sets `hk_host_memory_read_only=true` for `rustingstrata`.
+- `tools/aurora-sysctl-uma.conf` — ready-to-install sysctl tuning (`vm.page-cluster=0` fixes 128 KiB swap-in read-ahead on 16 KiB pages + zram, dirty writeback bounds, `watermark_scale_factor=30`).
+- `tools/patches/mesa-borealis-zram-budget.patch` — excludes in-RAM `/dev/zram*` swap from Borealis `hk_get_free_memory()` swap credit (applied cleanly against `aurora-silicon/mesa` HEAD and unit-tested).
+- `tools/patches/drm-aurora-g13-symbiosis.md` — source-backed notes on `gem.rs` dual-ledger caps, `fw/boot.rs:340` Tier-3 G13 `agx_stats` gating, completion workqueue affinity, and MGLRU.

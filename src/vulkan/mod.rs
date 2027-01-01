@@ -488,6 +488,68 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
     (b, g)
 }
 
+/// Snapshot of `/sys/class/drm/card0/device/gpu_memory` exposed by `drm_aurora`.
+/// On Apple Silicon unified memory, `private_held` (regular Vulkan `DEVICE`/`HOST` buffers) and
+/// `user_unreclaimable` (`VK_EXT_external_memory_host` imports) are capped *independently* at
+/// `held_limit` and `client_unreclaimable_limit` (31.32 GiB each on 64 GiB M1 Max), while their
+/// sum shares `client_limit` (60.19 GiB with `high_memory=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuroraGpuMem {
+    pub limit: u64,
+    pub client_limit: u64,
+    pub held_limit: u64,
+    pub unreclaimable_limit: u64,
+    pub client_unreclaimable_limit: u64,
+    pub user_committed: u64,
+    pub user_unreclaimable: u64,
+    pub private_held: u64,
+}
+
+impl AuroraGpuMem {
+    pub fn commit_free(&self) -> u64 {
+        let global = self.limit.saturating_sub(self.user_committed);
+        if self.client_limit == 0 { global } else { self.client_limit.saturating_sub(self.user_committed).min(global) }
+    }
+    pub fn held_free(&self) -> u64 {
+        if self.held_limit == 0 { self.commit_free() }
+        else { self.held_limit.saturating_sub(self.private_held).min(self.commit_free()) }
+    }
+    pub fn unreclaimable_free(&self) -> u64 {
+        let global = if self.unreclaimable_limit == 0 { u64::MAX }
+            else { self.unreclaimable_limit.saturating_sub(self.user_unreclaimable) };
+        let client = if self.client_unreclaimable_limit == 0 { u64::MAX }
+            else { self.client_unreclaimable_limit.saturating_sub(self.user_unreclaimable) };
+        global.min(client).min(self.commit_free())
+    }
+}
+
+pub fn parse_aurora_gpu_memory(text: &str) -> Option<AuroraGpuMem> {
+    let mut m = AuroraGpuMem::default();
+    let mut seen = 0u32;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+        let Ok(n) = v.parse::<u64>() else { continue };
+        match k {
+            "limit" => { m.limit = n; seen += 1; }
+            "client_limit" => { m.client_limit = n; seen += 1; }
+            "held_limit" => { m.held_limit = n; seen += 1; }
+            "unreclaimable_limit" => { m.unreclaimable_limit = n; seen += 1; }
+            "client_unreclaimable_limit" => { m.client_unreclaimable_limit = n; seen += 1; }
+            "user_committed" => { m.user_committed = n; seen += 1; }
+            "user_unreclaimable" => { m.user_unreclaimable = n; seen += 1; }
+            "private_held" => { m.private_held = n; seen += 1; }
+            _ => {}
+        }
+    }
+    (seen >= 4 && m.limit > 0).then_some(m)
+}
+
+pub fn aurora_gpu_memory() -> Option<AuroraGpuMem> {
+    let text = std::fs::read_to_string("/sys/class/drm/card0/device/gpu_memory").ok()?;
+    parse_aurora_gpu_memory(&text)
+}
+
 // Vulkan-Headers 1.3.281 in ash 0.38 predates VK_EXT_zero_initialize_device_memory.
 // Replace this local ABI definition with ash's binding when upgrading.
 #[repr(C)]
@@ -1142,13 +1204,14 @@ impl Vk {
             && limits.max_compute_work_group_size[0] >= 1024 && smem_limit >= nemo_select_wide_smem;
         let nemo_score_tile = tune_flag("STRATA_VK_NEMO_SCORE_TILE", dev_props.vendor_id == 0x106b);
         let inner = Inner { single_top1, keep_tables, zero_alloc, direct_readback, nemo_score_tile, nemo_wide, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, apple, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
-        let staging = inner.buffer(STAGING, HOST, false)?;
+        let (sb, sm, _) = inner.buffer(STAGING, HOST, false)?;
+        let staging = (sb, sm);
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
         st.staging = staging;
         st.map = map? as usize;
         // In mailbox memory: the GPU must see the host's give-up word (err[2]) at once, as it sees the worker's answers.
-        let (b, m) = inner.buffer(12, if inner.amd_coherent { BAR_AMD } else { BAR }, false)?;
+        let (b, m, _) = inner.buffer(12, if inner.amd_coherent { BAR_AMD } else { BAR }, false)?;
         let p = unsafe { inner.dev.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
         unsafe { (p as *mut [u32; 3]).write_volatile([0, 0, 0]) };
         st.err = (b, m, p as usize, unsafe { inner.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) });
@@ -1363,8 +1426,8 @@ impl Inner {
     }
 
     /// A buffer usable by kernels (device address) and copies, of at least `bytes`, in the first memory of `wants`
-    /// (`DEVICE`, `HOST` or `BAR`) there is.
-    fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], keep: bool) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
+    /// (`DEVICE`, `HOST` or `BAR`) there is. Returns `(buffer, memory, memory_type_index)`.
+    fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], keep: bool) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory, u32)> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | vk::BufferUsageFlags::INDIRECT_BUFFER
@@ -1383,12 +1446,15 @@ impl Inner {
             wants.to_vec()
         };
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        if self.zero_alloc && wants == DEVICE { flags.flags |= ZERO_ALLOC; }
+        // Borealis sets AGX_BO_ZERO_ON_REUSE for both fresh and cached BOs across all memory types
+        // when VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT is passed, avoiding CPU memset/SLC churn.
+        let zero_eligible = self.zero_alloc && (wants == DEVICE || wants == HOST || wants == &HOST[..1]);
+        if zero_eligible { flags.flags |= ZERO_ALLOC; }
         // On UMA several preference masks can select the same failed type.
         let mut remaining = req.memory_type_bits;
         let mut last_err = anyhow::anyhow!("no matching memory type for {bytes} bytes");
         let mut mem_ok = None;
-        'outer: for want in candidates {
+        'outer: for (cand_idx, &want) in candidates.iter().enumerate() {
             for i in 0..self.mem.memory_type_count {
                 if remaining & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want) {
                     remaining &= !(1 << i);
@@ -1396,18 +1462,31 @@ impl Inner {
                     let mut info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(i).push_next(&mut flags);
                     if keep { info = info.push_next(&mut priority); }
                     match unsafe { self.dev.allocate_memory(&info, None) } {
-                        Ok(m) => { mem_ok = Some(m); break 'outer; }
-                        Err(e) => last_err = anyhow::Error::from(e).context(format!("allocate {bytes} bytes")),
+                        Ok(m) => {
+                            if cand_idx > 0 {
+                                crate::detail!("vulkan: {} bytes fell back to memory type {i} (flags {:?}, cand {cand_idx})",
+                                    bytes, self.mem.memory_types[i as usize].property_flags);
+                            }
+                            mem_ok = Some((m, i));
+                            break 'outer;
+                        }
+                        Err(e) => {
+                            crate::detail!("vulkan: allocate {} bytes on type {i} failed: {e:?}", bytes);
+                            last_err = anyhow::Error::from(e).context(format!("allocate {bytes} bytes"));
+                        }
                     }
                 }
             }
         }
-        let mem = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(last_err); } };
+        let (mem, mem_type) = match mem_ok {
+            Some(m) => m,
+            None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(last_err); }
+        };
         if let Err(e) = unsafe { self.dev.bind_buffer_memory(buf, mem, 0) } {
             unsafe { self.dev.destroy_buffer(buf, None); self.dev.free_memory(mem, None); }
             return Err(e.into());
         }
-        Ok((buf, mem))
+        Ok((buf, mem, mem_type))
     }
 
     /// Where ops record: the graph being recorded, else the open command buffer.
@@ -1909,8 +1988,13 @@ impl Vk {
     }
 
     fn buf_with_priority(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], keep: bool) -> anyhow::Result<(Buf, *mut u8)> {
-        let (buf, mem) = self.0.buffer(bytes, wants, keep)?;
+        Ok(self.buf_typed(bytes, wants, keep).map(|(b, p, _)| (b, p))?)
+    }
+
+    fn buf_typed(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], keep: bool) -> anyhow::Result<(Buf, *mut u8, u32)> {
+        let (buf, mem, mem_type) = self.0.buffer(bytes, wants, keep)?;
         let host = wants != DEVICE;
+        let zero_done = self.0.zero_alloc && (wants == DEVICE || wants == HOST || wants == &HOST[..1]);
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
         let mut owner = Mem { vk: self.0.clone(), buf, mem, addr, mapped: false, device_bytes: if host { 0 } else { bytes } };
         let mut st = self.0.st();
@@ -1919,8 +2003,10 @@ impl Vk {
         if host {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
             owner.mapped = true;
-            unsafe { ptr.write_bytes(0, bytes) };
-        } else if !self.0.zero_alloc {
+            if !zero_done {
+                unsafe { ptr.write_bytes(0, bytes) };
+            }
+        } else if !zero_done {
             // Outside any graph being recorded: zeroing is done once, now.
             let cb = self.0.open_cb(&mut st)?;
             fill_zero(&self.0.dev, cb, buf, 0, buffer_size(bytes));
@@ -1928,7 +2014,7 @@ impl Vk {
             if st.force_sync { self.0.flush(&mut st)?; }
         }
         drop(st);
-        Ok((Buf::new(addr, bytes, owner), ptr))
+        Ok((Buf::new(addr, bytes, owner), ptr, mem_type))
     }
 }
 
@@ -2675,7 +2761,18 @@ impl Backend for Vk {
     /// here (`attn_host` keeps the default): decode runs the usual GPU kernels on the host-backed buffers, which
     /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
-    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
+        let (buf, ptr, mt) = self.buf_typed(bytes, HOST, false)?;
+        let flags = self.0.mem.memory_types[mt as usize].property_flags;
+        // Register coherent cached host allocations for direct UMA dtoh/htod without staging bounce.
+        // Never register uncached coherent types (0.231 GB/s CPU read cliff on M1 Max).
+        if self.0.direct_readback && !ptr.is_null()
+            && flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED)
+        {
+            self.0.st().readbacks.insert(buf.addr(), ptr as usize);
+        }
+        Ok(buf)
+    }
     fn alloc_readback(&self, bytes: usize) -> Option<Buf> {
         if !self.0.direct_readback || bytes == 0 { return None; }
         // Never fall back to uncached coherent memory for CPU reads.
@@ -2743,6 +2840,17 @@ impl Backend for Vk {
         // Larger copies fill `staging` front to back and wait only when it is full, so a run of uploads (experts
         // streamed in prefill) overlaps each copy on the GPU with the host filling the next.
         ensure!(st.rec.is_none(), "a host copy while recording a graph");
+        if !src.is_empty() && !st.beside && !st.readbacks.is_empty() {
+            let addr = dst.addr() + off as u64;
+            let (_, offset) = st.find(addr, src.len())?;
+            if let Some(&base) = st.readbacks.get(&(addr - offset)) {
+                // Direct UMA write into coherent cached memory: flush any queued GPU work first so it
+                // cannot race the CPU memcpy, avoiding the 64 MiB staging ring and extra SLC eviction.
+                self.0.flush(&mut st)?;
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), (base as *mut u8).add(offset as usize), src.len()) };
+                return Ok(());
+            }
+        }
         if st.beside {
             for (i, c) in src.chunks(STAGING).enumerate() {
                 if st.staged + c.len() > STAGING {
@@ -5315,6 +5423,25 @@ fn vulkan_copy_beside_and_independent_round_trip() {
 }
 
 #[test]
+fn aurora_gpu_memory_dual_ledger_parsing() {
+    let sample = "\
+limit 65157448704
+client_limit 64631985408
+held_limit 33629650944
+unreclaimable_limit 45063732264
+client_unreclaimable_limit 33629650944
+user_committed 20000000000
+user_unreclaimable 12000000000
+private_held 8000000000
+";
+    let m = parse_aurora_gpu_memory(sample).unwrap();
+    assert_eq!(m.commit_free(), 64631985408 - 20000000000);
+    assert_eq!(m.held_free(), 33629650944 - 8000000000);
+    assert_eq!(m.unreclaimable_free(), 33629650944 - 12000000000);
+    assert!(parse_aurora_gpu_memory("unrelated 1\n").is_none());
+}
+
+#[test]
 fn uma_zero_after_dirty_reuse() {
     let Ok(gpu) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
     eprintln!("zero allocation feature: {}", gpu.0.zero_alloc);
@@ -5326,6 +5453,11 @@ fn uma_zero_after_dirty_reuse() {
             assert!(b.get::<u32>(&buf, 0, n).unwrap().iter().all(|&x| x == 0));
             b.put(&dirty, &buf, 0).unwrap();
             assert_eq!(b.get::<u32>(&buf, 0, n).unwrap(), dirty);
+            // Also verify HOST_CACHED ZERO_ALLOC reuse and direct UMA htod/dtoh round-trip.
+            let hbuf = b.alloc_host(n * 4).unwrap();
+            assert!(b.get::<u32>(&hbuf, 0, n).unwrap().iter().all(|&x| x == 0));
+            b.put(&dirty, &hbuf, 0).unwrap();
+            assert_eq!(b.get::<u32>(&hbuf, 0, n).unwrap(), dirty);
         }
     }
 }

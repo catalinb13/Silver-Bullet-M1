@@ -1,0 +1,66 @@
+diff --git a/src/aurora/vulkan/hk_memory_budget.c b/src/aurora/vulkan/hk_memory_budget.c
+index bb5999f..cf549aa 100644
+--- a/src/aurora/vulkan/hk_memory_budget.c
++++ b/src/aurora/vulkan/hk_memory_budget.c
+@@ -412,6 +412,47 @@ hk_get_total_swap_memory(uint64_t *swap_total)
+ #endif
+ }
+ 
++#ifdef __linux__
++/* Exclude in-RAM zram devices from swap headroom credited toward GPU memory:
++ * zram shares the same physical LPDDR pool and incompressible GPU assets/weights
++ * compress poorly. Returns false if proc_swaps cannot be parsed. */
++static bool
++hk_disk_swap_free_bytes(const char *proc_swaps, uint64_t *swap_free_out)
++{
++   FILE *file = fopen(proc_swaps, "re");
++   if (!file)
++      return false;
++
++   char *line = NULL;
++   size_t capacity = 0;
++   bool first = true;
++   uint64_t disk_free = 0;
++   while (getline(&line, &capacity, file) >= 0) {
++      if (first) {
++         first = false;
++         continue;
++      }
++      char name[PATH_MAX];
++      char type[64];
++      unsigned long long size_kb = 0, used_kb = 0;
++      if (sscanf(line, "%4095s %63s %llu %llu", name, type, &size_kb, &used_kb) != 4)
++         continue;
++      if (!strncmp(name, "/dev/zram", 9))
++         continue;
++      if (size_kb > used_kb) {
++         const uint64_t free_kb = (uint64_t)(size_kb - used_kb);
++         const uint64_t free_b =
++            free_kb > UINT64_MAX / UINT64_C(1024) ? UINT64_MAX : free_kb * UINT64_C(1024);
++         disk_free = disk_free > UINT64_MAX - free_b ? UINT64_MAX : disk_free + free_b;
++      }
++   }
++   free(line);
++   fclose(file);
++   *swap_free_out = disk_free;
++   return true;
++}
++#endif
++
+ bool
+ hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free)
+ {
+@@ -425,7 +466,12 @@ hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free)
+ 
+    /* Linux exports these same counters as MemFree and SwapFree in meminfo. */
+    *free_ram = sysinfo_bytes(info.freeram, info.mem_unit);
+-   *swap_free = sysinfo_bytes(info.freeswap, info.mem_unit);
++   const uint64_t total_swap_free = sysinfo_bytes(info.freeswap, info.mem_unit);
++   uint64_t disk_swap_free = 0;
++   if (total_swap_free > 0 && hk_disk_swap_free_bytes("/proc/swaps", &disk_swap_free))
++      *swap_free = MIN2(total_swap_free, disk_swap_free);
++   else
++      *swap_free = total_swap_free;
+    return true;
+ #else
+    return false;
