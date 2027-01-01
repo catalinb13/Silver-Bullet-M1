@@ -391,3 +391,25 @@ overshoot tolerance):
   full comparison table including `23p/4608m`, `23p/6144m`, `22p/7680m`,
   `23p/9216m` (RO-first), and `23p/10240m`. Keep `m1-adaptive` opt-in until
   validated on sustained full-context prompts.
+
+### Filled-context validation under desktop load (2027-01-01, `7.4.0-aurora29` + `agx_vote_hold`)
+
+Measured with `~6.7 GiB` desktop RAM in use (`57.4 GiB` `MemAvailable` before
+launch, `1.14 GiB` zram swap used, `psi=0.00/0.00`, `180k` ctx configured,
+DFlash `q4/B4`, non-repetitive code+prose prompts):
+
+| Profile (effective split) | `ram_avail` (ready → 32k → 2nd 32k) | `unrec` | `swap` Δ | `psi` after 32k | Short prose | `16k` (pp / tg) | `32k` (pp / tg) | 2nd `32k` (pp / tg) |
+| --- | --- | ---: | ---: | --- | ---: | --- | --- | --- |
+| `m1-prose` (`24/0/4`, capped from `26/0/2`) | 9.87 → 9.41 → 8.87 GiB | 683 MiB | 0 MiB | 0.00 / 0.00 | 38.25 | 378.3 / 33.70 | 386.2 / 32.23 | 383.4 / 29.42 |
+| `m1-adaptive` (`25/2/1`, capped from `28/15360`) | 5.97 → 5.12 → 4.50 GiB | 3,491 MiB | +1 MiB | 0.00 / 0.00 | 41.07 | 387.2 / 37.55 | 400.4 / 38.14 | 398.6 / 34.60 |
+
+Both profiles stayed completely stable across `~84k` cold prefilled tokens with
+zero PSI stalls, essentially zero swap growth, and identical greedy digests for
+`warmup`, `short_prose`, `ctx_16k`, and `ctx_32k`. `m1-adaptive` safely rolled
+back layer 37 after pinning pushed `MemAvailable` from `8,286 → 6,382 MiB`
+(drop `1,904 MiB` > `1.25×` of `1,404 MiB`), keeping desktop headroom intact.
+Both `2nd 32k` requests ran cold (`cache_n: 0`), confirming two full 33.9k
+prefills back-to-back. Note: under `~6.7 GiB` desktop load, `m1-prose` drops
+below 40 tok/s at 16k–32k (`32.2–33.7 tok/s`), while `m1-adaptive` stays
+`+11% to +18%` faster (`37.6–38.1 tok/s`, `400.4 tok/s` prefill) at `4.5–6.0 GiB`
+free RAM.
