@@ -303,12 +303,41 @@ would not admit it. Memory PSI some avg10 at readiness differed substantially
 pair of runs. The 49% short-context gain in the direct benchmark compares
 against 20 covered layers and cannot establish a gain over the 25-layer preset.
 
-### Next session
+### Bisect result (2027-01-01, same `7.4.0-aurora29` / Borealis `2529224ca8` / `schedutil`)
 
-Build release binaries with Forge for `fe927c21` (historical baseline),
-`77210471` (Vulkan changes) and this revision. Run the standard command
-above on each under the same kernel, Mesa, power profile and model. Verify
-the binary path, 23 + 2 coverage, memory pressure, draft acceptance and
-greedy response hashes. If the drop starts at `77210471`, isolate readback
-and top-1 changes separately. If the historical binary is also slow, check
-the driver stack, clocks and memory pressure before changing the mapping policy.
+Rebuilt `fe927c21` in a detached worktree with Forge and ran the identical
+`NEMO_SWAP_POLICY=required python3 -B tools/nemo_speed.py --prose --profile m1-prose`
+command serially across `fe927c21`, `4d0091d` (defaults ON), and `4d0091d`
+(with `STRATA_VK_DIRECT_READBACK=0 STRATA_VK_SINGLE_TOP1=0 STRATA_VK_ZERO_ALLOC=0`).
+All three produced identical greedy digests (`d2f262293a268528`,
+`2919965bf11d599f`, `b209814c33513385`) and 25/28 coverage (23 + 2 + 3).
+
+| Binary | Flags | Pooled greedy tok/s | Slowest essay | Sampled tok/s | `psi_some` | `idle_reclaimed` Δ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `fe927c21` (historical on `aurora27` / Mesa `6e98bc6c87`) | stock | **43.74** | 40.87 | 43.80 | — | — |
+| `fe927c21` (rebuilt on `aurora29` / Mesa `2529224ca8`) | stock | **32.88** | 30.54 | 33.26 | 7.87% | +35.8 GiB |
+| `4d0091d` (on `aurora29` / Mesa `2529224ca8`) | ON | **32.34** | 30.60 | 34.61 | 8.18% | +21.4 GiB |
+| `4d0091d` (on `aurora29` / Mesa `2529224ca8`) | OFF | **33.90** | 32.57 | 33.22 | 2.81% | +8.4 GiB |
+
+**Conclusion:** There is **no regression in `rusting-strata`** (`77210471`,
+`ec2cc442`, or `4d0091d`). The entire ~25% drop (`43.74 → 32.88 tok/s`)
+reproduces identically on the historical `fe927c21` binary.
+
+- **Mesa `6e98bc6c8765...2529224ca8`:** only 4 files changed (a defensive
+  fallback in `agx_emit_extract()` plus 3 regression tests) — not the cause.
+- **Linux `ec75a78...9a13b0f009c1` (`7.4.0-aurora27` → `7.4.0-aurora29`):**
+  contains major `drivers/gpu/drm/aurora/` changes including:
+  - `3e61f66083` (`do not take sleeping locks in the mailbox's hard interrupt`)
+  - `1a76c87c60` (`eliminate ClpcBusyShare 1 ms wakeup storm and stale SKSM lift deadlines`)
+  - `6207701676` (`prevent render handover starvation on Tier 3 and Classic GPUs`)
+  - `d0d3ba65cb` (`restore idle buffers after a reclaim that freed nothing`)
+  - `d235ae012b` (`arm the backlog when its previous fence just signalled`)
+- Note: `private_held` reached **42.68 GiB** (`45,828,603,904` bytes) in
+  `aurora_ready` despite `held_limit` printing 31.32 GiB; `held_limit` does
+  not hard-refuse `private_held` allocations.
+- **Next step:** Reboot once into the still-installed `7.4.0-aurora27.1` kernel
+  and re-run the same command to confirm the exact delta between `aurora27` and
+  `aurora29` (and test `drm_aurora.high_memory=0` vs `1` on `aurora29`). Also
+  note the ~1.5 tok/s spread between `4d0091d` ON (32.34, `psi_some=8.18%`) and
+  OFF (33.90, `psi_some=2.81%`) tracks memory PSI / `idle_reclaimed` Δ and
+  should be re-checked on clean, zero-PSI runs.

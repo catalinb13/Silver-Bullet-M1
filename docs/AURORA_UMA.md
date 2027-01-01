@@ -141,10 +141,12 @@ plus cloned `aurora-silicon/mesa` and `aurora-silicon/linux` HEADs). Reproduce w
 the two sub-ledgers in `drivers/gpu/drm/aurora/gem.rs` stay capped independently at
 31.32 GiB (`ram / 2`):
 
-- Regular Vulkan allocations (types 0, 1, 2) charge `private_held` (`held_limit`).
+- Regular Vulkan allocations (types 0, 1, 2) increment `private_held` (note: live
+  NemoChonk runs reached `private_held` = 42.68 GiB even with `held_limit` printed
+  at 31.32 GiB, so `held_limit` does not hard-cap `private_held` in `aurora29`).
 - `VK_EXT_external_memory_host` imports (both anonymous RW and `MAP_SHARED PROT_READ`
   with `hk_host_memory_read_only=true`) charge `user_unreclaimable`
-  (`client_unreclaimable_limit`).
+  (`client_unreclaimable_limit` = 31.32 GiB).
 
 Strata now parses `/sys/class/drm/card0/device/gpu_memory` via `AuroraGpuMem` in
 `src/vulkan/mod.rs` and caps read-only import admission in `src/nemochonk/forward.rs`

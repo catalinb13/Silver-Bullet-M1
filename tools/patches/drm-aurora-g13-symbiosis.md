@@ -14,7 +14,7 @@ writeln!(w, "client_unreclaimable_limit {}", self.client_limit)?;
 
 - **Impact on M1 Max (62.64 GiB RAM, `high_memory=1`):**
   - `limit` = 60.68 GiB, `client_limit` = 60.19 GiB.
-  - `private_held` (normal Vulkan `type 0/1/2` allocations) is capped independently at `held_limit` = **31.32 GiB** (`ram / 2`).
+  - `private_held` (normal Vulkan `type 0/1/2` allocations) increments `private_held` (`held_limit` prints `ram / 2` = 31.32 GiB, though live `aurora29` runs reached **42.68 GiB** `private_held` without refusal — `client_limit` is the binding aggregate cap).
   - `user_unreclaimable` (`VK_EXT_external_memory_host` imports) is capped independently at `client_unreclaimable_limit` = **31.32 GiB** (`ram / 2`).
 - **Already improved upstream since `aurora29`:**
   - `gem.rs:380-390`: `swap_credit()` now subtracts `user_pinned` (`GEM_USERPTR` pages that stay on anon LRUs despite being pinned!) from `evictable_anon`.
