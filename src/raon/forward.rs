@@ -1,8 +1,8 @@
 //! KRAFTON Raon-1 mini forward pass: 4-stream Raon-mHC, 18 RDA (Raon Delta Attention) layers, 7 gated NoPE MLA
 //! layers, SiTU-GLU dense/MoE FFN + shared expert, and reasoning effort steering.
-//! Matvecs and routed experts reuse `crate::deepseek::mat` (CPU AVX2/AVX-512 + CUDA/Vulkan/HIP GPU).
+//! Matvecs and routed experts reuse `crate::mat` (CPU AVX2/AVX-512 + CUDA/Vulkan/HIP GPU).
 use super::RaonConfig;
-use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_cpu_shared, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_experts_split, vec_f32};
+use crate::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_cpu_shared, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_experts_split, vec_f32};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::quant::GgmlType;

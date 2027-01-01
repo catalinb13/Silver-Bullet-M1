@@ -6,7 +6,7 @@
 //! matvecs per expert and as two fused passes, and the prefill step (every expert of a chunk on its tokens).
 //! Set STRATA_AVX512=1 to time the AVX-512 kernels of a binary built with them.
 //! Set STRATA_BENCH_GAP_US=300 to idle 300 us before each timed run (the GPU part of a layer) and print the mean.
-use rusting_strata::deepseek::mat::{Mat, matvec_many_cpu, matvec_many_cpu_shared, matvec_rows};
+use rusting_strata::mat::{Mat, matvec_many_cpu, matvec_many_cpu_shared, matvec_rows};
 use rusting_strata::quant::GgmlType;
 use std::time::Instant;
 

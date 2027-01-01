@@ -2,7 +2,7 @@
 //! expert tensors with their file spans; the chunk path asks for staged experts here before the GPU staging copies so
 //! reads bypass the mapped-file page cache and share a bounded slab pool.
 
-use crate::deepseek::mat::Mat;
+use crate::mat::Mat;
 use crate::expert_stream::{Request, Slab, Stats, StreamCache, StreamSources};
 use anyhow::Result;
 use std::fs::File;

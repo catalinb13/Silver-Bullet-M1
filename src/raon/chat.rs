@@ -348,14 +348,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         });
         let calls = if tools { parse_calls(&hold.text) } else { None };
         let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
-        let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
-            let c: Vec<_> = calls.iter().enumerate().map(|(k, (f, a))| {
-                let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a}});
-                if stream { c["index"] = k.into(); }
-                c
-            }).collect();
-            if stream { json!({"tool_calls": c}) } else { json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c}) }
-        };
+        let calls_json = crate::serve::tool_calls_json;
         let drafts = crate::serve::draft_delta(crate::serve::draft_kind(crate::serve::DraftModel::None, true), (0, 0), drafts);
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts };
         let timings = d.timings(t);

@@ -3,7 +3,7 @@
 //! of prompt tokens layer by layer, so a routed expert is read once for all the tokens that picked it.
 //! ponytail: attention scores and the indexer run on the CPU; a GPU kernel is the next step for prompt speed.
 use super::{KolibriConfig, N_RECENT, N_SINK};
-use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, swiglu_chunk, vec_f32};
+use crate::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, swiglu_chunk, vec_f32};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::hy4::forward::{host_mat, run_experts, sigmoid, silu};
@@ -216,17 +216,7 @@ impl<'a> KolibriModel<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
+        crate::ops::trace_vec("STRATA_DS_DUMP", self.trace, name, il, v);
     }
 
     /// Attention output (before its norm) of the consecutive positions from `p0`. `pools` holds each position's key
@@ -314,7 +304,7 @@ impl<'a> KolibriModel<'a> {
         };
         if gpu && sels.iter().all(|s| s.is_none()) {
             let from = if swa { (p0 + 1).saturating_sub(cfg.n_swa).max(first) } else { 0 };
-            if let Some(att) = crate::deepseek::mat::attn_rows(&q, &rows(ks, from), &rows(vs, from), p0 - from, nt, nh, nkv, hd, if swa { cfg.n_swa } else { 0 }) {
+            if let Some(att) = crate::mat::attn_rows(&q, &rows(ks, from), &rows(vs, from), p0 - from, nt, nh, nkv, hd, if swa { cfg.n_swa } else { 0 }) {
                 return matvec_rows(&l.out, &att.chunks_exact(nh * hd).collect::<Vec<_>>());
             }
         }
@@ -326,7 +316,7 @@ impl<'a> KolibriModel<'a> {
                 Some(s) => { row[..s.len()].copy_from_slice(s); s.len() as i32 }
                 None => { for (i, x) in row[..p0 + t + 1].iter_mut().enumerate() { *x = i as u32; } (p0 + t + 1) as i32 }
             }).collect();
-            if let Some(att) = crate::deepseek::mat::attn_sel(&q, &rows(ks, first), &rows(vs, first), &idx, &cnt, nt, nh, nkv, hd) {
+            if let Some(att) = crate::mat::attn_sel(&q, &rows(ks, first), &rows(vs, first), &idx, &cnt, nt, nh, nkv, hd) {
                 return matvec_rows(&l.out, &att.chunks_exact(nh * hd).collect::<Vec<_>>());
             }
         }
@@ -369,7 +359,7 @@ impl<'a> KolibriModel<'a> {
             Ffn::Moe { gate_inp, bias, gexps, uexps, dexps, gate_sh, up_sh, down_sh } => {
                 let ne = cfg.n_expert;
                 // The shared expert rides with the routed ones on the GPU (weight 1); a tensor dump keeps it apart.
-                let apart = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() || crate::deepseek::mat::dev_info().is_none();
+                let apart = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() || crate::mat::dev_info().is_none();
                 let y = if apart { matvec_many(&[*gate_inp, *gate_sh, *up_sh], cur, 0) } else { matvec_many(&[*gate_inp], cur, 0) };
                 let (logits, sh) = y.split_at(ne);
                 self.tr("ffn_moe_logits", il as i32, logits);
@@ -426,7 +416,7 @@ impl<'a> KolibriModel<'a> {
             let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
-        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
+        if crate::mat::dev_info().is_none() { return (1.0, true); }
         (fixed.unwrap_or(self.cpu_share.get()).clamp(0.0, 1.0), fixed.is_some())
     }
 
@@ -611,7 +601,7 @@ impl<'a> KolibriModel<'a> {
         }
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
-            let ex = &crate::deepseek::mat::EX_LOOKUPS;
+            let ex = &crate::mat::EX_LOOKUPS;
             eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2}",
                 t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get());
         }
@@ -657,7 +647,7 @@ mod tests {
         let mut rnd = |n: usize| -> Vec<f32> { (0..n).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / (1 << 23) as f32 - 1.0 }).collect() };
         let (q, k, v) = (rnd(nt * nh * hd), rnd((base + nt) * nkv * hd), rnd((base + nt) * nkv * hd));
         let bits = |x: &[f32]| -> Vec<u16> { x.iter().map(|&x| f16::from_f32(x).to_bits()).collect() };
-        let Some(got) = crate::deepseek::mat::attn_rows(&q, &bits(&k), &bits(&v), base, nt, nh, nkv, hd, win) else { eprintln!("no GPU attention, skipping"); return };
+        let Some(got) = crate::mat::attn_rows(&q, &bits(&k), &bits(&v), base, nt, nh, nkv, hd, win) else { eprintln!("no GPU attention, skipping"); return };
         let (per, scale) = (nh / nkv, 1.0 / (hd as f32).sqrt());
         let mut worst = 0f32;
         for t in 0..nt {
@@ -689,7 +679,7 @@ mod tests {
         }
         let cnt: Vec<i32> = lens.iter().map(|&n| n as i32).collect();
         let bits = |x: &[f32]| -> Vec<u16> { x.iter().map(|&x| f16::from_f32(x).to_bits()).collect() };
-        let Some(got) = crate::deepseek::mat::attn_sel(&q, &bits(&k), &bits(&v), &idx, &cnt, nt, nh, nkv, hd) else { eprintln!("no GPU attention, skipping"); return };
+        let Some(got) = crate::mat::attn_sel(&q, &bits(&k), &bits(&v), &idx, &cnt, nt, nh, nkv, hd) else { eprintln!("no GPU attention, skipping"); return };
         let (per, scale) = (nh / nkv, 1.0 / (hd as f32).sqrt());
         let mut worst = 0f32;
         for t in 0..nt {

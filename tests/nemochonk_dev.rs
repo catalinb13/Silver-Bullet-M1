@@ -1254,7 +1254,7 @@ fn soa_vs_aos_exact_and_mxfp4_extremes() {
 #[test]
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
 fn cuda_nemo_iq_matches_host_expert_rows() {
-    use rusting_strata::{deepseek::mat::{Mat, matvec_rows}, quant::GgmlType};
+    use rusting_strata::{mat::{Mat, matvec_rows}, quant::GgmlType};
     let _guard = common::gpu_lock();
     if ["STRATA_CPU_REF", "STRATA_AVX512", "STRATA_SCALAR"].iter().any(|k| std::env::var_os(k).is_some()) {
         return eprintln!("SKIP: non-default CPU dot products");

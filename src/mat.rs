@@ -13,7 +13,7 @@ pub(crate) mod dev {
         pub(crate) static REPLAY_FUSE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         pub(crate) static REPLAY_CONV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
-    mod prefill_chain { include!("prefill_chain.rs"); }
+    mod prefill_chain { include!("deepseek/prefill_chain.rs"); }
     use super::*;
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::weights::Tensor;
@@ -488,7 +488,7 @@ pub(crate) mod dev {
     }
 
     /// DeepSeek knows the size of its layer matrices before the first upload.
-    pub(in crate::deepseek) fn init(layer_bytes: Option<&[usize]>) -> Option<&'static Mutex<Dev>> {
+    pub(crate) fn init(layer_bytes: Option<&[usize]>) -> Option<&'static Mutex<Dev>> {
         let mut on = OPEN.lock().unwrap();
         if on.is_none() {
             let d = open(layer_bytes);
@@ -677,7 +677,7 @@ pub(crate) mod dev {
         }
     }
 
-    pub(in crate::deepseek) struct Snapshot {
+    pub(crate) struct Snapshot {
         slots: Vec<(u32, usize, u64, f32)>,
         now: u64,
         lookups: u64,
@@ -685,7 +685,7 @@ pub(crate) mod dev {
 
     // A split can change the fused vs per-matrix decode path when an expert
     // moves to another card. Replay only a stable, fully allocated LRU pool.
-    pub(in crate::deepseek) fn snapshot(min_bytes: usize) -> Result<Option<Snapshot>, ()> {
+    pub(crate) fn snapshot(min_bytes: usize) -> Result<Option<Snapshot>, ()> {
         let d = get().ok_or(())?.lock().unwrap();
         if d.parts.len() < 2 { return Ok(None); }
         if d.parts.iter().any(|p| p.budget.saturating_sub(p.bytes) >= min_bytes)
@@ -696,7 +696,7 @@ pub(crate) mod dev {
 
     // Route the same IDs in the order of ungrouped prefill, using the real
     // eviction policy. Finish physical restoration before the first decode kernel.
-    pub(in crate::deepseek) fn restore_order(saved: Snapshot, layers: &[[Mat; 3]], ne: usize, order: &[Vec<usize>]) {
+    pub(crate) fn restore_order(saved: Snapshot, layers: &[[Mat; 3]], ne: usize, order: &[Vec<usize>]) {
         let start = std::time::Instant::now();
         let mut d = get().unwrap().lock().unwrap();
         if !replay_order(&mut d, saved, layers, ne, order) { return; }
@@ -774,7 +774,7 @@ pub(crate) mod dev {
 
     /// One lock for the whole layer. The indices are consumed after all lookups finish,
     /// so the usual 96-lookup eviction delay alone cannot protect a large prefill batch.
-    pub(in crate::deepseek) fn routed<'a>(tensors: [Mat<'a>; 3], ne: usize, ids: impl Iterator<Item = usize>, share: f32)
+    pub(crate) fn routed<'a>(tensors: [Mat<'a>; 3], ne: usize, ids: impl Iterator<Item = usize>, share: f32)
         -> (Vec<(usize, [Mat<'a>; 3], bool)>, usize)
     {
         let mut dev = get().map(|d| d.lock().unwrap());
@@ -2028,7 +2028,7 @@ pub(crate) mod dev {
         pub fn bytes(&self) -> usize {
             self.parts.iter().map(|p| p.bytes).sum::<usize>().saturating_sub(self.freed.load(std::sync::atomic::Ordering::Relaxed))
         }
-        pub(in crate::deepseek) fn profile_parts(&mut self, cards: &[usize]) {
+        pub(crate) fn profile_parts(&mut self, cards: &[usize]) {
             for (i, p) in self.parts.iter_mut().enumerate() {
                 eprintln!("{} device {}: weights {} MiB, attention layers {}, expert matrix hits {} uploads {}",
                     p.be.name(), p.device, p.bytes >> 20, cards.iter().filter(|&&c| c == i).count(),
@@ -3218,7 +3218,7 @@ pub(crate) mod dev {
             if xs.is_empty() { return Some(vec![]); }
             self.rows_with(m, xs, |be, b, at, n| be.get(b, at, n).ok())
         }
-        pub(in crate::deepseek) fn rows_with<R>(&self, m: &Mat, xs: &[&[f32]],
+        pub(crate) fn rows_with<R>(&self, m: &Mat, xs: &[&[f32]],
             read: impl FnOnce(&dyn Backend, &Buf, usize, usize) -> Option<R>) -> Option<R> {
             let i = m.gpu?;
             let d = if i == STAGED { 0 } else { gpu_of(i) };
@@ -5044,7 +5044,7 @@ pub(crate) mod dev {
         pub fn mla_attn_on(&mut self, d: usize, key: usize, new: usize, q: &[f32], kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize) -> Option<Vec<f32>> {
             self.mla_with(d, key, new, q, kc, sel, cnt, nh, hd, vd, |be, b, at, n| be.get(b, at, n).ok())
         }
-        pub(in crate::deepseek) fn mla_with<R>(&mut self, d: usize, key: usize, new: usize, q: &[f32],
+        pub(crate) fn mla_with<R>(&mut self, d: usize, key: usize, new: usize, q: &[f32],
             kc: &[u16], sel: Option<(&[u32], usize)>, cnt: &[i32], nh: usize, hd: usize, vd: usize,
             read: impl FnOnce(&dyn Backend, &Buf, usize, usize) -> Option<R>) -> Option<R> {
             let kaddr = self.rows_on(d, key, new, bytes_of(kc), 2 * hd)?;
@@ -5516,7 +5516,7 @@ pub(crate) mod dev {
                 free_ts: Default::default(), arena: vec![], dense: None }
         }
 
-        fn call_prefill(backend: Box<dyn Backend>) -> Option<crate::deepseek::mat::dev::NemoJob> {
+        fn call_prefill(backend: Box<dyn Backend>) -> Option<crate::mat::dev::NemoJob> {
             let data = [0u8; 64];
             let mat = |gpu: u32| Mat { data: &data, ty: GgmlType::F32, rows: 2, cols: 2, cpu: false, gpu: Some(gpu), scale: 1.0 };
             let (gate, lat, up_sh, down_sh) = (mat(0), mat(1), mat(2), mat(3));
@@ -5920,7 +5920,7 @@ pub fn dev_free() { dev::free() }
 /// `dev::set_margin`: the VRAM each device keeps free beyond the weight budget (`--vram-margin`, in bytes, in
 /// `--device` order).
 pub fn dev_set_margin(margins: &[usize]) { dev::set_margin(margins) }
-/// `dev::set_margin` from a per-device margin list (`--vram-margin`, MB), for every model on the `deepseek::mat` path.
+/// `dev::set_margin` from a per-device margin list (`--vram-margin`, MB), for every model on the `crate::mat` path.
 pub fn dev_set_margin_mb(margins: &[usize]) { dev::set_margin(&margins.iter().map(|mb| mb << 20).collect::<Vec<_>>()) }
 /// The largest per-device `--vram-margin`, for the buffers a forward allocates after the weight budget (Inkling 2's
 /// expert pool leaves that much free on GPU 0).

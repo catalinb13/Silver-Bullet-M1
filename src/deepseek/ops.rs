@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn chained_attention_rejects_bad_shapes() {
-        use crate::deepseek::mat::chain_ok;
+        use crate::mat::chain_ok;
         // nh 2, hd 8, vd 64, w 66, 4 rope dims, q_lora 16, 2 output groups of rank 4, 3 cached rows.
         let (nh, hd, vd, w) = (2, 8, 64, 66);
         let ok = |n_rot, wq_b, wo_a: &[(usize, usize)], wo_b, idx: &[u32]| chain_ok(nh, hd, w, vd, n_rot, 16, wq_b, wo_a, wo_b, 3 * w, idx);

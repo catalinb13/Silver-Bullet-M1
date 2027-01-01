@@ -5,7 +5,7 @@
 //! The prompt runs layer by layer over a chunk of tokens: one GPU GEMM per dense matrix and per routed expert.
 //! ponytail: the attention scores run on the CPU. Move them to the GPU when a long prompt waits on them.
 use super::Inkling2Config;
-use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
+use crate::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
 use crate::gpu_model::DraftGate;
@@ -669,16 +669,7 @@ impl<'a> Inkling2Model<'a> {
     }
 
     fn tr(&self, name: &str, il: usize, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
-            use std::io::Write;
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/{name}-{il}.f32")).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
+        crate::ops::trace_vec("STRATA_DS_DUMP", self.trace, name, il as i32, v);
     }
 
     /// Attention of a chunk of tokens (the first at `pos`) in `slot` with the weights of layer `ip`. `ins` are the
@@ -810,7 +801,7 @@ impl<'a> Inkling2Model<'a> {
             let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
-        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
+        if crate::mat::dev_info().is_none() { return (1.0, true); }
         // A single token (and a draft check) gives every miss to the CPU by default: staging an expert costs an
         // allocation, copies and a wait a layer run, which the balance does not see as a fixed cost. That is also the
         // placement that made the output repeatable on main: the share never moves, so a hit and a miss compute the
@@ -846,7 +837,7 @@ impl<'a> Inkling2Model<'a> {
         self.lap(4, t);
         let (share, fixed) = self.share(&self.cpu_share);
         let mut gus: Vec<Mat> = sel.iter().map(|s| l.gate_up.expert_opt_in(s.0, ne, share == 0.0, &l.gate_up, l.down.data.len())).collect();
-        if !fixed && let Some(d) = crate::deepseek::mat::dev::get() {
+        if !fixed && let Some(d) = crate::mat::dev::get() {
             // An expert runs on the GPU when both its matrices are in VRAM. The most used of the others may take the
             // slots of a less used one (`Dev::admit`): the cache follows what this text routes to.
             let mut d = d.lock().unwrap();
@@ -1539,7 +1530,7 @@ impl<'a> Inkling2Model<'a> {
     fn report(&self, pos: usize, nt: usize, t0: std::time::Instant) {
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
-            let ex = &crate::deepseek::mat::EX_LOOKUPS;
+            let ex = &crate::mat::EX_LOOKUPS;
             let parts: Vec<String> = PROF.iter().zip(&self.prof).map(|(n, c)| format!("{n} {:.1}", c.replace(0.0) * 1e3)).collect();
             eprintln!("PROF pos {pos}, {nt} tokens: {:.1} ms ({}), expert cache hit {} miss {}, expert ms cpu {:.2} copy {:.2}, chunk share {:.2}, CPU experts {} MB in {}, copied up {} of the GPU's {}, admitted {}",
                 t0.elapsed().as_secs_f64() * 1e3, parts.join(", "), ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.split_cost.get()[0] * 1e3, self.split_cost.get()[1] * 1e3, self.chunk_share.get(),

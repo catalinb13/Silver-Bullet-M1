@@ -1,7 +1,7 @@
 //! Hybrid CPU/GPU forward for DeepSeek-V4.1 (mirrors llama.cpp deepseek41.cpp).
 //! Not implemented: indexer top-k (only matters beyond 512 visible compressed rows, i.e. >1024 tokens)
 //! and the candidate-block prune (beyond 4096 rows). The window boundary (128) is unverified.
-use super::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
+use crate::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use super::ops::*;
 use super::host_prefill as host;
 use super::{AttnKind, DsConfig};
@@ -135,10 +135,10 @@ impl<'a> DsModel<'a> {
                 if let Some(size) = sizes.get_mut(il) { *size += g.bytes(tensor).len(); }
             }
         }
-        super::mat::dev::init(Some(&sizes));
+        crate::mat::dev::init(Some(&sizes));
         let mut layers = vec![];
         for (il, size) in sizes.into_iter().enumerate() {
-            super::mat::dev_pick(size);
+            crate::mat::dev_pick(size);
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}"));
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
             let hcw = |s: &str| -> Result<Hcw> { Ok(Hcw { f: m(&format!("hc_{s}_fn.weight"))?, base: v(&format!("hc_{s}_base.weight"))?, scale: v(&format!("hc_{s}_scale.weight"))? }) };
@@ -167,8 +167,8 @@ impl<'a> DsModel<'a> {
         if let Some(t) = &engram_tab { crate::weights::random_access(t.data); }
         let n = cfg.n_layer;
         let vd = cfg.head_dim.next_multiple_of(64);
-        let card: Vec<usize> = layers.iter().map(|l| match l.wq_b.gpu { Some(i) if i != super::mat::dev::STAGED => super::mat::dev::gpu_of(i), _ => 0 }).collect();
-        let on = super::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_CPU_ATTN").is_none() && vd <= 512 && cfg.n_head % 4 == 0;
+        let card: Vec<usize> = layers.iter().map(|l| match l.wq_b.gpu { Some(i) if i != crate::mat::dev::STAGED => crate::mat::dev::gpu_of(i), _ => 0 }).collect();
+        let on = crate::mat::dev_info().is_some() && std::env::var_os("STRATA_DS_CPU_ATTN").is_none() && vd <= 512 && cfg.n_head % 4 == 0;
         let gkv = (0..if on { card.iter().max().map_or(1, |c| c + 1) } else { 0 })
             .map(|_| Box::new(Gkv { rows: vec![], w: vd + cfg.n_head, vd, sent: 0, sink: vec![], raw: vec![vec![]; n], comp: vec![vec![]; n] })).collect();
         let mut m = DsModel {
@@ -176,7 +176,7 @@ impl<'a> DsModel<'a> {
             engram_tab, layers, cache: (0..n).map(|_| Cache::default()).collect(), toks: vec![], trace: std::env::var("STRATA_DS_TRACE").is_ok(),
             cpu_share: std::cell::Cell::new(0.5), gkv, card, host: Default::default(),
             prefill_chain_enabled: on && host::enabled("STRATA_DS_PREFILL_CHAIN")
-                && super::mat::dev::get().is_some_and(|g| g.lock().unwrap().chain_enabled()),
+                && crate::mat::dev::get().is_some_and(|g| g.lock().unwrap().chain_enabled()),
             #[cfg(feature = "cvec")]
             cvec: crate::cvec::load_for_own(n, cfg.n_embd, "deepseek41")?,
             #[cfg(feature = "cvec")]
@@ -186,10 +186,10 @@ impl<'a> DsModel<'a> {
             cfg,
         };
         let groups: Vec<_> = m.layers.iter().map(|l| {
-            let local = l.gsh.gpu.filter(|&id| id != super::mat::dev::STAGED).map(super::mat::dev::gpu_of);
+            let local = l.gsh.gpu.filter(|&id| id != crate::mat::dev::STAGED).map(crate::mat::dev::gpu_of);
             (l.gexps.data.as_ptr() as usize, l.gexps.data.len() + l.uexps.data.len() + l.dexps.data.len(), local)
         }).collect();
-        super::mat::plan_deepseek(&groups);
+        crate::mat::plan_deepseek(&groups);
         m.gkv_build();
         Ok(m)
     }
@@ -256,17 +256,7 @@ impl<'a> DsModel<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
+        crate::ops::trace_vec("STRATA_DS_DUMP", self.trace, name, il, v);
     }
 
     /// The hashed Engram table rows of the token at `pos` (layer slot `e`): the input of `engram_kv`.
@@ -557,7 +547,7 @@ impl<'a> DsModel<'a> {
             d[vd + i % nh] = 1.0;
         }
         let n = g.rows.len() / w;
-        let y = super::mat::mla_attn_on(d, &**g as *const Gkv as usize, g.sent, &qg, &g.rows, Some((&idx, ns)), &cnt, nh, w, vd)?;
+        let y = crate::mat::mla_attn_on(d, &**g as *const Gkv as usize, g.sent, &qg, &g.rows, Some((&idx, ns)), &cnt, nh, w, vd)?;
         g.sent = n;
         Some(y)
     }
@@ -570,7 +560,7 @@ impl<'a> DsModel<'a> {
         let groups: Vec<_> = (0..og).map(|i| l.wo_a.group(i, og)).collect();
         let cs = host::coefficients(&l.rope, p0, 512);
         let g = self.gkv.get_mut(d)?;
-        let y = super::mat::dev::get()?.lock().unwrap().prefill_chain(d,
+        let y = crate::mat::dev::get()?.lock().unwrap().prefill_chain(d,
             &**g as *const Gkv as usize, g.sent, &g.rows, &idx, ns, &cnt, qr,
             l.wq_b, &groups, l.wo_b, &cs, l.rope.n_dims, self.cfg.n_head,
             self.cfg.head_dim, g.w, g.vd)?;
@@ -588,7 +578,7 @@ impl<'a> DsModel<'a> {
         let subs: Vec<_> = (0..self.cfg.o_groups).map(|g| l.wo_a.group(g, self.cfg.o_groups)).collect();
         let g = &mut self.gkv[d];
         let n = g.rows.len() / g.w;
-        let y = super::mat::ds_attn_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, qr, &l.wq_b, &subs, &l.wo_b, &cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
+        let y = crate::mat::ds_attn_on(d, &**g as *const Gkv as usize, g.sent, &g.rows, &idx, qr, &l.wq_b, &subs, &l.wo_b, &cs, nh, hd, g.w, g.vd, 1.0 / (hd as f32).sqrt())?;
         g.sent = n;
         Some(y)
     }
@@ -652,7 +642,7 @@ impl<'a> DsModel<'a> {
         let t1 = std::time::Instant::now();
         let (ne, lim) = (cfg.n_expert, cfg.clamp_exp[il]);
         let (share, fixed) = self.share();
-        let (batch, n_miss) = super::mat::dev::routed([l.gexps, l.uexps, l.dexps], ne, sel.iter().map(|s| s.0), share);
+        let (batch, n_miss) = crate::mat::dev::routed([l.gexps, l.uexps, l.dexps], ne, sel.iter().map(|s| s.0), share);
         let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
         for ((_, [g, u, d], cpu), &(_, w)) in batch.into_iter().zip(&sel) {
             let side = if cpu { &mut on_cpu } else { &mut on_gpu };
@@ -661,7 +651,7 @@ impl<'a> DsModel<'a> {
         PROF[3].fetch_add(1000 * on_gpu.iter().filter(|x| x.0.gpu.is_some_and(|i| i != u32::MAX)).count() as u64, std::sync::atomic::Ordering::Relaxed);
         // The shared expert rides with the routed ones on the GPU (weight 1) when it has their shape and clamp: no
         // round trips of its own. A trace keeps it apart, for its own dump.
-        let apart = self.trace || super::mat::dev_info().is_none() || cfg.n_shared != 1 || lim != cfg.clamp_shexp[il]
+        let apart = self.trace || crate::mat::dev_info().is_none() || cfg.n_shared != 1 || lim != cfg.clamp_shexp[il]
             || !l.gsh.gpu.is_some_and(|i| i != u32::MAX);
         if !apart { on_gpu.push((l.gsh, l.ush, l.dsh, 1.0)); }
         let gpu_side = || {
@@ -669,7 +659,7 @@ impl<'a> DsModel<'a> {
             if on_gpu.is_empty() { return (vec![0f32; n], 0.0); }
             // One round trip with the clamp on the device, else two (gates and ups, then downs).
             let col = |i: usize| -> Vec<Mat<'a>> { on_gpu.iter().map(|x| [x.0, x.1, x.2][i]).collect() };
-            let mix = match super::mat::swiglu_experts(&col(0), &col(1), &col(2), cur, 1, lim) {
+            let mix = match crate::mat::swiglu_experts(&col(0), &col(1), &col(2), cur, 1, lim) {
                 Some(dy) => {
                     let mut mix = vec![0f32; n];
                     for (x, d) in on_gpu.iter().zip(dy.chunks_exact(n)) {
@@ -713,7 +703,7 @@ impl<'a> DsModel<'a> {
             let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
-        if super::mat::dev_info().is_none() { return (1.0, true); }
+        if crate::mat::dev_info().is_none() { return (1.0, true); }
         (fixed.unwrap_or(self.cpu_share.get()).clamp(0.0, 1.0), fixed.is_some())
     }
 
@@ -744,7 +734,7 @@ impl<'a> DsModel<'a> {
         let t1 = std::time::Instant::now();
         let (share, fixed) = self.share();
         if let Some(ids) = record { ids.extend(by_e.keys().copied()); }
-        let (batch, n_miss) = super::mat::dev::routed([l.gexps, l.uexps, l.dexps], ne, by_e.keys().copied(), share);
+        let (batch, n_miss) = crate::mat::dev::routed([l.gexps, l.uexps, l.dexps], ne, by_e.keys().copied(), share);
         let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
         for (e, mats, cpu) in batch {
             let side = if cpu { &mut on_cpu } else { &mut on_gpu };
@@ -762,7 +752,7 @@ impl<'a> DsModel<'a> {
             let col = |i: usize| -> Vec<Mat<'a>> { on_gpu.iter().map(|g| g.1[i]).chain(sh.map(|s| s[i])).collect() };
             let mut pairs: Vec<Vec<(usize, usize, f32)>> = on_gpu.iter().map(|(e, _)| by_e[e].iter().map(|&(t, k)| (t, k, sels[t][k].1)).collect()).collect();
             if sh.is_some() { pairs.push((0..xs.len()).map(|t| (t, cfg.n_used, 1.0)).collect()); }
-            if let Some(sum) = super::mat::swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &xs.concat(), cfg.n_used + 1, lim) {
+            if let Some(sum) = crate::mat::swiglu_chunk(&col(0), &col(1), &col(2), &pairs, &xs.concat(), cfg.n_used + 1, lim) {
                 return (vec![], Some((sum, sh.is_some())), t.elapsed().as_secs_f32());
             }
             let out: Vec<(usize, Vec<f32>)> = on_gpu.iter().map(|(e, [g, u, d])| (*e, swiglu_rows(g, u, d, &rows_of(*e), lim))).collect();
@@ -826,17 +816,17 @@ impl<'a> DsModel<'a> {
         let group = std::env::var("STRATA_DS_PREFILL_GROUP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
         // Cache hits can change with the visit order. Keep the original schedule when misses
         // can move between CPU and GPU, or when tracing the order of individual tokens.
-        let group = if group > 1 && (chunk > 1 || super::mat::dev_info().is_none()) && !dump && std::env::var_os("STRATA_DS_FORCE_TOPK").is_none()
-            && (super::mat::dev_info().is_none() || self.share() == (0.0, true)) { group } else { 1 };
+        let group = if group > 1 && (chunk > 1 || crate::mat::dev_info().is_none()) && !dump && std::env::var_os("STRATA_DS_FORCE_TOPK").is_none()
+            && (crate::mat::dev_info().is_none() || self.share() == (0.0, true)) { group } else { 1 };
         // A single-row tail uses the decode kernels. Finish any grouped work
         // and put the expert slots back in chunk order before running it.
         let mut group = group;
-        let split = group > 1 && head.len() > chunk && super::mat::dev_info().is_some();
+        let split = group > 1 && head.len() > chunk && crate::mat::dev_info().is_some();
         let mut snapshot = None;
         if split {
             let min_bytes = self.layers.iter().flat_map(|l| [l.gexps, l.uexps, l.dexps])
                 .map(|m| m.data.len() / self.cfg.n_expert).min().unwrap_or(0);
-            match super::mat::dev::snapshot(min_bytes) {
+            match crate::mat::dev::snapshot(min_bytes) {
                 Ok(saved) => snapshot = saved,
                 Err(()) => group = 1,
             }
@@ -856,7 +846,7 @@ impl<'a> DsModel<'a> {
         self.host.finish();
         if let Some(saved) = snapshot {
             let stacks: Vec<_> = self.layers.iter().map(|l| [l.gexps, l.uexps, l.dexps]).collect();
-            super::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order);
+            crate::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order);
         }
         if !tail.is_empty() {
             self.forward(tail, 1, false, &mut features, &mut []);
@@ -994,13 +984,13 @@ impl<'a> DsModel<'a> {
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             let g = |i: usize| PROF[i].swap(0, Relaxed) as f64 / 1e3;
-            if let Some(d) = super::mat::dev::get() {
+            if let Some(d) = crate::mat::dev::get() {
                 d.lock().unwrap().profile_parts(if self.gkv.is_empty() { &[] } else { &self.card });
             }
             let rb = std::fs::read_to_string("/proc/self/io").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.trim().parse::<u64>().ok())).unwrap_or(0);
             eprintln!("{nt} tok at {p0}: disk_read_MB {} prof ms: route {:.1} experts {:.1} shexp {:.1} attn {:.1} hc {:.1} engram {:.1} head {:.1} gpu-round-trips {} vram-expert-lookups hit {} miss {} total {:.1}",
-                rb >> 20, g(0), g(1), g(4), g(2), g(5), g(6), g(7), super::mat::TRIPS.swap(0, Relaxed),
-                super::mat::EX_LOOKUPS[0].swap(0, Relaxed), super::mat::EX_LOOKUPS[1].swap(0, Relaxed), t_all.elapsed().as_secs_f64() * 1e3);
+                rb >> 20, g(0), g(1), g(4), g(2), g(5), g(6), g(7), crate::mat::TRIPS.swap(0, Relaxed),
+                crate::mat::EX_LOOKUPS[0].swap(0, Relaxed), crate::mat::EX_LOOKUPS[1].swap(0, Relaxed), t_all.elapsed().as_secs_f64() * 1e3);
         }
         logits
     }

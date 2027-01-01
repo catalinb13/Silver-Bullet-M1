@@ -1,7 +1,7 @@
 //! Single-token CPU reference forward for Gemma 4 (26B-A4B, dense, and the E models with per-layer embeddings and
 //! shared-KV layers; mirrors llama.cpp gemma4.cpp). Matvecs use the GPU when enabled.
 use super::Gemma4Config;
-use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, matvec_rows_sets, vec_f32};
+use crate::mat::{Mat, matvec_many, matvec_rows, matvec_rows_many, matvec_rows_sets, vec_f32};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
 use anyhow::Result;
@@ -188,17 +188,7 @@ impl<'a> Gemma4Model<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_G4_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
+        crate::ops::trace_vec("STRATA_G4_DUMP", self.trace, name, il, v);
     }
 
     /// Attention of the `nt` tokens at positions `p0..` (the cache holds `p0` earlier rows). `h`: a normed row a

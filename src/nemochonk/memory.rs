@@ -449,8 +449,8 @@ pub fn reserve_breakdown(cfg: &NemoConfig, opts: &ReserveOptions) -> ReserveBrea
         .saturating_add(16usize.saturating_mul(chunk).saturating_mul(cfg.n_embd));
     // `open` allocates x, y (4 * SCRATCH floats each), the 16 MiB staging scratch and the
     // backend transfer staging ring (64 MiB Vulkan) before the budget.
-    let device_scratch = 2usize.saturating_mul(4 * crate::deepseek::mat::dev::SCRATCH)
-        .saturating_add(crate::deepseek::mat::dev::STAGE)
+    let device_scratch = 2usize.saturating_mul(4 * crate::mat::dev::SCRATCH)
+        .saturating_add(crate::mat::dev::STAGE)
         .saturating_add(UPLOAD_STAGING);
     let logits_head = 4usize.saturating_mul(cfg.n_vocab).saturating_add(4usize.saturating_mul(cfg.n_embd));
     let staging = 2usize.saturating_mul(opts.stage_mb).saturating_mul(MIB);
@@ -579,7 +579,7 @@ pub fn device_reserve_bytes(cfg: &NemoConfig, chunk: usize) -> usize {
     reserve_breakdown(cfg, &ReserveOptions::from_env(chunk)).device_only
 }
 
-/// The target model's metadata shape, used by `deepseek::mat::reserve_for("nemochonk", ...)` when
+/// The target model's metadata shape, used by `mat::reserve_for("nemochonk", ...)` when
 /// only `--ctx` and the chunk are available before a GGUF is parsed.
 pub fn target_config(n_ctx: usize) -> NemoConfig {
     const ATTN: [usize; 8] = [3, 7, 12, 17, 22, 27, 32, 36];
@@ -597,7 +597,7 @@ pub fn target_config(n_ctx: usize) -> NemoConfig {
 }
 
 /// Target-shape reserve for callers that only have `--ctx` and the prefill chunk (the
-/// `deepseek::mat::reserve_for` string API before the GGUF is parsed).
+/// `mat::reserve_for` string API before the GGUF is parsed).
 pub fn reserve_for_ctx(ctx: usize, chunk: usize) -> usize {
     reserve_breakdown(&target_config(ctx), &ReserveOptions::from_env(chunk)).total
 }

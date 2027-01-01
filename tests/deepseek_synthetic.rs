@@ -4,7 +4,7 @@
 //! too small for the experts (eviction and staging), and with no expert budget at all.
 //! The tests serialize environment changes and device state with the same process-local mutex.
 mod common;
-use rusting_strata::deepseek::{DsConfig, forward::DsModel, mat};
+use rusting_strata::{deepseek::{DsConfig, forward::DsModel}, mat};
 use rusting_strata::gguf::Gguf;
 use std::io::Write;
 

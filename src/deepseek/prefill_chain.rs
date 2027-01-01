@@ -70,11 +70,11 @@ fn reserve(scr: &mut Buf, need: usize, alloc: impl FnOnce(usize) -> Option<Buf>)
 }
 
 impl Dev {
-    pub(in crate::deepseek) fn chain_enabled(&self) -> bool {
+    pub(crate) fn chain_enabled(&self) -> bool {
         supported(self.parts.len(), self.parts.iter().all(|p| p.be.ds_prefill_chain()))
     }
 
-    pub(in crate::deepseek) fn prefill_chain(&mut self, d: usize, key: usize, sent: usize,
+    pub(crate) fn prefill_chain(&mut self, d: usize, key: usize, sent: usize,
         kv: &[u16], idx: &[u32], ns: usize, cnt: &[i32], qr: &[f32], q: Mat,
         groups: &[Mat], out: Mat, cs: &[f32], nr: usize, nh: usize, hd: usize,
         w: usize, vd: usize) -> Option<Vec<f32>> {

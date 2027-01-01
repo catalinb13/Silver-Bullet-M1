@@ -7,7 +7,7 @@
 //! the 3 non-causal SWA/full transformer layers compute `hidden[0..8]`, and the chained Markov RNN head
 //! (`markov_w1`, `joint_proj`, `dspark_hidden_out`) predicts up to 7 draft tokens through the target's LM head.
 
-use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_sets};
+use crate::mat::{Mat, matvec_rows, matvec_rows_sets};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::quant::GgmlType;
@@ -473,7 +473,7 @@ impl DsparkDrafter {
                     if w2.rows > target.output_rows() || w2.cols > n {
                         return None;
                     }
-                    let dm = crate::deepseek::mat::dev::get()?;
+                    let dm = crate::mat::dev::get()?;
                     let d = dm.lock().ok()?;
                     let be = &*d.parts[0].be;
                     let w2_gpu = be.upload(&crate::weights::Tensor {

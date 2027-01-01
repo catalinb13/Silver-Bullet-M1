@@ -8,7 +8,7 @@
 use super::{HOUSEHOLDER, NemoConfig, RELU_CLAMP};
 use super::memory;
 use super::stream;
-use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_many};
+use crate::mat::{Mat, matvec_rows, matvec_rows_many};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::hy4::forward::{sigmoid, silu};
@@ -118,7 +118,7 @@ struct Kv {
     idx: Vec<f32>,
     // Device mirror for sparse attention. Reset and device-to-host transitions
     // replace the whole Kv, so a new sequence cannot reuse stale rows.
-    sparse: Option<crate::deepseek::mat::dev::NemoSparse>,
+    sparse: Option<crate::mat::dev::NemoSparse>,
 }
 
 pub struct VerifySnap {
@@ -297,7 +297,7 @@ impl KvBackup {
                 if let (Some(m), Some(kv)) = (target, dst) {
                     let bytes = rows * if f16_kv { 2 } else { 4 };
                     if kl != bytes * m.cfg.head_dim || vl != kl || il != bytes * m.cfg.idx_dim { return Err(invalid()); }
-                    let dev = crate::deepseek::mat::dev::get().ok_or_else(invalid)?;
+                    let dev = crate::mat::dev::get().ok_or_else(invalid)?;
                     for (len, buf) in [(kl, &kv.kc), (vl, &kv.vc), (il, &kv.ic)] {
                         if len > buf.len() { return Err(invalid()); }
                         for at in (0..len).step_by(scratch.len()) {
@@ -361,7 +361,7 @@ pub struct NemoModel<'a> {
     held: bool,
     /// Device copies of the recurrent layers (`Dev::nemo_gdp_new`), None for an attention layer; empty when a decode
     /// token cannot run them on the GPU (no GPU, or a matrix is not in VRAM).
-    gdev: Vec<Option<crate::deepseek::mat::dev::NemoGdp>>,
+    gdev: Vec<Option<crate::mat::dev::NemoGdp>>,
     /// Where the recurrent state is current: the host `rec` (after a CPU forward) or the device copies (after GPU tokens).
     on_device: bool,
     /// The streams, norms and caches of the all-device decode (`dev.rs`); None when an attention layer or the head is not in VRAM.
@@ -471,7 +471,7 @@ fn fp8_repack_eligible(name: &str, m: &Mat) -> bool {
     use crate::quant::GgmlType;
     m.ty == GgmlType::BF16 && m.cols % 32 == 0 && !name.contains("_exps")
         && std::env::var_os("STRATA_NEMO_NOFP8").is_none()
-        && crate::deepseek::mat::dev_info().is_none_or(|(be, ..)| GgmlType::MXFP8.gpu(be))
+        && crate::mat::dev_info().is_none_or(|(be, ..)| GgmlType::MXFP8.gpu(be))
 }
 
 /// Worst-case new bytes for one dense/plain upload: an F16 matrix is converted to F32 on upload
@@ -502,7 +502,7 @@ fn dense_upload_need(ty: crate::quant::GgmlType, data_len: usize, repack_eligibl
 fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>, gate: &std::cell::RefCell<memory::PreloadGate>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
     let src = m.data;
-    let device_backend = crate::deepseek::mat::dev_info().map(|(backend, ..)| backend);
+    let device_backend = crate::mat::dev_info().map(|(backend, ..)| backend);
     let repack_eligible = fp8_repack_eligible(name, &m);
     if !name.contains("_exps") && device_backend.is_some() {
         // Live pressure/headroom admission before the retained repack heap and before every
@@ -530,7 +530,7 @@ fn load<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>, gate: &s
             "{name} is {}, which has no {backend} kernels (STRATA_DS_GPU=0 runs the model on the CPU)", m.ty.name());
     }
     if !name.contains("_exps") {
-        use crate::deepseek::mat::dev;
+        use crate::mat::dev;
         m.gpu = if let Some(d) = dev::get() {
             let mut d = d.lock().unwrap();
             let gpu = if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) };
@@ -611,8 +611,8 @@ struct RepackTmpGuard { keep: bool }
 impl Drop for RepackTmpGuard {
     fn drop(&mut self) {
         if !self.keep
-            && crate::deepseek::mat::dev::is_open()
-            && let Some(d) = crate::deepseek::mat::dev::get()
+            && crate::mat::dev::is_open()
+            && let Some(d) = crate::mat::dev::get()
         {
             d.lock().unwrap_or_else(|e| e.into_inner()).drop_repack_tmp();
         }
@@ -716,7 +716,7 @@ fn proj_x(jobs: &[(&Mat, &[&[f32]])]) -> Vec<Vec<f32>> {
 
 /// Several matrices applied to the same activations.
 fn proj(ms: &[&Mat], xs: &[&[f32]]) -> Vec<Vec<f32>> {
-    if xs.len() >= 16 && let Some(dev) = crate::deepseek::mat::dev::get()
+    if xs.len() >= 16 && let Some(dev) = crate::mat::dev::get()
         && let Some(y) = dev.lock().unwrap().nemo_projections(ms, xs) { return y; }
     proj_x(&ms.iter().map(|m| (*m, xs)).collect::<Vec<_>>())
 }
@@ -799,7 +799,7 @@ impl ImportedHostGuard {
 impl Drop for ImportedHostGuard {
     fn drop(&mut self) {
         if !self.armed || self.ranges.is_empty() { return; }
-        if let Some(d) = crate::deepseek::mat::dev::get() {
+        if let Some(d) = crate::mat::dev::get() {
             let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
             cleanup_imported_host_ranges_with(
                 &mut *d,
@@ -838,7 +838,7 @@ fn spilled_import_budget(available: usize, pinned: usize, reserve: usize, cap_mb
 /// `stride * n_expert`, so malformed or repacked tensors fall back to staging instead of mapping.
 fn importable_expert_pair(up: &Mat, down: &Mat, n_expert: usize,
     up_file: (crate::quant::GgmlType, usize), down_file: (crate::quant::GgmlType, usize)) -> Option<(usize, usize)> {
-    let (us, ds) = crate::deepseek::mat::dev::Dev::expert_pair_strides(up, down, n_expert)?;
+    let (us, ds) = crate::mat::dev::Dev::expert_pair_strides(up, down, n_expert)?;
     (up.ty == up_file.0 && down.ty == down_file.0
         && up.data.len() == up_file.1 && down.data.len() == down_file.1
         && us.checked_mul(n_expert)? == up_file.1
@@ -898,7 +898,7 @@ enum ImportMode {
 fn import_spilled_experts(
     g: &Gguf,
     model: &mut NemoModel,
-    dev: &mut crate::deepseek::mat::dev::Dev,
+    dev: &mut crate::mat::dev::Dev,
     preload_swap_baseline: Option<(u64, u64)>,
     mode: ImportMode,
     reserve: usize,
@@ -1237,7 +1237,7 @@ impl Drop for NemoModel<'_> {
             eprintln!("NEMO_STREAM sources={} entries={} hits={} requests={} bytes_read={} evictions={} refused={} errors={} wait_ns={} resident={} inflight={}",
                 s.source_count(), st.entries, st.ready_hits, st.requests, st.bytes_read, st.evictions, st.refused, st.read_errors, st.wait_ns, st.resident_bytes, st.inflight_bytes);
         }
-        if let Some(d) = crate::deepseek::mat::dev::get() {
+        if let Some(d) = crate::mat::dev::get() {
             let mut d = d.lock().unwrap_or_else(|e| e.into_inner());
             // 1. Host-pointer-keyed staging cells must not survive into a later model that may
             // reuse the same mmap virtual addresses; clear them first (syncs if busy).
@@ -1292,8 +1292,8 @@ fn host_attention_gpu_sparse_ready(
 
 /// Whether the already-open device path is CUDA. Avoids opening a device on CPU-only runs.
 fn open_cuda_backend() -> bool {
-    if !crate::deepseek::mat::dev::is_open() { return false; }
-    crate::deepseek::mat::dev::get().is_some_and(|d| {
+    if !crate::mat::dev::is_open() { return false; }
+    crate::mat::dev::get().is_some_and(|d| {
         d.lock().unwrap_or_else(|e| e.into_inner()).info().0 == "cuda"
     })
 }
@@ -1319,20 +1319,20 @@ impl<'a> NemoModel<'a> {
         // Size the off-budget reserve from this model's config before the first `dev::get()` opens
         // the weight budget. Production CLI paths call `own_reserve` with the same runtime options;
         // direct callers get unused draft/verify terms excluded unless they pass `draft = true`.
-        let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
+        let chunk = crate::env::parse::<usize>("STRATA_NEMO_CHUNK")
             .filter(|n| (1..=(1 << 20)).contains(n)).unwrap_or(memory::DEFAULT_CHUNK);
         let reserve_opts = memory::ReserveOptions::from_env_runtime_mtp_spec(chunk, draft, mtp, ngram_nt);
         let breakdown = memory::reserve_breakdown(&cfg, &reserve_opts);
         let reserve = breakdown.total;
         // Non-unified (discrete) budgets leave only the device-side reserve free; unified budgets
         // still deduct the full host+device reserve.
-        crate::deepseek::mat::dev_set_reserve_split(reserve, breakdown.device_only);
+        crate::mat::dev_set_reserve_split(reserve, breakdown.device_only);
         let mut pinned_host_bytes = 0usize;
         let mut import_guard = ImportedHostGuard::new();
         // Unified memory (Vulkan iGPU, VK_EXT_external_memory_host): import the expert page ranges once and let every
         // expert read in place. No copy into device memory, no second resident copy, and no CPU expert fallback.
         if std::env::var("STRATA_MAP_EXPERTS").ok().as_deref() == Some("1")
-            && let Some(d) = crate::deepseek::mat::dev::get()
+            && let Some(d) = crate::mat::dev::get()
         {
             let mut d = d.lock().unwrap();
             let t0 = std::time::Instant::now();
@@ -1435,6 +1435,7 @@ impl<'a> NemoModel<'a> {
             crate::detail!("nemochonk: {} BF16 matrices on the FP8 grid repacked as MXFP8: {:.2} GB -> {:.2} GB, load {:.1} s",
                 packs.boxes.len(), packs.bf16 as f64 / 1e9, packs.fp8 as f64 / 1e9, t0.elapsed().as_secs_f64());
         }
+        let hot_mb = crate::env::parse_or::<usize>("STRATA_NEMO_HOT_MB", 0);
         let mut model = NemoModel {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             emb_cache: Default::default(),
@@ -1447,7 +1448,7 @@ impl<'a> NemoModel<'a> {
             cfg,
             toks: vec![],
             trace: std::env::var("STRATA_DS_TRACE").is_ok(),
-            device_moe: crate::deepseek::mat::dev_info().is_some_and(|(backend, ..)| {
+            device_moe: crate::mat::dev_info().is_some_and(|(backend, ..)| {
                 backend != "cuda" || fast() || std::env::var("STRATA_NEMO_CUDA_MOE").as_deref() == Ok("1")
             }),
             fixed: std::env::var_os("STRATA_FIXED_EXPERTS").is_some(),
@@ -1478,11 +1479,11 @@ impl<'a> NemoModel<'a> {
             last_routes: Default::default(),
             prefetch: None,
             hot_seeded: Default::default(),
-            hot_enabled: std::env::var("STRATA_NEMO_HOT_MB").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|v| v > 0),
-            hot_mb: std::env::var("STRATA_NEMO_HOT_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0),
-            hot_every: std::env::var("STRATA_NEMO_HOT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(16),
-            hot_swaps: std::env::var("STRATA_NEMO_HOT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8),
-            hot_gain: std::env::var("STRATA_NEMO_HOT_GAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02),
+            hot_enabled: hot_mb > 0,
+            hot_mb,
+            hot_every: crate::env::parse_or("STRATA_NEMO_HOT_EVERY", 16),
+            hot_swaps: crate::env::parse_or("STRATA_NEMO_HOT_SWAPS", 8),
+            hot_gain: crate::env::parse_or("STRATA_NEMO_HOT_GAIN", 0.02),
             _repacked: packs.boxes,
             _host_imports: Vec::new(),
             _host_maps: Vec::new(),
@@ -1491,7 +1492,7 @@ impl<'a> NemoModel<'a> {
         // the admission sample for the long device cache must reflect the quiet load-time
         // headroom, not a pin/preload pressure spike.
         model.open_gdev();
-        if let Some(d) = crate::deepseek::mat::dev::get() {
+        if let Some(d) = crate::mat::dev::get() {
             let t0 = std::time::Instant::now();
             {
                 let mut gate = preload_gate.borrow_mut();
@@ -1593,7 +1594,7 @@ impl<'a> NemoModel<'a> {
             let runtime_cache = std::env::var("STRATA_NEMO_RUNTIME_CACHE").as_deref() != Ok("0")
                 && (missing_bulk == 0 || std::env::var("STRATA_NEMO_RUNTIME_CACHE").as_deref() == Ok("1"));
             dev.set_deny_expert_fill(missing_bulk > 0 && !runtime_cache);
-            let hot_mb = std::env::var("STRATA_NEMO_HOT_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let hot_mb = crate::env::parse_or::<usize>("STRATA_NEMO_HOT_MB", 0);
             dev.set_fill_cap(if missing_bulk > 0 { hot_mb.saturating_mul(1 << 20) } else { 0 });
             if missing_bulk > 0 && !runtime_cache && hot_mb == 0 {
                 crate::say!("nemochonk: {} MoE layers lack mapped/bulk coverage; runtime per-expert cache fill disabled (bounded staging/CPU for missing layers)", missing_bulk);
@@ -1616,7 +1617,7 @@ impl<'a> NemoModel<'a> {
     /// `STRATA_NEMO_WARM=0` disables it; `STRATA_NEMO_WARM_THREADS` sets the parallel touch width.
     fn warm_staged_pages(&self) {
         if std::env::var("STRATA_NEMO_WARM").as_deref() == Ok("0") { return; }
-        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let Some(d) = crate::mat::dev::get() else { return };
         let ranges: Vec<(usize, usize)> = {
             let dev = d.lock().unwrap();
             let mut ranges = Vec::new();
@@ -1673,7 +1674,7 @@ impl<'a> NemoModel<'a> {
     fn prefetch_predicted(&self) {
         let Some(pf) = &self.prefetch else { return };
         let routes = self.last_routes.lock().unwrap();
-        let Some(dev) = crate::deepseek::mat::dev::get() else { return };
+        let Some(dev) = crate::mat::dev::get() else { return };
         let ne = self.cfg.n_expert;
         let ranges: Vec<(usize, usize)> = {
             let d = dev.lock().unwrap();
@@ -1755,7 +1756,7 @@ impl<'a> NemoModel<'a> {
     /// Snapshot all recurrent (GDN) layers' conv and state buffers.
     pub fn save_gdn_snap(&self) -> Option<GdnSnap> {
         if self.on_device && !self.gdev.is_empty() {
-            let d = crate::deepseek::mat::dev::get()?.lock().unwrap();
+            let d = crate::mat::dev::get()?.lock().unwrap();
             let mut layers = Vec::with_capacity(self.gdev.len());
             for (il, g) in self.gdev.iter().enumerate() {
                 match g {
@@ -1778,7 +1779,7 @@ impl<'a> NemoModel<'a> {
     /// Restore a recurrent snapshot created by `save_gdn_snap`.
     pub fn restore_gdn_snap(&mut self, snap: &GdnSnap) -> bool {
         if !self.gdev.is_empty() {
-            let Some(dev_arc) = crate::deepseek::mat::dev::get() else { return false };
+            let Some(dev_arc) = crate::mat::dev::get() else { return false };
             let d = dev_arc.lock().unwrap();
             for (il, (g, s)) in self.gdev.iter().zip(&snap.layers).enumerate() {
                 if let (Some(g), Some((c, st))) = (g, s) {
@@ -1809,7 +1810,7 @@ impl<'a> NemoModel<'a> {
         let elem = if nd.f16_kv { 2 } else { 4 };
         let k_bytes = rows * self.cfg.head_dim * elem;
         let i_bytes = rows * self.cfg.idx_dim * elem;
-        let d = crate::deepseek::mat::dev::get()?.lock().unwrap();
+        let d = crate::mat::dev::get()?.lock().unwrap();
         let b = &*d.parts[0].be;
         let mut layers = Vec::with_capacity(nd.layers.len());
         for l in &nd.layers {
@@ -1830,7 +1831,7 @@ impl<'a> NemoModel<'a> {
     pub fn restore_kv_prefix(&mut self, bk: &KvBackup) -> bool {
         let Some(nd) = self.ndev.as_ref() else { return false };
         if nd.f16_kv != bk.f16_kv || bk.layers.len() != nd.layers.len() { return false; }
-        let Some(dev_arc) = crate::deepseek::mat::dev::get() else { return false };
+        let Some(dev_arc) = crate::mat::dev::get() else { return false };
         let d = dev_arc.lock().unwrap();
         let b = &*d.parts[0].be;
         for (l, saved) in nd.layers.iter().zip(&bk.layers) {
@@ -1873,17 +1874,7 @@ impl<'a> NemoModel<'a> {
 
     /// Dump or print `v`, token-major (`llama.cpp` layout), when tracing is on.
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
+        crate::ops::trace_vec("STRATA_DS_DUMP", self.trace, name, il, v);
     }
 
     fn dumping(&self) -> bool { self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() }
@@ -1946,8 +1937,7 @@ impl<'a> NemoModel<'a> {
         }
         if !long_dev && std::env::var_os("STRATA_NEMO_FORCE_SPARSE").is_some() { return false; }
         if long_dev {
-            let chunk = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(memory::DEFAULT_CHUNK).max(1);
+            let chunk = crate::env::parse_or("STRATA_NEMO_CHUNK", memory::DEFAULT_CHUNK).max(1);
             if chunk > 4096 { return false; }
         }
         true
@@ -1957,7 +1947,7 @@ impl<'a> NemoModel<'a> {
     /// GPU, with `STRATA_NEMO_NOGDP` set, or when a recurrent layer's matrices are not all in VRAM.
     fn open_gdev(&mut self) {
         if !self.gdev.is_empty() || std::env::var_os("STRATA_NEMO_NOGDP").is_some() { return; }
-        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let Some(d) = crate::mat::dev::get() else { return };
         let mut d = d.lock().unwrap();
         let cuda = d.info().0 == "cuda";
         if cuda {
@@ -1971,7 +1961,7 @@ impl<'a> NemoModel<'a> {
         let mut out = vec![];
         for (il, l) in self.layers.iter().enumerate() {
             let Mixer::Gdp { q, k, v, o, gate, alpha, beta, conv, a, dt_b, norm } = &l.mixer else { out.push(None); continue };
-            if [q, k, v, o, gate, alpha, beta].iter().any(|m| d.part_of(m) != Some(0) || m.gpu == Some(crate::deepseek::mat::dev::STAGED)) { return; }
+            if [q, k, v, o, gate, alpha, beta].iter().any(|m| d.part_of(m) != Some(0) || m.gpu == Some(crate::mat::dev::STAGED)) { return; }
             match d.nemo_gdp_new(conv, a, dt_b, norm, self.rec[il].conv.len(), self.rec[il].state.len(), work) {
                 Some(g) => out.push(Some(g)),
                 None => return,
@@ -2008,12 +1998,12 @@ impl<'a> NemoModel<'a> {
         self.pinned_host_bytes.saturating_add(self._host_maps.iter().map(|m| m.len()).sum::<usize>())
     }
 
-    fn build_ndev(&self, d: &crate::deepseek::mat::dev::Dev) -> Option<(super::dev::NemoDev, usize)> {
+    fn build_ndev(&self, d: &crate::mat::dev::Dev) -> Option<(super::dev::NemoDev, usize)> {
         use super::dev::{self as nd, DevFfn, DevKv, DevLayer};
         if std::env::var_os("STRATA_NEMO_NODEV").is_some() { return None; }
         let cfg = &self.cfg;
         let n = cfg.n_embd;
-        let ok = |m: &Mat| m.gpu.is_some() && m.gpu != Some(crate::deepseek::mat::dev::STAGED);
+        let ok = |m: &Mat| m.gpu.is_some() && m.gpu != Some(crate::mat::dev::STAGED);
         if !ok(&self.out_w) { return None; }
         // Decide and admit the device K/V path from live memory/pressure/swap telemetry. If the
         // long sparse cache is refused, try the supported dense 2048-row fallback; if even that
@@ -2113,7 +2103,7 @@ impl<'a> NemoModel<'a> {
     /// The host `kv` is current (rows `0..dev_rows` come back from the device).
     fn kv_to_host(&mut self) {
         if !self.kv_dev { return; }
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         let nd = self.ndev.as_ref().unwrap();
         for il in 0..self.layers.len() {
             if nd.layers[il].kv.is_none() { continue; }
@@ -2130,7 +2120,7 @@ impl<'a> NemoModel<'a> {
     /// The device caches are current: `rows` rows of the host `kv` go up.
     fn kv_to_device(&mut self, rows: usize) {
         if self.kv_dev { return; }
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         let nd = self.ndev.as_ref().unwrap();
         for il in 0..self.layers.len() {
             if nd.layers[il].kv.is_none() { continue; }
@@ -2145,7 +2135,7 @@ impl<'a> NemoModel<'a> {
     /// Make the host `rec` current (a CPU forward follows a run of GPU tokens).
     fn rec_to_host(&mut self) {
         if !self.on_device { return; }
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         for (il, g) in self.gdev.iter().enumerate() {
             let Some(g) = g else { continue };
             let (c, s) = d.nemo_gdp_get(g, self.rec[il].conv.len(), self.rec[il].state.len()).expect("nemochonk: read back a recurrent state");
@@ -2158,7 +2148,7 @@ impl<'a> NemoModel<'a> {
     /// Make the device copies current (GPU tokens follow a CPU forward).
     fn rec_to_device(&mut self) {
         if self.on_device { return; }
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         for (il, g) in self.gdev.iter().enumerate() {
             let Some(g) = g else { continue };
             d.nemo_gdp_set(g, &self.rec[il].conv, &self.rec[il].state).expect("nemochonk: upload a recurrent state");
@@ -2171,12 +2161,12 @@ impl<'a> NemoModel<'a> {
     fn gdp_checked(&self, il: usize, curs: &[f32]) -> Vec<f32> {
         let (cl, sl) = (self.rec[il].conv.len(), self.rec[il].state.len());
         let g = self.gdev[il].as_ref().unwrap();
-        let (c0, s0) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
+        let (c0, s0) = crate::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
         let mut rec = Rec { conv: c0, state: s0 };
         let rows: Vec<Vec<f32>> = curs.chunks_exact(self.cfg.n_embd).map(|c| c.to_vec()).collect();
         let want = self.gdp(il, &rows, &mut rec).pop().unwrap();
         let got = self.gdp_gpu(il, curs);
-        let (c1, s1) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
+        let (c1, s1) = crate::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
         let rel = |a: &[f32], b: &[f32]| { let (n, d) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2))); (n / d.max(1e-30)).sqrt() };
         eprintln!("CHECK gdp layer {il}: out {:.2e} state {:.2e} conv {:.2e}", rel(&got, &want), rel(&s1, &rec.state), rel(&c1, &rec.conv));
         got
@@ -2186,7 +2176,7 @@ impl<'a> NemoModel<'a> {
     fn gdp_gpu(&self, il: usize, cur: &[f32]) -> Vec<f32> {
         let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
         let cfg = &self.cfg;
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         d.nemo_gdp_step(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, cur, cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, 1e-6, cfg.decay_min)
             .expect("nemochonk: recurrent layer on the GPU")
     }
@@ -2195,7 +2185,7 @@ impl<'a> NemoModel<'a> {
     fn gdp_chunk_gpu(&self, il: usize, curs: &[f32], nt: usize) -> Vec<f32> {
         let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
         let cfg = &self.cfg;
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         let t0 = std::time::Instant::now();
         let y = d.nemo_gdp_chunk(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs, nt, cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER, cfg.eps, cfg.decay_min)
             .expect("nemochonk: recurrent layer chunk on the GPU");
@@ -2207,13 +2197,13 @@ impl<'a> NemoModel<'a> {
     fn gdp_chunk_checked(&self, il: usize, curs: &[f32]) -> Vec<f32> {
         let (cl, sl) = (self.rec[il].conv.len(), self.rec[il].state.len());
         let g = self.gdev[il].as_ref().unwrap();
-        let (c0, s0) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
+        let (c0, s0) = crate::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
         let mut rec = Rec { conv: c0, state: s0 };
         let nt = curs.len() / self.cfg.n_embd;
         let rows: Vec<Vec<f32>> = curs.chunks_exact(self.cfg.n_embd).map(|c| c.to_vec()).collect();
         let want: Vec<f32> = self.gdp(il, &rows, &mut rec).concat();
         let got = self.gdp_chunk_gpu(il, curs, nt);
-        let (c1, s1) = crate::deepseek::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
+        let (c1, s1) = crate::mat::dev::get().unwrap().lock().unwrap().nemo_gdp_get(g, cl, sl).unwrap();
         let rel = |a: &[f32], b: &[f32]| { let (n, d) = a.iter().zip(b).fold((0f64, 0f64), |(n, d), (x, y)| (n + ((x - y) as f64).powi(2), d + (*y as f64).powi(2))); (n / d.max(1e-30)).sqrt() };
         eprintln!("CHECK gdp chunk of {nt} layer {il}: out {:.2e} state {:.2e} conv {:.2e}", rel(&got, &want), rel(&s1, &rec.state), rel(&c1, &rec.conv));
         got
@@ -2258,7 +2248,7 @@ impl<'a> NemoModel<'a> {
     }
 
     fn init_verify_snap_ex(&mut self, max_nt: usize, n_taps: usize, relaxed: bool) -> anyhow::Result<VerifySnap> {
-        use crate::deepseek::mat::dev;
+        use crate::mat::dev;
         self.open_gdev();
         anyhow::ensure!(!self.gdev.is_empty() && self.ndev.is_some(), "nemochonk: GPU device path required for speculative verify");
         let cfg = &self.cfg;
@@ -2359,7 +2349,7 @@ impl<'a> NemoModel<'a> {
         &mut self,
         toks: &[u32],
         tap_layers: &[usize],
-        on_taps: impl FnMut(&crate::deepseek::mat::dev::Dev, u64, usize) -> anyhow::Result<()>,
+        on_taps: impl FnMut(&crate::mat::dev::Dev, u64, usize) -> anyhow::Result<()>,
     ) -> anyhow::Result<Vec<f32>> {
         Ok(self.prefill_with_taps_cancelable(toks, tap_layers, on_taps, || false)?.unwrap_or_default())
     }
@@ -2371,10 +2361,10 @@ impl<'a> NemoModel<'a> {
         &mut self,
         toks: &[u32],
         tap_layers: &[usize],
-        mut on_taps: impl FnMut(&crate::deepseek::mat::dev::Dev, u64, usize) -> anyhow::Result<()>,
+        mut on_taps: impl FnMut(&crate::mat::dev::Dev, u64, usize) -> anyhow::Result<()>,
         mut cancelled: impl FnMut() -> bool,
     ) -> anyhow::Result<Option<Vec<f32>>> {
-        use crate::deepseek::mat::dev;
+        use crate::mat::dev;
         // Reject an over-context prompt before opening the device path: `open_gdev` allocates
         // recurrent, K/V and sparse device buffers that are unnecessary for an invalid request.
         anyhow::ensure!(self.toks.len().saturating_add(toks.len()) <= memory::host_kv_rows(&self.cfg)
@@ -2384,7 +2374,7 @@ impl<'a> NemoModel<'a> {
         self.open_gdev();
         anyhow::ensure!(!self.gdev.is_empty() && self.ndev.is_some(),
             "nemochonk: GPU device path required for prefill_with_taps (recurrent device state or all-device attention path unavailable)");
-        let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).min(4096).max(1);
+        let chunk: usize = crate::env::parse_or("STRATA_NEMO_CHUNK", 1024).clamp(1, 4096);
         let n = self.cfg.n_embd;
         let chunk = chunk.min(toks.len().max(1));
         let n_taps = tap_layers.len();
@@ -2498,7 +2488,7 @@ impl<'a> NemoModel<'a> {
     /// Keep a nonempty prefix of the last verified block. The first token
     /// is already target-confirmed, including after switching tree branches.
     pub fn rollback_verify(&mut self, snap: &VerifySnap, p0: usize, accepted: usize) {
-        use crate::deepseek::mat::dev;
+        use crate::mat::dev;
         assert!(accepted > 0 && p0 + accepted <= self.toks.len(), "verification must retain the anchor");
         // Both recurrent kernels leave their live buffers at the end of the
         // verified block. Only a rejected suffix requires restoring snapshots.
@@ -2535,24 +2525,24 @@ impl<'a> NemoModel<'a> {
     }
 
     pub fn read_verify_logits_topk(&self, snap: &VerifySnap, nt: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         d.parts[0].be.topk_rows(snap.logits_buf.addr(), self.cfg.n_vocab, nt, k)
     }
 
     /// All tokens at or above each row's min_p cutoff (precomputed from that row's max logit).
     pub fn read_verify_minp(&self, snap: &VerifySnap, nt: usize, cutoffs: &[f32], cap: usize) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         d.parts[0].be.nemo_minp_filter(snap.logits_buf.addr(), self.cfg.n_vocab, nt, cutoffs, cap)
     }
 
     /// Exact min_p candidates for all rows with device-side max/cutoff and one host readback.
     pub fn read_verify_minp_auto(&self, snap: &VerifySnap, nt: usize, min_p: f32, cap: usize) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         d.parts[0].be.nemo_minp_auto(snap.logits_buf.addr(), self.cfg.n_vocab, nt, min_p, cap)
     }
 
     pub fn read_verify_logits(&self, snap: &VerifySnap, nt: usize) -> anyhow::Result<Vec<f32>> {
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         d.parts[0].be.get::<f32>(&snap.logits_buf, 0, nt * self.cfg.n_vocab)
     }
 
@@ -2563,7 +2553,7 @@ impl<'a> NemoModel<'a> {
             let winners = self.read_verify_argmax(snap, nt)?
                 .ok_or_else(|| anyhow::anyhow!("invalid fused verification result"))?;
             if !winners.iter().any(|w| Some(w.0) == ban) { return Ok(winners); }
-            let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+            let d = crate::mat::dev::get().unwrap().lock().unwrap();
             let part = &d.parts[0];
             let (_owned, weights) = d.tensors(part, &[&[self.out_w][..]])
                 .ok_or_else(|| anyhow::anyhow!("missing verification head"))?;
@@ -2580,7 +2570,7 @@ impl<'a> NemoModel<'a> {
 
     /// Read the fused four-row head argmax pairs as `(token, logit)` top-1 rows.
     pub fn read_verify_argmax(&self, snap: &VerifySnap, nt: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
-        let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let d = crate::mat::dev::get().unwrap().lock().unwrap();
         let raw = d.parts[0].be.get::<i32>(&snap.argmax_pairs, 0, 2 * nt)?;
         let mut out = Vec::with_capacity(nt);
         for t in 0..nt {
@@ -2605,7 +2595,7 @@ impl<'a> NemoModel<'a> {
 
     /// Like `prefill`, checking `cancelled()` before each chunk and preserving the completed prefix on cancel.
     pub fn prefill_cancelable(&mut self, toks: &[u32], mut cancelled: impl FnMut() -> bool) -> Option<Vec<f32>> {
-        let mut chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.dumping() { usize::MAX } else { 1024 });
+        let mut chunk: usize = crate::env::parse_or("STRATA_NEMO_CHUNK", if self.dumping() { usize::MAX } else { 1024 });
         if !self.host_kv_reserved && self.ndev.as_ref().is_some_and(|nd| nd.sparse_work.is_some()) {
             // The long sparse device attention path tiles `scores`/`ids` in slices of at most 1024 rows,
             // supporting chunks up to 4096 tokens without overflowing the 72 MiB `sparse_work` buffer.
@@ -2650,7 +2640,7 @@ impl<'a> NemoModel<'a> {
         'fill: for e in 0..ne {
             for l in &self.layers {
                 let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &l.ffn else { continue };
-                if crate::deepseek::mat::budget_left() < (up_exps.data.len() + down_exps.data.len()) / ne { break 'fill; }
+                if crate::mat::budget_left() < (up_exps.data.len() + down_exps.data.len()) / ne { break 'fill; }
                 up_exps.expert_opt(e, ne, false);
                 down_exps.expert_opt(e, ne, false);
             }
@@ -2706,7 +2696,7 @@ impl<'a> NemoModel<'a> {
             return;
         }
         if self.fixed || max == 0 || nt < 64.0 || std::env::var_os("STRATA_NEMO_NOADMIT").is_some() { return; }
-        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let Some(d) = crate::mat::dev::get() else { return };
         let (t0, ne) = (std::time::Instant::now(), self.cfg.n_expert);
         let mut all = vec![];
         for il in 0..uses.len() / ne {
@@ -2727,7 +2717,7 @@ impl<'a> NemoModel<'a> {
     /// expert-use counts. Selected experts stay resident for decode; the remaining capacity fills missed routed
     /// experts on first use, and later decode hotness swaps slots via `Dev::reseed`.
     fn seed_hot_experts(&self, uses: &[f32], hot_mb: usize) {
-        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let Some(d) = crate::mat::dev::get() else { return };
         let ne = self.cfg.n_expert;
         let t0 = std::time::Instant::now();
         let mut staged = vec![false; self.layers.len()];
@@ -2766,8 +2756,8 @@ impl<'a> NemoModel<'a> {
             let up = up_exps.expert_opt(e, ne, false);
             let down = down_exps.expert_opt(e, ne, false);
             used += pair;
-            if up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED)
-                && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED)
+            if up.gpu.is_some_and(|g| g != crate::mat::dev::STAGED)
+                && down.gpu.is_some_and(|g| g != crate::mat::dev::STAGED)
             {
                 seeded += 1;
                 uploaded += pair;
@@ -2794,7 +2784,7 @@ impl<'a> NemoModel<'a> {
             let freq: Vec<f32> = hu.0.iter().map(|&c| c / total).collect();
             (freq, step)
         };
-        let Some(dev) = crate::deepseek::mat::dev::get() else { return };
+        let Some(dev) = crate::mat::dev::get() else { return };
         let ne = self.cfg.n_expert;
         let staged: Vec<usize> = {
             let d = dev.lock().unwrap();
@@ -2849,7 +2839,7 @@ impl<'a> NemoModel<'a> {
         let ne = self.cfg.n_expert;
         if self.held {
             let (up, down) = (up_exps.expert_host(e, ne), down_exps.expert_host(e, ne));
-            let resident = crate::deepseek::mat::dev::get().is_some_and(|d| {
+            let resident = crate::mat::dev::get().is_some_and(|d| {
                 let d = d.lock().unwrap();
                 d.resident(up.data) && d.resident(down.data)
             });
@@ -2890,17 +2880,17 @@ impl<'a> NemoModel<'a> {
 
     /// Device MoE stage 2 consumes GPU slots directly or groups host routes by expert, then writes the
     /// finish into `upd_dev`. False when an expert is not resident or the device objects are incomplete (caller falls back).
-    fn dev_moe_stage2(&self, il: usize, nt: usize, job: crate::deepseek::mat::dev::NemoJob, upd_dev: u64, count_uses: bool) -> bool {
+    fn dev_moe_stage2(&self, il: usize, nt: usize, job: crate::mat::dev::NemoJob, upd_dev: u64, count_uses: bool) -> bool {
         let cfg = &self.cfg;
         let k = cfg.n_used;
-        use crate::deepseek::mat::dev::NemoRoutes;
+        use crate::mat::dev::NemoRoutes;
         let (routes, latent, shared, bufs) = job;
         let (ids, wts) = match routes {
             NemoRoutes::Host(ids, wts) => (ids, wts),
             NemoRoutes::Device { ids, wts, inv, sched, sh_down, sh_up } => {
                 let Some((_, _, Ffn::Moe { up_exps, down_exps, lat_up, up_sh, down_sh, .. })) = &self.layers[il].ffn else { return false };
                 let Some(rnorm) = self.ndev.as_ref().unwrap().layers[il].ffn.as_ref().and_then(|f| f.rnorm.as_ref()) else { return false };
-                let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+                let d = crate::mat::dev::get().unwrap().lock().unwrap();
                 return d.nemo_direct_experts(up_exps, down_exps, lat_up, (Some(up_sh), Some(down_sh)), (sh_down, sh_up),
                     nt, k, ids, wts, inv, sched, latent,
                     shared, bufs, rnorm.addr(), upd_dev, RELU_CLAMP, cfg.eps).is_some();
@@ -2939,12 +2929,12 @@ impl<'a> NemoModel<'a> {
                 eprintln!("USES il {il}: experts {} uses {} hist [<=8,<=16,<=32,>32] {:?} tiles32 {} tiles_adapt {}", by_e.len(), nt * k, hist, t32, tadapt);
             }
         }
-        let mut d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+        let mut d = crate::mat::dev::get().unwrap().lock().unwrap();
         let (ups, downs, pairs, lat_up_m) = {
             let l = &self.layers[il];
             let Some((_, _, Ffn::Moe { up_exps, down_exps, lat_up, .. })) = &l.ffn else { return false; };
             let (mut ups, mut downs, mut pairs) = (Vec::with_capacity(by_e.len()), Vec::with_capacity(by_e.len()), Vec::with_capacity(by_e.len()));
-            let resident = |m: &Mat| m.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
+            let resident = |m: &Mat| m.gpu.is_some_and(|g| g != crate::mat::dev::STAGED);
             let stage_dev = std::env::var_os("STRATA_NEMO_NO_DEV_STAGE").is_none();
             let (up_bulk, dn_bulk) = (d.nemo_bulk_has(up_exps.data.as_ptr() as usize), d.nemo_bulk_has(down_exps.data.as_ptr() as usize));
             let up_group = (up_exps.data.as_ptr() as usize, up_exps.data.len());
@@ -2970,7 +2960,7 @@ impl<'a> NemoModel<'a> {
         let nd = self.ndev.as_ref().unwrap();
         let Some(rnorm) = nd.layers[il].ffn.as_ref().and_then(|f| f.rnorm.as_ref()).map(|b| b.addr()) else { return false };
         let n = ups.len();
-        let staged = |m: &Mat| m.gpu == Some(crate::deepseek::mat::dev::STAGED);
+        let staged = |m: &Mat| m.gpu == Some(crate::mat::dev::STAGED);
         if let Some(s) = self.stream.as_ref() {
             s.pin_layer(il);
             // Queue all staged reads first so the reader pool overlaps them, then wait/fetch ready slabs.
@@ -3021,7 +3011,7 @@ impl<'a> NemoModel<'a> {
         batch_head: Option<(&crate::backend::Buf, &crate::backend::Buf)>,
         head_argmax: bool,
     ) -> Vec<f32> {
-        use crate::deepseek::mat::dev;
+        use crate::mat::dev;
         let lock = || dev::get().unwrap().lock().unwrap();
         let f16_kv = self.ndev.as_ref().is_some_and(|nd| nd.f16_kv);
         let sparse = p0 + nt > super::dev::CTX || std::env::var_os("STRATA_NEMO_FORCE_SPARSE").is_some();
@@ -3108,7 +3098,7 @@ impl<'a> NemoModel<'a> {
                 }).unwrap_or(0);
                 let run_gdp = || -> anyhow::Result<bool> {
                     let mut moe_host: Option<(Vec<f32>, Vec<f32>)> = None;
-                    let mut moe_job: Option<crate::deepseek::mat::dev::NemoJob> = None;
+                    let mut moe_job: Option<crate::mat::dev::NemoJob> = None;
                     let mut next_prefetched = false;
                     {
                         let d = lock();
@@ -3261,7 +3251,7 @@ impl<'a> NemoModel<'a> {
                 }).unwrap_or(0);
                 mark("attention");
                 let run_ffn = || -> anyhow::Result<bool> {
-                    let mut moe_job: Option<crate::deepseek::mat::dev::NemoJob> = None;
+                    let mut moe_job: Option<crate::mat::dev::NemoJob> = None;
                     let mut moe_host: Option<(Vec<f32>, Vec<f32>)> = None;
                     let mut next_prefetched = false;
                     {
@@ -3593,10 +3583,10 @@ impl<'a> NemoModel<'a> {
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF {nt} at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
-                crate::deepseek::mat::TRIPS.swap(0, Relaxed));
+                crate::mat::TRIPS.swap(0, Relaxed));
             eprintln!("  gdp proj {:.0} tail {:.0} wo {:.0} ms", PROJ_NS.swap(0, Relaxed) as f64 / 1e6, TAIL_NS.swap(0, Relaxed) as f64 / 1e6, WO_NS.swap(0, Relaxed) as f64 / 1e6);
             eprintln!("  relu2_chunk {:.0} ms, moe proj {:.0} ms, lat_up {:.0} ms, cpu experts {:.0} ms, join {:.0} ms", R2_NS.swap(0, Relaxed) as f64 / 1e6, M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6, CPU_NS.swap(0, Relaxed) as f64 / 1e6, JOIN_NS.swap(0, Relaxed) as f64 / 1e6);
-            { let t = &crate::deepseek::mat::RELU2_T; eprintln!("  relu2 call: host setup {:.1} ms, queue {:.1} ms, wait+readback {:.1} ms", t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, t[2].swap(0, Relaxed) as f64 / 1e6); }
+            { let t = &crate::mat::RELU2_T; eprintln!("  relu2 call: host setup {:.1} ms, queue {:.1} ms, wait+readback {:.1} ms", t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, t[2].swap(0, Relaxed) as f64 / 1e6); }
             eprintln!("  recurrent cores {:.1} ms, attention {:.1} ms, experts in VRAM {} of {}, admitted {}", CORE_NS.swap(0, Relaxed) as f64 / 1e6, ATT_NS.swap(0, Relaxed) as f64 / 1e6, HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed), ADMITS.swap(0, Relaxed));
             eprintln!("  host stream read {:.1} ms, write {:.1} ms", READ_NS.swap(0, Relaxed) as f64 / 1e6, WRITE_NS.swap(0, Relaxed) as f64 / 1e6);
         }
@@ -3628,7 +3618,7 @@ impl<'a> NemoModel<'a> {
 
     fn forward_dev(&mut self, tok: u32, want: bool, p0: usize, t0: std::time::Instant,
                    taps: Option<(&VerifySnap, &[usize])>) -> Vec<f32> {
-        use crate::deepseek::mat::dev;
+        use crate::mat::dev;
         enum Fin { Host(Vec<f32>, Option<Vec<f32>>), Dev(u64, u64, u64), DenseDev(u64) }
         let cfg = &self.cfg;
         let (h, dk, dv, r) = (cfg.n_group, cfg.d_state, cfg.d_value, HOUSEHOLDER);
@@ -3805,8 +3795,8 @@ impl<'a> NemoModel<'a> {
                             let mut up = up_exps.expert_opt(e, cfg.n_expert, false);
                             let mut down = down_exps.expert_opt(e, cfg.n_expert, false);
                             if self.hot_enabled {
-                                let cached = up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED)
-                                    && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
+                                let cached = up.gpu.is_some_and(|g| g != crate::mat::dev::STAGED)
+                                    && down.gpu.is_some_and(|g| g != crate::mat::dev::STAGED);
                                 if cached {
                                     HOT_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 } else {
@@ -3906,8 +3896,8 @@ impl<'a> NemoModel<'a> {
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF 1 at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips [device streams]", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
-                crate::deepseek::mat::TRIPS.swap(0, Relaxed));
-            { let t = &crate::deepseek::mat::RELU2_T; eprintln!("  relu2 call: host setup {:.1} ms, queue {:.1} ms, wait+readback {:.1} ms", t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, t[2].swap(0, Relaxed) as f64 / 1e6); }
+                crate::mat::TRIPS.swap(0, Relaxed));
+            { let t = &crate::mat::RELU2_T; eprintln!("  relu2 call: host setup {:.1} ms, queue {:.1} ms, wait+readback {:.1} ms", t[0].swap(0, Relaxed) as f64 / 1e6, t[1].swap(0, Relaxed) as f64 / 1e6, t[2].swap(0, Relaxed) as f64 / 1e6); }
             eprintln!("  moe: join {:.1} ms (cpu experts {:.1}, gpu side {:.1}), host routing {:.1} ms", JOIN_NS.swap(0, Relaxed) as f64 / 1e6, CPU_NS.swap(0, Relaxed) as f64 / 1e6, GPUS_NS.swap(0, Relaxed) as f64 / 1e6, ROUTE_NS.swap(0, Relaxed) as f64 / 1e6);
             eprintln!("  relu2_chunk {:.0} ms, moe proj {:.0} ms, lat_up {:.0} ms, experts in VRAM {} of {}, admitted {}", R2_NS.swap(0, Relaxed) as f64 / 1e6,
                 M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6, HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed), ADMITS.swap(0, Relaxed));
@@ -4089,7 +4079,7 @@ impl<'a> NemoModel<'a> {
         };
         if host_attention_gpu_sparse_ready(host_sparse_allowance, ndev_present, device_sparse_admitted, cuda_backend,
                 sel_on, fast(), self.force_host, self.dumping(), shape_ok, gpu_attn_disabled) && il < self.layers.len()
-            && let Some(d) = crate::deepseek::mat::dev::get()
+            && let Some(d) = crate::mat::dev::get()
         {
             // Release the device lock before projecting the attention output.
             let got = d.lock().unwrap().nemo_sparse(&mut kv.sparse, kc, vc, ic, &qp, &iq, &iw, nt, n_kv);
@@ -4148,7 +4138,7 @@ impl<'a> NemoModel<'a> {
         }
         let mut att = vec![0f32; nt * nh * hd];
         if !sel_on && !self.dumping() && !self.force_host && !gpu_attn_disabled && device_kv_admitted
-            && let Some(d) = crate::deepseek::mat::dev::get()
+            && let Some(d) = crate::mat::dev::get()
         {
             let got = { let d = d.lock().unwrap(); d.nemo_attn_chunk(&qp, &kv.k, &kv.v, p0, nt, nh, hd, scale) };
             if let Some(a) = got {
@@ -4227,7 +4217,7 @@ impl<'a> NemoModel<'a> {
             if speed && uses.len() <= cpumin {
                 let up = up_exps.expert_host(e, ne);
                 let down = down_exps.expert_host(e, ne);
-                let cached = crate::deepseek::mat::dev::get().is_some_and(|d| {
+                let cached = crate::mat::dev::get().is_some_and(|d| {
                     let d = d.lock().unwrap();
                     d.resident(up.data) && d.resident(down.data)
                 });
@@ -4235,10 +4225,10 @@ impl<'a> NemoModel<'a> {
             }
             let (up, down) = self.cached_expert(up_exps, down_exps, e);
             // An expert with only one matrix in VRAM streams both: the call needs them on one device.
-            let both = up.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED) && down.gpu.is_some_and(|g| g != crate::deepseek::mat::dev::STAGED);
+            let both = up.gpu.is_some_and(|g| g != crate::mat::dev::STAGED) && down.gpu.is_some_and(|g| g != crate::mat::dev::STAGED);
             if both { (e, uses, up, down) } else { (e, uses, up_exps.expert_host(e, ne).staged(), down_exps.expert_host(e, ne).staged()) }
         }).collect();
-        let resident = exs.iter().filter(|x| x.2.gpu != Some(crate::deepseek::mat::dev::STAGED)).count();
+        let resident = exs.iter().filter(|x| x.2.gpu != Some(crate::mat::dev::STAGED)).count();
         HITS[0].fetch_add(resident as u64, std::sync::atomic::Ordering::Relaxed);
         HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
         if std::env::var_os("STRATA_DS_PROF").is_some() {
@@ -4248,7 +4238,7 @@ impl<'a> NemoModel<'a> {
             let mut bts = [0usize; NB];
             let mut tot = 0usize;
             for x in &exs {
-                if x.2.gpu != Some(crate::deepseek::mat::dev::STAGED) { continue; }
+                if x.2.gpu != Some(crate::mat::dev::STAGED) { continue; }
                 let n = x.1.len();
                 let b = edges.iter().position(|&e| n < e).unwrap_or(NB - 1);
                 cnt[b] += 1;
@@ -4260,7 +4250,7 @@ impl<'a> NemoModel<'a> {
             eprintln!("CHUNK HIST staged experts {} ({} MiB): {}", cnt.iter().sum::<usize>(), tot >> 20, line.join("  "));
         }
         // Staged experts with at most `STRATA_NEMO_CPUMIN` token uses run on the CPU concurrently with the GPU groups.
-        let staged = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu == Some(crate::deepseek::mat::dev::STAGED);
+        let staged = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu == Some(crate::mat::dev::STAGED);
         let (cpu_exs, gpu_exs): (Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>, Vec<&(usize, &Vec<(usize, usize)>, Mat, Mat)>) =
             exs.iter().partition(|x| cpumin > 0 && staged(x) && x.1.len() <= cpumin);
         let budget = 192usize << 20;
@@ -4279,7 +4269,7 @@ impl<'a> NemoModel<'a> {
             while i < exs.len() {
                 let (mut j, mut bytes) = (i, 0usize);
                 while j < exs.len() && (j == i || bytes + exs[j].2.data.len() + exs[j].3.data.len() <= budget) {
-                    if exs[j].2.gpu == Some(crate::deepseek::mat::dev::STAGED) { bytes += exs[j].2.data.len() + exs[j].3.data.len(); }
+                    if exs[j].2.gpu == Some(crate::mat::dev::STAGED) { bytes += exs[j].2.data.len() + exs[j].3.data.len(); }
                     j += 1;
                 }
                 let g = &exs[i..j];
@@ -4288,10 +4278,10 @@ impl<'a> NemoModel<'a> {
                 let t_r2 = std::time::Instant::now();
                 let got = if self.device_moe {
                     let pairs: Vec<Vec<_>> = g.iter().map(|x| x.1.iter().map(|&(t, kk)| (t, kk, sels[t][kk].1)).collect()).collect();
-                    crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
+                    crate::mat::relu2_chunk(&ups, &downs, &pairs, lat, k, RELU_CLAMP)
                 } else { None };
                 let iq_rows = || {
-                    let dev = crate::deepseek::mat::dev::get()?;
+                    let dev = crate::mat::dev::get()?;
                     let counts: Vec<_> = g.iter().map(|x| x.1.len()).collect();
                     let ids: Vec<_> = g.iter().flat_map(|x| x.1.iter().map(|&(t, _)| t as i32)).collect();
                     let mut h = dev.lock().unwrap().nemo_iq_rows(&ups, &counts, Some(&ids), lat)?;
@@ -4394,13 +4384,13 @@ impl<'a> NemoModel<'a> {
             .and_then(|f| f.bias.as_ref()).map(|b| b.addr());
         let routed_dev = if nt > 1 && !self.dumping() && self.device_moe && (bias_dev.is_some() || il >= self.layers.len())
             && std::env::var_os("STRATA_NEMO_NOGPUROUTE").is_none() {
-            let dev = || crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap());
+            let dev = || crate::mat::dev::get().map(|d| d.lock().unwrap());
             dev().and_then(|d| d.nemo_moe_chunk_route(gate_inp, lat_down, up_sh, down_sh, routed, curs, nt, RELU_CLAMP,
                 bias_dev.unwrap_or(0), if bias_dev.is_some() { None } else { Some(bias) }, cfg.n_used, cfg.weights_norm, cfg.weights_scale))
         } else { None };
         let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if self.device_moe && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none()
             && routed_dev.is_none() {
-            let dev = || crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap());
+            let dev = || crate::mat::dev::get().map(|d| d.lock().unwrap());
             if nt == 1 && nt < gpu_moe_min() {
                 dev().and_then(|d| d.nemo_moe_in(gate_inp, lat_down, up_sh, down_sh, &routed[..gate_inp.cols], curs, RELU_CLAMP))
             } else if nt > 1 {
@@ -4467,7 +4457,7 @@ impl<'a> NemoModel<'a> {
             for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
         }
         ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        let big = nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
+        let big = nt >= gpu_moe_min() && crate::mat::dev_info().is_some();
         if big { self.count_uses(il, nt, &by_e); }
         let (sums, shared): (Vec<Vec<f32>>, Vec<f32>) = if big {
             self.moe_experts_chunk(&by_e, &sels, &lat, &sh_act, up_exps, down_exps, down_sh, pre_shared)
@@ -4488,7 +4478,7 @@ impl<'a> NemoModel<'a> {
             // The cache follows what the text routes to: the most used of the experts that missed may take the slots of
             // a less used resident one (`Dev::admit`, one expert a layer at most). `STRATA_NEMO_NOADMIT=1` and
             // `--fixed-experts` turn it off.
-            if !self.fixed && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
+            if !self.fixed && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::mat::dev::get() {
                 let mut d = d.lock().unwrap();
                 let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
                 let miss: Vec<usize> = (0..exs.len()).filter(|&i| !resident(&exs[i])).collect();
@@ -4518,7 +4508,7 @@ impl<'a> NemoModel<'a> {
                 let t_join = std::time::Instant::now();
                 let (gsum, cpu_out) = rayon::join(|| {
                     let t = std::time::Instant::now();
-                    let r = if g.is_empty() { Some(vec![0f32; nt * nl]) } else { crate::deepseek::mat::relu2_chunk(&ups, &downs, &pairs, &lat, cfg.n_used, RELU_CLAMP) };
+                    let r = if g.is_empty() { Some(vec![0f32; nt * nl]) } else { crate::mat::relu2_chunk(&ups, &downs, &pairs, &lat, cfg.n_used, RELU_CLAMP) };
                     GPUS_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     r
                 }, || { let t = std::time::Instant::now(); let r = cpu_run(&c); CPU_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); r });

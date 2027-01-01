@@ -61,7 +61,7 @@ The release binary picks the new paths when opening an Apple integrated GPU. Eac
 | `STRATA_VK_NEMO_ATTEND_SPLIT` | 1 | Split-KV GQA-16 shared-KV sparse attention at `nt == 1` (`1.46×` faster: `458 → 314 µs`). Set `0` to disable. |
 | `STRATA_VK_OLD_MINP` | 0 | Set `1` to restore legacy atomic `nemo_minp_filter` instead of lock-free `nemo_minp_pack`. |
 | `STRATA_NEMO_GUIDED_FORCED` | 1 | Draft 4–7 unambiguous grammar-forced literal JSON/tool-call tokens (including optional-`ws` skipping) with exact masked verification. Set `0` to disable. |
-| `STRATA_NEMO_COUPLED` | 0 | Opt-in coupled Gumbel-max sampling. Kept OFF by default because DFlash2 samples proposals independently from `q`, so coupled verification lowered tool-enabled `temp=1` acceptance (`47.6% → 40.4%`). |
+| `STRATA_NEMO_COUPLED` | 0 (launcher: 1) | Coupled Gumbel-max sampling with Splash's `kDraftNoise = 0.5`. Engine default OFF unless `=1`; `nemo-launcher` and `run-nemochonk-q3.sh` enable it by default (measured `+6.4%`–`+7.5%` on sampled prose/code). |
 | `STRATA_VK_NEMO_HEAD_SCREEN` | 0 | Opt-in RaBitQ 2-bit screened `Q5_K` LM head (`+~200 MiB` VRAM, slightly slower at matched 24/28 residency). |
 | `STRATA_NEMO_ROUTE_EARLY` | 0 | Opt-in mid-layer router readback prefetch for staged layers (stalled `prose` on M1 Max). |
 | `STRATA_VK_NEMO_INDEX_FILTER` | 0 | Opt-in exact sampled-threshold filtered Lightning Indexer (overflowed to dense on `0.0` ReLU ties). |
@@ -118,7 +118,8 @@ The profile sets `preload_layers=28` and `zero_copy_mb=15360` with
    1,476 MiB before `MXFP4` 1,632 MiB) so a fixed RAM/pin budget covers the
    most layers with the lowest `user_unreclaimable` footprint.
 3. The extra adaptive reserve margin is configurable via
-   `STRATA_NEMO_ADAPTIVE_MARGIN_MB` (default `256` MiB, clamped `0..=4096`),
+   `STRATA_NEMO_ADAPTIVE_MARGIN_MB` (engine default `256` MiB, clamped `0..=16384`;
+   launcher/`run-nemochonk-q3.sh` default `512` MiB),
    single-counted on `reserve` (instead of double-taxing `+1024` MiB on both
    `reserve` and Vulkan `needed`).
 4. In adaptive mode, a `Headroom` refusal skips the oversized layer and

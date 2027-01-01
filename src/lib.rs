@@ -12,6 +12,7 @@ pub fn ctx_limit(trained: usize) -> usize {
     match CTX.load(std::sync::atomic::Ordering::Relaxed) { 0 => trained, n => n }
 }
 pub mod config;
+pub mod env;
 pub mod spark;
 pub mod gguf;
 pub mod quant;
@@ -38,6 +39,7 @@ pub mod update;
 pub mod mcp;
 pub mod sandbox;
 pub mod chats;
+pub mod mat;
 pub mod deepseek;
 pub mod gemma4;
 pub mod glm;

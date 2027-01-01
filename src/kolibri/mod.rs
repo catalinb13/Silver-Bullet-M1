@@ -1,7 +1,7 @@
 //! Aleph Alpha Kolibri 1.1 (`kolibri1`): sliding-window layers with RoPE, every fifth layer a sparse layer without
 //! positions that attends the best keys of an indexer over K/V rounded to NVFP4, some sparse layers reading the K/V
 //! of an earlier one; a dense FFN in the leading layers, then a sigmoid-routed MoE with a shared expert.
-//! CPU forward that mirrors llama.cpp `src/models/kolibri1.cpp`; matvecs and routed experts reuse `deepseek::mat`.
+//! CPU forward that mirrors llama.cpp `src/models/kolibri1.cpp`; matvecs and routed experts reuse `crate::mat`.
 pub mod chat;
 pub mod forward;
 

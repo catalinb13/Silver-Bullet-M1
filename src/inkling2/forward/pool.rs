@@ -5,7 +5,7 @@
 use super::*;
 use super::worker::{HostExperts, InkWorker};
 use crate::backend::{Buf, GpuTensor};
-use crate::deepseek::mat::dev::{self, SlabBuf};
+use crate::mat::dev::{self, SlabBuf};
 use crate::quant::GgmlType;
 use std::sync::Arc;
 
@@ -163,7 +163,7 @@ impl Pool {
         // the K/V rows to the context and the decode and prefill buffers still need (`state`): those are allocated
         // after the pool, out of this room.
         let total: usize = kinds.iter().map(|k| k.1 * ne * k.2.len()).sum();
-        let floor = pool_floor(f_res, crate::deepseek::mat::dev_margin(), state);
+        let floor = pool_floor(f_res, crate::mat::dev_margin(), state);
         let free = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(floor);
         let room = d.budget_left().saturating_sub(b_res).min(free);
         let frac = (room as f64 / total.max(1) as f64).min(1.0);

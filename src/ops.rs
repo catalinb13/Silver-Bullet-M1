@@ -838,6 +838,21 @@ impl Sampler {
     }
 }
 
+/// Dump `v` to `$dump_env/{name}[-{il}].f32` (little-endian) and/or print a summary line when `trace` is set.
+pub fn trace_vec(dump_env: &str, trace: bool, name: &str, il: i32, v: &[f32]) {
+    if let Ok(dir) = std::env::var(dump_env) {
+        use std::io::Write;
+        let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
+    }
+    if trace {
+        let n = v.len();
+        let f = |i: usize| format!("{:12.4}", v[i]);
+        eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -64,7 +64,7 @@ impl Head<'_> {
 fn load_head<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> Result<Mat<'a>> {
     let mut m = Mat::load_host(g, name)?;
     let src = m.data;
-    let device_backend = crate::deepseek::mat::dev_info().map(|(backend, ..)| backend);
+    let device_backend = crate::mat::dev_info().map(|(backend, ..)| backend);
     let repack_eligible = fp8_repack_eligible(name, &m);
     let heap = if repack_eligible && let Some(b) = repack_fp8(name, &m) {
         let mut p = packs.borrow_mut();
@@ -77,7 +77,7 @@ fn load_head<'a>(g: &'a Gguf, name: &str, packs: &std::cell::RefCell<Packs>) -> 
         anyhow::ensure!(gpu_ok(m.ty, backend, false),
             "{name} is {}, which has no {backend} kernels (STRATA_DS_GPU=0 runs the model on the CPU)", m.ty.name());
     }
-    m.gpu = if let Some(d) = crate::deepseek::mat::dev::get() {
+    m.gpu = if let Some(d) = crate::mat::dev::get() {
         let mut d = d.lock().unwrap();
         if heap { d.upload_heap(src, m.data, m.ty, m.rows, m.cols, m.scale) } else { d.upload(m.data, m.ty, m.rows, m.cols, m.scale) }
     } else { None };
@@ -143,7 +143,7 @@ impl<'a> NemoModel<'a> {
         // device kernels read; otherwise every draft runs them from the mapped file on the CPU.
         if std::env::var("STRATA_NEMO_PRELOAD_EXPERTS").as_deref() != Ok("0")
             && let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &head.layer.ffn
-            && let Some(d) = crate::deepseek::mat::dev::get()
+            && let Some(d) = crate::mat::dev::get()
         {
             let ne = self.cfg.n_expert;
             let mut dev = d.lock().unwrap();
@@ -264,7 +264,7 @@ impl<'a> NemoModel<'a> {
             None => 65536.min(self.out_w.rows),
         };
         let mut logits = vec![0f32; head_rows];
-        let limited = head_rows < self.out_w.rows && crate::deepseek::mat::dev::get().is_some_and(|d| {
+        let limited = head_rows < self.out_w.rows && crate::mat::dev::get().is_some_and(|d| {
             d.lock().unwrap().gemv_rows_limited(&self.out_w, head_rows, &cur, &mut logits)
         });
         if !limited {
@@ -273,7 +273,7 @@ impl<'a> NemoModel<'a> {
         }
         let logit_ms = t_logit.elapsed().as_secs_f64() * 1e3;
         // The head shares the card's scratch and cache with the trunk; finish its queued work before the next trunk pair.
-        if let Some(d) = crate::deepseek::mat::dev::get() { let _ = d.lock().unwrap().parts[0].be.sync(); }
+        if let Some(d) = crate::mat::dev::get() { let _ = d.lock().unwrap().parts[0].be.sync(); }
         if std::env::var_os("STRATA_NEMO_MTP_TRACE").is_some() {
             eprintln!("mtp head_run rows={rows} want=true {:.1} ms (prep {:.1} attn {:.1} moe {:.1} logit {:.1} head_rows {head_rows} limited {limited})",
                 t_head.elapsed().as_secs_f64() * 1e3, prep_ms, att_ms, moe_ms, logit_ms);
@@ -412,7 +412,7 @@ impl<'a> NemoModel<'a> {
             let l1 = logits[..nv].to_vec();
             let n = self.cfg.n_embd;
             let cur = {
-                let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+                let d = crate::mat::dev::get().unwrap().lock().unwrap();
                 d.parts[0].be.get::<f32>(&self.mtp_vsnap.as_ref().unwrap().cur_buf, 0, 2 * n)?
             };
             self.rows = cur.chunks_exact(n).map(|c| c.to_vec()).collect();
@@ -465,7 +465,7 @@ impl<'a> NemoModel<'a> {
             let vs = self.mtp_vsnap.take().expect("nemochonk: MTP verify snapshot");
             self.rollback_verify(&vs, snap.p - 1, 1);
             // The restore is a batched dispatch: finish it before the replacement token's forward reuses the state.
-            if let Some(d) = crate::deepseek::mat::dev::get() { let _ = d.lock().unwrap().parts[0].be.sync(); }
+            if let Some(d) = crate::mat::dev::get() { let _ = d.lock().unwrap().parts[0].be.sync(); }
             self.mtp_vsnap = Some(vs);
         } else {
             self.rec = snap.rec.expect("nemochonk: MTP host rec snapshot");

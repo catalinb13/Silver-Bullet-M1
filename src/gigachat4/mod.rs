@@ -1,7 +1,7 @@
 //! SberDevices GigaChat 4 (`gigachat4`): three Gated DeltaNet layers, then one MLA layer (absorbed, one latent K/V
 //! head) with a lightning indexer that picks the keys of a long context; every norm is a gated RMS norm; a dense FFN
 //! in the leading layer, then a sigmoid-routed MoE with a shared expert and clamped SwiGLU; soft-capped logits.
-//! CPU forward that mirrors llama.cpp `src/models/gigachat4.cpp`; matvecs and routed experts reuse `deepseek::mat`.
+//! CPU forward that mirrors llama.cpp `src/models/gigachat4.cpp`; matvecs and routed experts reuse `crate::mat`.
 //! The MTP block (the last layer of the file) drafts a token a step when `MTP` is on (`--mtp`).
 pub mod chat;
 pub mod forward;

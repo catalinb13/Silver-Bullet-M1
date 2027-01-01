@@ -2,7 +2,7 @@
 //! `STRATA_DS_DUMP` output lines up with `llama-eval-callback`). Decode is one token at a time; prefill runs a chunk
 //! of prompt tokens layer by layer, so a routed expert is read once for all the tokens that picked it.
 use super::Hy4Config;
-use crate::deepseek::mat::{Mat, matvec_many, matvec_many_opt, matvec_rows, vec_f32};
+use crate::mat::{Mat, matvec_many, matvec_many_opt, matvec_rows, vec_f32};
 use crate::deepseek::ops::{Rope, hc_collapse, rms_norm, rms_norm_w, swiglu_clamp};
 use crate::gguf::Gguf;
 use crate::quant::GgmlType;
@@ -151,10 +151,10 @@ pub(crate) fn run_experts(list: &[(Mat, Mat, Mat, f32)], x: &[f32], clamp: f32, 
             // Host experts: every gate and up row in one parallel pass, then every down row in another (the dots of
             // `Mat::matvec`, so the same bits): two pool wake-ups a layer instead of three an expert.
             let gu: Vec<Mat> = list.iter().flat_map(|e| [e.0, e.1]).collect();
-            if let Some(y) = crate::deepseek::mat::matvec_many_cpu_shared(&gu, x) {
+            if let Some(y) = crate::mat::matvec_many_cpu_shared(&gu, x) {
                 let a: Vec<Vec<f32>> = y.chunks_exact(2 * nf).map(|c| c[..nf].iter().zip(&c[nf..]).map(|(g, u)| act(*g, *u, clamp)).collect()).collect();
                 let downs: Vec<Mat> = list.iter().map(|e| e.2).collect();
-                if let Some(dy) = crate::deepseek::mat::matvec_many_cpu(&downs, &a.iter().map(|a| a.as_slice()).collect::<Vec<_>>()) {
+                if let Some(dy) = crate::mat::matvec_many_cpu(&downs, &a.iter().map(|a| a.as_slice()).collect::<Vec<_>>()) {
                     for (e, d) in list.iter().zip(dy.chunks_exact(nl)) {
                         for j in 0..nl { mix[j] += e.3 * d[j]; }
                     }
@@ -240,7 +240,7 @@ struct DeviceKeys {
 
 impl DeviceKeys {
     fn attention(&mut self, owner: &Mat, base: usize, all: &[f32], qn: &[f32], q: &[f32], sinks: &[f32], idx: &[u32], nt: usize) -> Option<Vec<f32>> {
-        use crate::deepseek::mat::dev;
+        use crate::mat::dev;
         let dev = dev::get()?.lock().unwrap();
         let p = dev.parts.get(dev.part_of(owner).unwrap_or(0))?;
         let be = &p.be;
@@ -274,7 +274,7 @@ fn mix_attention(cache: &mut DeviceKeys, cfg: &Hy4Config, l: &Layer, all: &[f32]
         && qn.len() == nt * nh * kr && q.len() == nt * nh * kl && qn.len() <= i32::MAX as usize
         && l.sinks.len() == nh && all.len() <= u32::MAX as usize
         && (nt > 1 || p0 >= 256) && std::env::var_os("STRATA_LLAMA_NUMERICS").is_none()
-        && std::env::var("STRATA_HY4_ATTN").as_deref() != Ok("0") && crate::deepseek::mat::dev::get().is_some() {
+        && std::env::var("STRATA_HY4_ATTN").as_deref() != Ok("0") && crate::mat::dev::get().is_some() {
         let mut idx = vec![0u32; nt + 1];
         for (t, sel) in sels.iter().enumerate() {
             let pos = p0 + t;
@@ -353,7 +353,7 @@ impl<'a> Hy4Model<'a> {
         };
         // Include grouped K/V projections, exclude routed stacks and host-only vectors.
         let mut sizes = vec![0; cfg.n_layer];
-        if let Some(device) = crate::deepseek::mat::dev::get() {
+        if let Some(device) = crate::mat::dev::get() {
             let mut d = device.lock().unwrap();
             if d.parts.len() > 1 {
                 for (name, tensor) in &g.tensors {
@@ -369,7 +369,7 @@ impl<'a> Hy4Model<'a> {
         }
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for (il, size) in sizes.into_iter().enumerate() {
-            if size > 0 { crate::deepseek::mat::dev_pick(size); }
+            if size > 0 { crate::mat::dev_pick(size); }
             let m = |n: &str| Mat::load(g, &format!("blk.{il}.{n}.weight"));
             let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}.weight"));
             let nh = cfg.n_head[il];
@@ -483,17 +483,7 @@ impl<'a> Hy4Model<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
+        crate::ops::trace_vec("STRATA_DS_DUMP", self.trace, name, il, v);
     }
 
     /// Hyper-connection mixes of the 4 streams: `w.f` on the RMS-normed flat state.
@@ -813,7 +803,7 @@ impl<'a> Hy4Model<'a> {
             let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
-        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
+        if crate::mat::dev_info().is_none() { return (1.0, true); }
         (fixed.unwrap_or(self.cpu_share.get()).clamp(0.0, 1.0), fixed.is_some())
     }
 
@@ -1052,7 +1042,7 @@ impl<'a> Hy4Model<'a> {
         }
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
-            let ex = &crate::deepseek::mat::EX_LOOKUPS;
+            let ex = &crate::mat::EX_LOOKUPS;
             eprintln!("PROF pos {pos}: {:.0} ms (attn {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2}",
                 t0.elapsed().as_secs_f64() * 1e3, t_attn * 1e3, t_ffn * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get());
         }

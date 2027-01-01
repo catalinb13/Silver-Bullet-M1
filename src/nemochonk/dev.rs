@@ -5,7 +5,7 @@
 //! Valid for a context of at most `CTX` keys, the model's indexer `top_k`: until then the indexer keeps every key, so
 //! the attention needs no selection.
 use crate::backend::Buf;
-use crate::deepseek::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
+use crate::mat::{Mat, dev::{Dev, NemoGdp, STAGED}};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Dense causal limit. Longer sequences require sparse index selection.
@@ -246,7 +246,7 @@ impl NemoDev {
     pub fn ffn_in(&self, d: &Dev, il: usize, eps: f32) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
         let f = self.layers[il].ffn.as_ref()?;
         be(d).nemo_read(Self::a(&self.xs), f.hc.read(), Self::a(&f.norm), Self::a(&self.fin), self.n, eps).ok()?;
-        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        crate::mat::TRIPS.fetch_add(1, Relaxed);
         let n = self.n;
         let mut v = be(d).get::<f32>(&self.fin, 0, if f.route.is_some() { 2 * n } else { n }).ok()?;
         let routed = f.route.is_some().then(|| v.split_off(n));
@@ -270,7 +270,7 @@ impl NemoDev {
         let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
         p.be.nemo_read(xs_addr, Self::a(&self.head_read), Self::a(&self.out_norm), Self::a(&self.cur), self.n, eps).ok()?;
         p.be.gemv(&ts[0], Self::a(&self.cur), Self::a(&self.logits)).ok()?;
-        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        crate::mat::TRIPS.fetch_add(1, Relaxed);
         let y = p.be.get::<f32>(&self.logits, 0, out_w.rows).ok()?;
         drop(owned);
         Some(y)
@@ -331,7 +331,7 @@ impl NemoDev {
     pub fn kv_down(&self, d: &Dev, il: usize, rows: usize, dims: AttnDims) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         use half::f16;
         let kv = self.layers[il].kv.as_ref()?;
-        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        crate::mat::TRIPS.fetch_add(1, Relaxed);
         let b = be(d);
         if self.f16_kv {
             let f = |v: Vec<u16>| v.into_iter().map(|u| f16::from_bits(u).to_f32()).collect::<Vec<f32>>();

@@ -1,6 +1,6 @@
 //! Hy4 expert routing. Keep all three projections on the same device, including
 //! when some matrices have to be staged. Each device owns its stream and scratch.
-use crate::deepseek::mat::{
+use crate::mat::{
     Mat,
     dev::{self, Dev, Part, STAGED},
 };
@@ -86,9 +86,9 @@ impl Placement {
         if self.devices <= 1 {
             return match prompt {
                 Some((pairs, k)) => {
-                    crate::deepseek::mat::swiglu_chunk(gates, ups, downs, &pairs, x, k, lim)
+                    crate::mat::swiglu_chunk(gates, ups, downs, &pairs, x, k, lim)
                 }
-                None => crate::deepseek::mat::swiglu_experts(gates, ups, downs, x, 1, lim),
+                None => crate::mat::swiglu_experts(gates, ups, downs, x, 1, lim),
             };
         }
         let (mut pairs, k) = prompt.map_or((vec![], 0), |p| p);
@@ -229,7 +229,7 @@ fn combine_device_outputs_with_an_idle_card() {
 #[test]
 #[ignore = "needs two open devices and Hy4.1 weights"]
 fn split_experts_match_one_device() {
-    use crate::{deepseek::mat, gguf::Gguf};
+    use crate::{gguf::Gguf, mat};
     let path = std::env::var("STRATA_HY41_MODEL").unwrap();
     let g = Gguf::open(std::path::Path::new(&path)).unwrap();
     let ne = super::Hy4Config::from_gguf(&g).unwrap().n_expert;

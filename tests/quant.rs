@@ -219,7 +219,7 @@ fn nvfp4_and_f8_e4m3_blocks() {
 
     // A matrix's scalar `.scale` multiplies every row, and an expert cut out of it keeps it.
     let raw_exps = [&blk[..], &blk[..]].concat();
-    let mat3d = rusting_strata::deepseek::mat::Mat { data: &raw_exps, ty: GgmlType::NVFP4, rows: 2, cols: 64, cpu: true, gpu: None, scale: -2.0 };
+    let mat3d = rusting_strata::mat::Mat { data: &raw_exps, ty: GgmlType::NVFP4, rows: 2, cols: 64, cpu: true, gpu: None, scale: -2.0 };
     let mut r1 = [0f32; 64];
     mat3d.expert_host(1, 2).row_into(0, &mut r1);
     assert_eq!(r1[0], -4.0);
@@ -229,7 +229,7 @@ fn nvfp4_and_f8_e4m3_blocks() {
 /// work chunk, so a chunk covers the end of one matrix and the start of the next.
 #[test]
 fn matvec_many_cpu_matches_matvec() {
-    use rusting_strata::deepseek::mat::{Mat, matvec_many_cpu};
+    use rusting_strata::mat::{Mat, matvec_many_cpu};
     let cols = 64;
     let mut seed = 7u32;
     let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 16) as u8 };

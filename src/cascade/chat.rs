@@ -86,7 +86,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> Result<()> {
         crate::say!("prompt tokens: {ids:?}, output tokens: {out:?}");
         crate::say!(
             "GPU (backend, expert matrices, bytes): {:?}",
-            crate::deepseek::mat::dev_info()
+            crate::mat::dev_info()
         );
     }
     Ok(())

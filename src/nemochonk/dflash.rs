@@ -2,7 +2,7 @@
 //! Runs directly on NemoChonk's Vulkan device, reusing target `tok_embd` and `out_w` (`output.weight`) with zero duplication.
 //! Supports `no_rope_layers`, per-layer sliding-window bidirectional attention, `GroupedDynamicCausalConv`, and `CandidateSelector`.
 use crate::backend::{Buf, GpuTensor};
-use crate::deepseek::mat::{Mat, dev::{self, Dev}};
+use crate::mat::{Mat, dev::{self, Dev}};
 use crate::gguf::Gguf;
 use crate::ops::Sampler;
 use crate::quant::GgmlType;

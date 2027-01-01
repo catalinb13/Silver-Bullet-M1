@@ -604,9 +604,9 @@ fn suffix_decode(
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0
         && std::env::var("STRATA_NEMO_GUIDED_FORCED").as_deref() != Ok("0");
     let trace = std::env::var_os("STRATA_NEMO_NGRAM_TRACE").is_some();
-    // Coupled Gumbel-max sampling with Splash's `kDraftNoise = 0.5` draft-side damping
-    // (`STRATA_NEMO_COUPLED=1` / `0` to disable). Preserves the exact target distribution.
-    let coupled_on = std::env::var("STRATA_NEMO_COUPLED").as_deref() == Ok("1");
+    // Coupled Gumbel-max sampling with Splash's `kDraftNoise = 0.5` draft-side damping.
+    // Engine default OFF unless `STRATA_NEMO_COUPLED=1` (launcher / run-nemochonk-q3.sh enable it by default).
+    let coupled_on = crate::env::flag("STRATA_NEMO_COUPLED");
     let coupled_key = (coupled_on && smp.temp > 0.0 && smp.top_k == 0 && smp.top_p >= 1.0 && can_spec)
         .then(|| super::coupled::CoupledKey::from_seed(smp.rng));
     let steer_ban = steer.ban;
@@ -772,6 +772,11 @@ fn make_ngram(cfg: NgramConfig, tok: &Tokenizer, n_vocab: usize) -> Result<Optio
     Ok(Some(NgramDrafter::new(cfg, Some(tok))?))
 }
 
+/// Resolve `STRATA_DFLASH_BLOCK` (default 4), clamped to `2..=max_block`.
+fn dflash_block(max_block: usize) -> usize {
+    crate::env::parse_or("STRATA_DFLASH_BLOCK", 4).clamp(2, max_block)
+}
+
 fn snap_width_for(blk: usize, ngram_nt: usize) -> usize { snap_width(blk).max(ngram_nt) }
 
 // Match the committed suffix plus the pending anchor. Prefer recent ties.
@@ -854,14 +859,14 @@ fn spec_decode(
     n: usize,
     mut piece: impl FnMut(Part, &str) -> bool,
 ) -> Result<(Vec<u32>, bool, Drafted)> {
-    use crate::deepseek::mat::dev;
+    use crate::mat::dev;
     let eos = tok.eos_ids();
     let ngram_cap = ngram.as_ref().map_or(0, |ng| ng.cfg.draft_max.min(snap.cap.saturating_sub(1)));
     let (mut parts, mut out) = (Parts::new(tok), Vec::new());
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
-    let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
-    let prof = std::env::var_os("STRATA_DFLASH_PROF").is_some();
+    let blk = dflash_block(df.block_size);
+    let prof = crate::env::is_set("STRATA_DFLASH_PROF");
     let controller_on = std::env::var("STRATA_DFLASH_CONTROLLER").is_ok_and(|v| {
         matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
     });
@@ -890,9 +895,9 @@ fn spec_decode(
 
     let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
-    // Coupled Gumbel-max sampling with Splash's `kDraftNoise = 0.5` draft-side damping
-    // (`STRATA_NEMO_COUPLED=1` / `0` to disable). Preserves the exact target distribution.
-    let coupled_on = std::env::var("STRATA_NEMO_COUPLED").as_deref() == Ok("1");
+    // Coupled Gumbel-max sampling with Splash's `kDraftNoise = 0.5` draft-side damping.
+    // Engine default OFF unless `STRATA_NEMO_COUPLED=1` (launcher / run-nemochonk-q3.sh enable it by default).
+    let coupled_on = crate::env::flag("STRATA_NEMO_COUPLED");
     let coupled_key = (coupled_on && smp.temp > 0.0 && smp.top_k == 0 && smp.top_p >= 1.0 && can_spec)
         .then(|| super::coupled::CoupledKey::from_seed(smp.rng));
     if prof && smp.temp > 0.0 {
@@ -1763,7 +1768,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
                 && start <= ids.len().saturating_sub(width) && ids.len() <= kv_cap, "invalid greedy draft replay bounds");
             let (_, taps) = m.prefill_with_taps_all(&ids, &df.target_layers)?;
             let stride = m.cfg.n_embd * df.target_layers.len();
-            let device = crate::deepseek::mat::dev::get().context("missing device")?;
+            let device = crate::mat::dev::get().context("missing device")?;
             let d = device.lock().unwrap();
             let buf = d.small_f32(&taps).context("draft replay tap upload")?;
             for rms in [0.0f32, 1e-5, 2e-5, 3e-5, 4e-5, 5e-5, 6e-5] {
@@ -1808,13 +1813,13 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
             let snap = m.init_verify_snap(16, df.target_layers.len())?;
             let taps = df.target_layers.clone();
             m.prefill_with_taps(&ids[..4], &taps, |d, addr, nt| df.commit_ctx_dev(d, addr, nt))?;
-            let device = crate::deepseek::mat::dev::get().context("missing device")?;
+            let device = crate::mat::dev::get().context("missing device")?;
             device.lock().unwrap().parts[0].be.sync()?;
             struct ResetReplay;
             impl Drop for ResetReplay {
                 fn drop(&mut self) {
-                    crate::deepseek::mat::dev::REPLAY_CONV.set(None);
-                    crate::deepseek::mat::dev::REPLAY_FUSE.set(None);
+                    crate::mat::dev::REPLAY_CONV.set(None);
+                    crate::mat::dev::REPLAY_FUSE.set(None);
                 }
             }
             let _reset = ResetReplay;
@@ -1824,10 +1829,10 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
                     // off, on, on, off: adjacent pairs cancel any linear drift with context length.
                     let on = matches!(iter % 4, 1 | 2);
                     if modes.iter().any(|m| m == "conv4") {
-                        crate::deepseek::mat::dev::REPLAY_CONV.set(Some(on));
+                        crate::mat::dev::REPLAY_CONV.set(Some(on));
                     }
                     if modes.iter().any(|m| m == "combine") {
-                        crate::deepseek::mat::dev::REPLAY_FUSE.set(Some(on));
+                        crate::mat::dev::REPLAY_FUSE.set(Some(on));
                     }
                     for (flag, name) in [
                         ("STRATA_VK_NO_HEAD_ARGMAX", "head"),
@@ -1881,7 +1886,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
             }
             return Ok(());
         }
-        let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, df.block_size);
+        let blk = dflash_block(df.block_size);
         let snap = m.init_verify_snap(snap_width_for(blk, ngram_nt), df.target_layers.len())?;
         let taps = df.target_layers.clone();
         let logits = m.prefill_with_taps(&ids, &taps, |d, addr, nt| df.commit_prompt(d, addr, nt, ids.len()))?;
@@ -2095,7 +2100,7 @@ impl PrefixCache {
         let sb = slot.byte_len();
         if sb > self.max_bytes { return; }
         // Keep at least 2 GiB host headroom before retaining snapshots.
-        if let Some(avail) = crate::deepseek::mat::dev::mem_available_opt() && avail < sb.saturating_add(2usize << 30) {
+        if let Some(avail) = crate::mat::dev::mem_available_opt() && avail < sb.saturating_add(2usize << 30) {
             return;
         }
         if let Some(pos) = self.slots.iter().position(|s| s.toks == slot.toks) {
@@ -2148,7 +2153,7 @@ fn capture_slot(
     if !m.can_prefix_cache() || m.toks.is_empty() { return None; }
     let gdn = m.save_gdn_snap()?;
     let df_snap = if let Some(d) = df && d.pos == m.toks.len() {
-        let dev_arc = crate::deepseek::mat::dev::get()?;
+        let dev_arc = crate::mat::dev::get()?;
         let dev = dev_arc.lock().unwrap();
         d.save_snap(&dev).ok()
     } else {
@@ -2182,7 +2187,7 @@ fn restore_draft(
 ) -> bool {
     let Some(d) = draft else { return false };
     if let Some(ds) = snap && ds.pos == pos
-        && let Some(dev) = crate::deepseek::mat::dev::get()
+        && let Some(dev) = crate::mat::dev::get()
         && d.restore_snap(&dev.lock().unwrap(), ds).is_ok()
     {
         return true;
@@ -2233,7 +2238,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
     };
     let snap = match df.as_ref() {
         Some(d) => {
-            let blk: usize = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(4).clamp(2, d.block_size);
+            let blk = dflash_block(d.block_size);
             crate::say!("nemochonk: effective context {max_ctx}, DFlash block {blk}, suffix/ngram cap {}", ngram_nt.saturating_sub(1));
             Some(m.init_verify_snap(snap_width_for(blk, ngram_nt), d.target_layers.len())?)
         }
@@ -2317,7 +2322,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                 let room_ok = room_for(est_bytes);
                 if room_ok && let (Some(gdn), Some(kv)) = (m.save_gdn_snap(), m.save_kv_prefix(backup_rows)) {
                     let df_snap = if let Some(d) = df.as_ref() && d.pos == m.toks.len() {
-                        crate::deepseek::mat::dev::get().and_then(|arc| d.save_snap(&arc.lock().unwrap()).ok())
+                        crate::mat::dev::get().and_then(|arc| d.save_snap(&arc.lock().unwrap()).ok())
                     } else { None };
                     side_backup = Some(SideBackup {
                         toks: m.toks.clone(),
@@ -2361,7 +2366,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
             parked.free_ram_for(0);
             let pc_best = pcache.best_match(&ids, m.kv_prefix_len()).map(|i| (i, pcache.slots[i].toks.len()));
             let staging_budget = if parked.disk.is_empty() { 0 } else {
-                crate::deepseek::mat::dev::mem_available_opt().unwrap_or(0).saturating_sub(super::parking::park_headroom_bytes())
+                crate::mat::dev::mem_available_opt().unwrap_or(0).saturating_sub(super::parking::park_headroom_bytes())
             };
             let pk_best = parked.best_available(&ids, staging_budget);
             let pc_len = pc_best.map_or(0, |(_, l)| l);
@@ -2773,13 +2778,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         if calls.is_none() && !bodies.is_empty() { tail += hold.push(&bodies.iter().map(|b| format!("{CALLS}{b}")).collect::<String>()); }
         tail += hold.rest();
         let done = if client_gone { "cancelled" } else if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
-        let calls_json = |calls: &[(String, String)], stream: bool| -> Vec<serde_json::Value> {
-            calls.iter().enumerate().map(|(k, (f, a))| {
-                let mut c = json!({"id": crate::serve::call_id(), "type": "function", "function": {"name": f, "arguments": a}});
-                if stream { c["index"] = k.into(); }
-                c
-            }).collect()
-        };
+        let calls_json = crate::serve::tool_calls_value;
         let kind = crate::serve::draft_kind(
             if df.is_some() { crate::serve::DraftModel::DFlash }
             else if m.has_mtp() { crate::serve::DraftModel::Mtp }

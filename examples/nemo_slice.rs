@@ -59,7 +59,7 @@ fn main() -> anyhow::Result<()> {
         eprintln!("fused sparse decode passed {} rows, worst relL2 {worst_rel:e} maxabs {worst_abs:e}", ids[3072..].len()/2);
         drop(snap);
         drop(m);
-        rusting_strata::deepseek::mat::dev_free();
+        rusting_strata::mat::dev_free();
         return Ok(());
     }
     let mut times = Vec::new();
@@ -83,6 +83,6 @@ fn main() -> anyhow::Result<()> {
     eprintln!("verify2 median {:.2} ms p90 {:.2} ms", warm[warm.len()/2], warm[warm.len()*9/10]);
     drop(snap);
     drop(m);
-    rusting_strata::deepseek::mat::dev_free();
+    rusting_strata::mat::dev_free();
     Ok(())
 }

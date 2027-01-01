@@ -1,7 +1,7 @@
 //! Muse Glimmer 1.5 text forward, mirroring llama.cpp `src/models/muse-glimmer.cpp`.
 //! Dense transformer: pre/post RMS norms around attention and FFN, gated attention, QK-norm, NORM RoPE on the
 //! sliding-window layers only, `[L,L,L,G]` attention pattern, final logit scaling and tanh softcap.
-use crate::deepseek::mat::{Mat, matvec_rows};
+use crate::mat::{Mat, matvec_rows};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
 use crate::ops::{sigmoid, silu};
@@ -185,7 +185,7 @@ enum Want { None, Last, All }
 /// On a partially offloaded layer keep CPU matrices batched and split only
 /// the resident matrices into decode-sized launches during verification.
 fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> [Vec<f32>; N] {
-    use crate::deepseek::mat::dev;
+    use crate::mat::dev;
     if verify && ms.iter().all(|m| !m.host_only())
         && let Some(device) = dev::get()
         && let Some(mut buf) = device.lock().unwrap().rows_sets(&ms.map(|m| (m, 0)), x, nt, true)

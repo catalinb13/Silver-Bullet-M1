@@ -511,6 +511,25 @@ fn call_id_at(started: u128, pid: u32, n: u64) -> String {
     format!("call_{started:x}_{pid:x}_{n:x}")
 }
 
+/// Serialize OpenAI `tool_calls` array entries; streaming deltas include `index`.
+pub fn tool_calls_value(calls: &[(String, String)], stream: bool) -> Vec<serde_json::Value> {
+    calls.iter().enumerate().map(|(k, (f, a))| {
+        let mut c = serde_json::json!({"id": call_id(), "type": "function", "function": {"name": f, "arguments": a}});
+        if stream { c["index"] = k.into(); }
+        c
+    }).collect()
+}
+
+/// Serialize an OpenAI assistant `tool_calls` delta (when `stream`) or full message object.
+pub fn tool_calls_json((content, calls): &(String, Vec<(String, String)>), stream: bool) -> serde_json::Value {
+    let c = tool_calls_value(calls, stream);
+    if stream {
+        serde_json::json!({"tool_calls": c})
+    } else {
+        serde_json::json!({"role": "assistant", "content": if content.is_empty() { None } else { Some(content) }, "tool_calls": c})
+    }
+}
+
 /// `--cors-origin`: the origins whose pages may call the server (`*` for any). Not set: no CORS headers.
 pub static CORS_ORIGINS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 

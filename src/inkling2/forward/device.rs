@@ -7,7 +7,7 @@
 //! recently used experts when VRAM is short.
 use super::*;
 use crate::backend::{Backend, Buf, GpuTensor};
-use crate::deepseek::mat::dev::{self, SlabBuf};
+use crate::mat::dev::{self, SlabBuf};
 use crate::quant::GgmlType;
 use half::slice::HalfBitsSliceExt;
 use std::sync::Arc;
@@ -241,7 +241,7 @@ fn grown(need: usize, max_ctx: usize) -> usize { (need + need / 4).next_multiple
 
 /// The `--vram-margin` the backend holds free on GPU 0, which what the forward allocates later has to leave alone:
 /// 0 when the flag was not given (the margin only sized the pool then).
-fn margin_held() -> usize { if crate::backend::margin_floor() { crate::deepseek::mat::dev_margin() } else { 0 } }
+fn margin_held() -> usize { if crate::backend::margin_floor() { crate::mat::dev_margin() } else { 0 } }
 
 /// Frees expert cache entries until `need` bytes are free on GPU 0 above the margin the backend holds.
 fn room(d: &mut dev::Dev, need: usize) {
@@ -434,7 +434,7 @@ impl Device {
                     // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
                     // graph ran out of memory under --fixed-experts on 12 GB. The KV/prefill reserve is for the two-card plan.
                     let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_cap, vocab, rank);
-                    let res0 = if n_parts > 1 { margin_held() + f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
+                    let res0 = if n_parts > 1 { margin_held() + f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::mat::dev_margin(), state) };
                     (res0, (192 << 20) + pf1 + Scratch::at(0, c, rank, 0).end as usize)
                 };
                 let key = |s: &[u8]| Some((s.as_ptr() as usize, s.len()));
@@ -494,7 +494,7 @@ impl Device {
             if std::env::var_os("STRATA_DS_PROF").is_some() {
                 crate::say!("inkling2: preloaded {n_full}/{} expert layers ({:.2} GB: {:.2} on GPU 0, {:.2} on GPU 1) as contiguous slabs; {} experts, {} used, core {}..{} x{}, budget left {:.2} GB",
                     c.n_layer, slab_bytes as f64 / 1e9, per_part[0] as f64 / 1e9, per_part[1] as f64 / 1e9,
-                    c.n_expert, c.n_used, c.loop_start, c.loop_end, c.loop_count, crate::deepseek::mat::budget_left() as f64 / 1e9);
+                    c.n_expert, c.n_used, c.loop_start, c.loop_end, c.loop_count, crate::mat::budget_left() as f64 / 1e9);
             }
             // The layers without a slab: a pool of expert slots in what the budget has left, the CPU worker for the
             // rest. Not under --fixed-experts, whose numerics must not depend on the placement, and not on a split.
@@ -516,7 +516,7 @@ impl Device {
             if one_gpu {
                 let state = state_bytes(&*dev::get().unwrap().lock().unwrap().parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank);
                 let mut d = dev::get().unwrap().lock().unwrap();
-                let room = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(super::pool::pool_floor(384 << 20, crate::deepseek::mat::dev_margin(), state));
+                let room = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(super::pool::pool_floor(384 << 20, crate::mat::dev_margin(), state));
                 let over = d.budget_left().saturating_sub(room);
                 d.parts[0].budget = d.parts[0].budget.saturating_sub(over);
             }

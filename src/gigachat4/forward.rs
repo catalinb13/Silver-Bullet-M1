@@ -4,7 +4,7 @@
 //! With `MTP` on, the file's MTP block drafts one token a decode step and the trunk checks it with the step's own
 //! token (`draft`, `verify`).
 use super::GigaChat4Config;
-use crate::deepseek::mat::{Mat, swiglu_chunk, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
+use crate::mat::{Mat, swiglu_chunk, matvec_many, matvec_rows, matvec_rows_many, vec_f32};
 use crate::deepseek::ops::{Rope, rms_norm, rms_norm_w, swiglu_clamp};
 use crate::gguf::Gguf;
 use crate::glm::forward::route_sigmoid;
@@ -208,8 +208,8 @@ impl<'a> GigaChat4Model<'a> {
         // A `--vram-margin` that was given is held free by the backend, so these buffers come on top of it; without one
         // it only sized the budget, and the larger of the two stands.
         let own = kv * 5 / 4 + scratch;
-        let margin = crate::deepseek::mat::dev_margin();
-        crate::deepseek::mat::dev_set_margin(&[if crate::backend::margin_floor() { margin + own } else { margin.max(own) }]);
+        let margin = crate::mat::dev_margin();
+        crate::mat::dev_set_margin(&[if crate::backend::margin_floor() { margin + own } else { margin.max(own) }]);
         let nextn = |n: &str| format!("blk.{}.nextn.{n}", cfg.n_layer);
         let dump = std::env::var_os("STRATA_DS_TRACE").is_some() || std::env::var_os("STRATA_DS_DUMP").is_some();
         let with_mtp = super::MTP.load(std::sync::atomic::Ordering::Relaxed) && !dump && g.tensors.contains_key(&nextn("eh_proj.weight"));
@@ -285,7 +285,7 @@ impl<'a> GigaChat4Model<'a> {
             for l in &m.layers {
                 if let Ffn::Moe { gexps, uexps, dexps, .. } = &l.ffn {
                     for x in [gexps, uexps, dexps] {
-                        if crate::deepseek::mat::pin_host(x.data) { gb += x.data.len() as f64 / 1e9; ok += 1; }
+                        if crate::mat::pin_host(x.data) { gb += x.data.len() as f64 / 1e9; ok += 1; }
                     }
                 }
             }
@@ -310,17 +310,7 @@ impl<'a> GigaChat4Model<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_DS_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
+        crate::ops::trace_vec("STRATA_DS_DUMP", self.trace, name, il, v);
     }
 
     /// Gated DeltaNet of the consecutive tokens `hs` (llama.cpp `build_layer_attn_linear`), before `ssm_out`'s norm.
@@ -336,19 +326,19 @@ impl<'a> GigaChat4Model<'a> {
             let key = st as *const State as usize + 2;
             let x: Vec<f32> = hs.concat();
             let norm: Vec<f32> = w.norm.iter().map(|v| 2.0 * v).collect();
-            if let Some(y) = crate::deepseek::mat::gdn_prompt(key, !st.on_card, false, &[w.qkv, w.z, w.beta, w.alpha, w.out], &x, &w.conv, &w.dt_bias, &w.a, &norm, &mut st.conv, &mut st.s, nk, dk, eps) {
+            if let Some(y) = crate::mat::gdn_prompt(key, !st.on_card, false, &[w.qkv, w.z, w.beta, w.alpha, w.out], &x, &w.conv, &w.dt_bias, &w.a, &norm, &mut st.conv, &mut st.s, nk, dk, eps) {
                 st.on_card = true;
                 return y;
             }
             // ponytail: a failure after the scan started leaves a half-updated card state; it only fails on allocation.
-            if st.on_card { st.on_card = !crate::deepseek::mat::gdn_fetch(key, &mut st.conv, &mut st.s); }
+            if st.on_card { st.on_card = !crate::mat::gdn_fetch(key, &mut st.conv, &mut st.s); }
         }
         let p = rows(&[w.qkv, w.z, w.beta, w.alpha], hs);
         let mut out = vec![0f32; hs.len() * nv * dv];
         let scale = 1.0 / (dk as f32).sqrt();
         // A prompt chunk scans on the GPU; the norm and gate stay here.
         if hs.len() > 1 && !self.trace {
-            if let Some(o) = crate::deepseek::mat::gdn_scan(&p[0], &p[2], &p[3], &w.conv, &w.dt_bias, &w.a, &mut st.conv, &mut st.s, nk, dk, dv, eps) {
+            if let Some(o) = crate::mat::gdn_scan(&p[0], &p[2], &p[3], &w.conv, &w.dt_bias, &w.a, &mut st.conv, &mut st.s, nk, dk, dv, eps) {
                 out.par_chunks_exact_mut(dv).zip(o.par_chunks_exact(dv)).enumerate().for_each(|(i, (oh, o))| {
                     rms_norm_w(o, &w.norm, eps, oh);
                     for (x, zz) in oh.iter_mut().zip(&p[1][i * dv..(i + 1) * dv]) { *x *= 2.0 * sigmoid(*zz); }
@@ -464,7 +454,7 @@ impl<'a> GigaChat4Model<'a> {
                 // On the GPU: the scores of every query over all the keys, then each query's top keys among its own.
                 let ik = &self.state[il].ik;
                 let key = &self.state[il] as *const _ as usize + 1;
-                let gpu = (!self.trace).then(|| crate::deepseek::mat::idx_score(key, p0, ik, &iq, &iw, c.idx_n_head, hd)).flatten();
+                let gpu = (!self.trace).then(|| crate::mat::idx_score(key, p0, ik, &iq, &iw, c.idx_n_head, hd)).flatten();
                 if let Some(scores) = gpu {
                     let nk = ik.len() / hd;
                     let got: Vec<Vec<u32>> = long.par_iter().enumerate().map(|(i, &t)| {
@@ -499,9 +489,9 @@ impl<'a> GigaChat4Model<'a> {
         let fused = gpu.then(|| {
             let key = &self.state[il] as *const _ as usize;
             let kc: &[u16] = self.state[il].kv[..(p0 + nt) * row].reinterpret_cast();
-            if all { return crate::deepseek::mat::mla_prompt(key, p0, &q, kc, None, &causal(), &w.k_b, &w.v_b, row, scale); }
+            if all { return crate::mat::mla_prompt(key, p0, &q, kc, None, &causal(), &w.k_b, &w.v_b, row, scale); }
             let (idx, ns, cnt) = lists();
-            crate::deepseek::mat::mla_prompt(key, p0, &q, kc, Some((&idx, ns)), &cnt, &w.k_b, &w.v_b, row, scale)
+            crate::mat::mla_prompt(key, p0, &q, kc, Some((&idx, ns)), &cnt, &w.k_b, &w.v_b, row, scale)
         }).flatten();
         let mut heads = match fused {
             Some(h) => h,
@@ -539,9 +529,9 @@ impl<'a> GigaChat4Model<'a> {
         let on_gpu = gpu.then(|| {
             let q: Vec<f32> = qc.iter().map(|v| v * scale).collect();
             let kc: &[u16] = cache[..(p0 + nt) * row].reinterpret_cast();
-            if sels.iter().all(|s| s.is_none()) { return crate::deepseek::mat::mla_attn(key, p0, &q, kc, None, &causal(), nh, row, kl); }
+            if sels.iter().all(|s| s.is_none()) { return crate::mat::mla_attn(key, p0, &q, kc, None, &causal(), nh, row, kl); }
             let (idx, ns, cnt) = lists();
-            crate::deepseek::mat::mla_attn(key, p0, &q, kc, Some((&idx, ns)), &cnt, nh, row, kl)
+            crate::mat::mla_attn(key, p0, &q, kc, Some((&idx, ns)), &cnt, nh, row, kl)
         }).flatten();
         // Else one task per token and group of 4 heads; V is the first kl dims of each row.
         const G: usize = 4;
@@ -607,7 +597,7 @@ impl<'a> GigaChat4Model<'a> {
                 let ne = cfg.n_expert;
                 // The shared expert rides with the routed ones on the GPU (weight 1) when both have the same clamp; a
                 // tensor dump keeps it apart.
-                let apart = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() || crate::deepseek::mat::dev_info().is_none() || lim != lim_sh;
+                let apart = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some() || crate::mat::dev_info().is_none() || lim != lim_sh;
                 // [router logits], then [shared gate], [shared up] when apart; each [t][rows]
                 let y = if apart { rows(&[*gate_inp, *gate_sh, *up_sh], &xs) } else { rows(&[*gate_inp], &xs) };
                 if nt == 1 { self.tr("ffn_moe_logits", il as i32, &y[0]); }
@@ -672,7 +662,7 @@ impl<'a> GigaChat4Model<'a> {
                     // One round trip for all of them (gates and ups, clamp, downs), else two a token.
                     if !list.is_empty() && std::env::var_os("STRATA_KOL_NOCHUNK").is_none() {
                         let col = |i: usize| -> Vec<Mat> { list.iter().map(|g| [g.0, g.1, g.2][i]).collect() };
-                        if let Some(dy) = crate::deepseek::mat::swiglu_experts(&col(0), &col(1), &col(2), &xs.concat(), nt, lim) {
+                        if let Some(dy) = crate::mat::swiglu_experts(&col(0), &col(1), &col(2), &xs.concat(), nt, lim) {
                             let mut mix = vec![0f32; nt * nl];
                             for (e, d) in list.iter().zip(dy.chunks(nt * nl)) {
                                 for (t, (m, d)) in mix.chunks_exact_mut(nl).zip(d.chunks_exact(nl)).enumerate() {
@@ -710,7 +700,7 @@ impl<'a> GigaChat4Model<'a> {
             let share = std::env::var("STRATA_DS_CPU_SHARE").ok().and_then(|v| v.parse().ok());
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
-        if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
+        if crate::mat::dev_info().is_none() { return (1.0, true); }
         (fixed.unwrap_or(self.cpu_share[i].get()).clamp(0.0, 1.0), fixed.is_some())
     }
 
@@ -867,7 +857,7 @@ impl<'a> GigaChat4Model<'a> {
         }
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
-            let ex = &crate::deepseek::mat::EX_LOOKUPS;
+            let ex = &crate::mat::EX_LOOKUPS;
             eprintln!("PROF {nt} at {p0}: {:.0} ms (attn {:.0} of it mla {:.0}, ffn {:.0}), expert cache hit {} miss {}, cpu share {:.2} (prefill: mean of the layers)",
                 t0.elapsed().as_secs_f64() * 1e3, tm[0] * 1e3, tm[1] * 1e3, tm[2] * 1e3, ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), if nt > 1 { self.cpu_share[1..].iter().map(|c| c.get()).sum::<f32>() / (self.cpu_share.len() - 1) as f32 } else { self.cpu_share[0].get() });
         }
@@ -917,7 +907,7 @@ impl<'a> GigaChat4Model<'a> {
     /// Whether `draft` and `verify` can run: the MTP block is loaded and every DeltaNet layer has its matrices in VRAM
     /// of the first GPU (else `gdn_prompt` keeps no state to step back to).
     pub fn mtp_ready(&self) -> bool {
-        use crate::deepseek::mat::dev::{STAGED, gpu_of};
+        use crate::mat::dev::{STAGED, gpu_of};
         let first = |m: &Mat<'a>| m.gpu.is_some_and(|i| i != STAGED && gpu_of(i) == 0);
         self.mtp.is_some() && self.layers.iter().all(|l| match &l.mixer {
             Mixer::Gdn(w) => [w.qkv, w.z, w.beta, w.alpha, w.out].iter().all(first),
@@ -994,7 +984,7 @@ impl<'a> GigaChat4Model<'a> {
         for il in 0..nl {
             let st = &mut self.state[il];
             if self.cfg.recurrent[il] {
-                ok &= crate::deepseek::mat::gdn_rollback(&*st as *const State as usize + 2, st.s.len() + st.conv.len());
+                ok &= crate::mat::gdn_rollback(&*st as *const State as usize + 2, st.s.len() + st.conv.len());
             } else {
                 // The card copies follow the host rows (`rows_on_card` uploads from the first new one).
                 st.kv.truncate((p + 1) * row);

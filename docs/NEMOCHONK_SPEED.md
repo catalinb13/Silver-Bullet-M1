@@ -249,7 +249,7 @@ drafter/tap contract.
   |---|---:|---:|---:|
   | `copy_edit` (314 tok) | 55.27 tok/s | **79.68 tok/s (+44.2%)** | **233/234 (99.6%, 22 skips)** |
   | `code` / `prose` / `repeat` | 51.84 / 44.92 / 59.64 | 51.25 / 44.77 / 59.37 | identical |
-- **Coupled Gumbel-max sampling with `kDraftNoise = 0.5`** (`STRATA_NEMO_COUPLED=1`, default ON;
+- **Coupled Gumbel-max sampling with `kDraftNoise = 0.5`** (`STRATA_NEMO_COUPLED=1`; launcher default ON, engine default OFF;
   `STRATA_DFLASH_COUPLED_NOISE=0.5`): also fixed a latent bug where `steer.ban` (`[TOOL_CALLS]`)
   disabled coupling on all non-tool chat requests (`pick_candidates_ban` / `pick_full_ban`).
   | Sampled (`T=1`, `top_k=0`) | `coupled_off` | `noise=0.0` | **`noise=0.5`** | `noise=1.0` |

@@ -3,7 +3,7 @@
 //! use the shared GPU budget, with the remaining experts evaluated from the mapped GGUF.
 pub mod chat;
 use crate::{
-    deepseek::mat::{Mat, vec_f32},
+    mat::{Mat, vec_f32},
     gguf::Gguf,
     ops,
 };

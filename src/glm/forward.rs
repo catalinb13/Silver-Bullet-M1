@@ -2,7 +2,7 @@
 //! Not implemented: the k-pool indexer top-k (it selects everything while the context is <= idx_top_k tokens, so
 //! longer contexts are rejected) and the NextN/MTP block.
 use super::{GlmConfig, LayerKind};
-use crate::deepseek::mat::{Mat, matvec_many, matvec_rows, vec_f32};
+use crate::mat::{Mat, matvec_many, matvec_rows, vec_f32};
 use crate::deepseek::ops::*;
 use crate::gguf::Gguf;
 use anyhow::Result;
@@ -208,8 +208,8 @@ impl<'a> GlmModel<'a> {
         let Some(Ffn::Moe { g, u, d, .. }) = self.layers.iter().find_map(|l| match &l.ffn { Ffn::Moe { .. } => Some(&l.ffn), _ => None }) else { return };
         let n = self.cfg.n_expert;
         let slot = (g.data.len() + u.data.len() + d.data.len()) / n;
-        let resident = crate::deepseek::mat::dev_info().map_or(0, |i| i.1) / 3;
-        let cap = (crate::deepseek::mat::budget_left() / slot.max(1)).max(resident).min(4096);
+        let resident = crate::mat::dev_info().map_or(0, |i| i.1) / 3;
+        let cap = (crate::mat::budget_left() / slot.max(1)).max(resident).min(4096);
         if cap == 0 { return; }
         let host_cap: usize = std::env::var("STRATA_GLM_PRELOAD_HOST").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
         if std::env::var_os("STRATA_GLM_PROF").is_some() { eprintln!("PRELOAD cap {cap} host {host_cap}"); }
@@ -239,17 +239,7 @@ impl<'a> GlmModel<'a> {
     }
 
     fn tr(&self, name: &str, il: i32, v: &[f32]) {
-        if let Ok(dir) = std::env::var("STRATA_GLM_DUMP") {
-            use std::io::Write;
-            let fname = if il < 0 { format!("{dir}/{name}.f32") } else { format!("{dir}/{name}-{il}.f32") };
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::OpenOptions::new().create(true).append(true).open(fname).unwrap().write_all(&bytes).unwrap();
-        }
-        if self.trace {
-            let n = v.len();
-            let f = |i: usize| format!("{:12.4}", v[i]);
-            eprintln!("TRACE {name}-{il} [{} {} {} ... {} {} {}] sum={:.6}", f(0), f(1), f(2), f(n - 3), f(n - 2), f(n - 1), v.iter().sum::<f32>());
-        }
+        crate::ops::trace_vec("STRATA_GLM_DUMP", self.trace, name, il, v);
     }
 
     fn hc_mix(&self, h: &Hcw, x: &[f32]) -> Hc {
@@ -756,9 +746,9 @@ impl<'a> GlmModel<'a> {
             self.tr("l_out", il as i32, &x);
         }
         if std::env::var_os("STRATA_GLM_PROF").is_some() {
-            let l = &crate::deepseek::mat::EX_LOOKUPS;
+            let l = &crate::mat::EX_LOOKUPS;
             let (h, m) = (l[0].swap(0, std::sync::atomic::Ordering::Relaxed), l[1].swap(0, std::sync::atomic::Ordering::Relaxed));
-            let di = crate::deepseek::mat::dev_info();
+            let di = crate::mat::dev_info();
             eprintln!("PROF tok{} total {:.0}ms attn {:.0}ms ffn {:.0}ms expert-cache hit {h} miss {m} gpu {di:?}", self.toks.len(), tstep.elapsed().as_secs_f64() * 1e3, prof[0] * 1e3, prof[1] * 1e3);
         }
         if !want {

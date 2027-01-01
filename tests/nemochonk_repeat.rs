@@ -1,7 +1,7 @@
 //! `--fixed-experts` on a real NemoChonk Nano: the same prompt gives the same logits, whatever ran in between.
 //! Skips unless `STRATA_NEMOCHONK_MODEL` names a GGUF. `STRATA_DS_BACKEND` picks the backend. Without the flag this fails:
 //! decode swaps experts between VRAM and the CPU, and the two round differently.
-use rusting_strata::{deepseek::mat, gguf::Gguf, nemochonk::{chat, forward::NemoModel}, ops::argmax, tokenizer::Tokenizer};
+use rusting_strata::{gguf::Gguf, mat, nemochonk::{chat, forward::NemoModel}, ops::argmax, tokenizer::Tokenizer};
 
 /// Logit bits after the prompt and after each of `n` greedy tokens.
 fn run(m: &mut NemoModel, ids: &[u32], n: usize) -> Vec<Vec<u32>> {

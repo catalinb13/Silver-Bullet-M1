@@ -9,7 +9,16 @@ out=${1:-../spv}
 mkdir -p "$out"
 "$glslc" --target-env=vulkan1.3 -O -DPAIRED=1 -o "$out/nemo_read_pair.spv" nemo_read_batch.comp
 "$glslc" --target-env=vulkan1.3 -O -DPAIRED=1 -o "$out/nemo_write_read_pair.spv" nemo_write_read.comp
-for f in *.comp; do "$glslc" --target-env=vulkan1.3 -O -o "$out/${f%.comp}.spv" "$f"; done
+# Template-only shaders compiled below with explicit -D specializations (skip unspecialized defaults).
+for f in *.comp; do
+    case "${f%.comp}" in
+        gemv_f_fast|gemv_f_soa|gemvn_pair_m2|gemvn_q4_f16_m2_sx|gemvn_q6k_f16_m2_sx|gemvn_q6k_m2_sx|\
+        moe_gemm_small|moe_gemv_f_fast|moe_gemv_f_soa|moe_gemv_tiles_mxfp4|\
+        moe_gemv_um_iq3s_h_soa|moe_gemv_um_iq3xxs_h_soa|moe_gemv_um_mxfp4_soa)
+            continue ;;
+    esac
+    "$glslc" --target-env=vulkan1.3 -O -o "$out/${f%.comp}.spv" "$f"
+done
 "$glslc" --target-env=vulkan1.3 -O -DDRAFT=1 -o "$out/dflash_attn_rows.spv" nemo_attn_rows.comp
 for f in rms_norm dflash2_conv dflash_attn swiglu dflash_fp8_qdq; do
     "$glslc" --target-env=vulkan1.3 -O -DOUT16=1 -o "$out/${f}_f16.spv" "$f.comp"

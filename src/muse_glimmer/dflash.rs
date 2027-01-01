@@ -2,7 +2,7 @@
 //! Uses `GroupedDynamicCausalConv` (prepare/finish), sliding-window bidirectional block attention with
 //! QK-RMSNorm + NeoX RoPE, SwiGLU FFN, and low-rank `CandidateSelector` (`top_k = 16`).
 use super::forward::MuseModel;
-use crate::deepseek::mat::{Mat, matvec_rows, vec_f32};
+use crate::mat::{Mat, matvec_rows, vec_f32};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::weights::dot;

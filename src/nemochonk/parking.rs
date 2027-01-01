@@ -512,7 +512,7 @@ impl ParkedSessions {
         if !self.disk_enabled() || self.ram.is_empty() { return; }
         let target = need_bytes.saturating_add(park_headroom_bytes());
         while !self.ram.is_empty() {
-            let Some(avail) = crate::deepseek::mat::dev::mem_available_opt() else { break };
+            let Some(avail) = crate::mat::dev::mem_available_opt() else { break };
             if avail >= target { break; }
             let Some((victim, _)) = self.ram.iter().enumerate()
                 .min_by_key(|(_, s)| (park_tier_raw(s.anchor, s.toks.len()), s.last_used))
@@ -673,7 +673,7 @@ impl SessionWriter {
 impl Drop for SessionWriter { fn drop(&mut self) { self.join(); } }
 
 pub(super) fn room_for(bytes: usize) -> bool {
-    crate::deepseek::mat::dev::mem_available_opt().is_some_and(|a| a >= bytes.saturating_add(park_headroom_bytes()))
+    crate::mat::dev::mem_available_opt().is_some_and(|a| a >= bytes.saturating_add(park_headroom_bytes()))
 }
 
 pub(super) fn park_estimate(m: &NemoModel, df: Option<&super::dflash::NemoDFlash>) -> usize {
@@ -704,14 +704,14 @@ pub(super) fn capture_parked(
     if !room_for(est_bytes)
     {
         crate::say!("nemochonk cache: skipped parking {rows}-tok session (avail {} MiB, need {} MiB + 2 GiB headroom)",
-            crate::deepseek::mat::dev::mem_available_opt().unwrap_or_default() / (1 << 20), est_bytes / (1 << 20));
+            crate::mat::dev::mem_available_opt().unwrap_or_default() / (1 << 20), est_bytes / (1 << 20));
         return None;
     }
     let gdn = m.save_gdn_snap()?;
     let kv = m.save_kv_prefix(rows)?;
     if kv.rows < rows { return None; }
     let df_snap = if let Some(d) = df && d.pos == rows {
-        crate::deepseek::mat::dev::get().and_then(|arc| d.save_snap(&arc.lock().unwrap()).ok())
+        crate::mat::dev::get().and_then(|arc| d.save_snap(&arc.lock().unwrap()).ok())
     } else { None };
     let fallback = if !anchor {
         pcache.and_then(|pc| {

@@ -1,5 +1,61 @@
 # Silver Bullet M1 changelog
 
+## 1.8.13 — 2027-01-02
+
+### NemoChonk performance, Splash DFlash2, & desktop-safe defaults
+
+- **Sparse prefill & DFlash2 verification defaults (`m1-verify`):** updated
+  `nemo-launcher` and `run-nemochonk-q3.sh` to default to `m1-verify` (`q4/B2`,
+  `STRATA_VK_NEMO_INDEX_CM=1`, `nemo_scores_cm_f16`, `nemo_select_bound`, and
+  `nemo_gdp_verify2`).
+- **Splash DFlash2 cherry-picks:** added compressed reversed-suffix trie prompt
+  lookup draft-skip (`src/nemochonk/lookup.rs`, `STRATA_DFLASH_LOOKUP=1`,
+  `copy_edit` **+44.2%**), `VerifyBudget` calibration solver in
+  `src/nemochonk/controller.rs`, and re-enabled coupled Gumbel-max sampling in
+  the launcher with `kDraftNoise = 0.5` plus `steer.ban` support (`+6.4%`–`+7.5%`
+  on sampled prose/code; engine default stays OFF unless `STRATA_NEMO_COUPLED=1`).
+- **Bandwidth & kernel optimizations:** lossless MXFP4 `E3_DN` packing (saves
+  **428 MiB** across 15 `ffn_down_exps` layers), AoS `IQ3_S`/`IQ3_XXS`/`MXFP4`
+  FP16-dot mapped-layer kernels, upgraded `PAIR10` FP16-dot kernels, `MAX_M=4`
+  shared-`s_x` magic-bias FP16 kernels, and `defer_mode` extended to `nt <= 4`.
+- **Desktop-safe OOM defaults:** `STRATA_VK_PRIORITY=low` by default in the
+  launcher and run script, long-context `STRATA_DS_GPU_FRACTION=0.82`,
+  `STRATA_NEMO_SAFETY_HEADROOM_MB=3072`, `STRATA_NEMO_ADAPTIVE_MARGIN_MB=512`,
+  and `STRATA_NEMO_PARK_HEADROOM_MB=6144` with proactive NVMe spill.
+
+### Repository cleanup & structural refactoring
+
+- **Extracted shared matrix engine:** moved `src/deepseek/mat.rs` → `src/mat.rs`
+  (imported across all 11 model architectures) and updated all 37 files and
+  module visibility (`pub(in crate::deepseek)` → `pub(crate)`).
+- **Split inline tests out of monoliths:** extracted test suites into
+  `src/main_tests.rs` (`main.rs` 10,059 → 7,889 lines), `src/vulkan/tests.rs`
+  (`vulkan/mod.rs` 7,017 → 5,131 lines, moving 1,357 lines of stray top-level
+  `#[test]` functions into `mod tests`), `src/cpu_moe_tests.rs` (6,665 → 5,520),
+  and `src/gpu_model/tests.rs` (6,639 → 6,017).
+- **Deduplicated shared helpers:** added `ops::trace_vec`, `serve::tool_calls_value`,
+  `serve::tool_calls_json`, and `src/env.rs` (`flag`, `flag_on`, `is_set`, `parse`,
+  `parse_or`), replacing verbatim duplicates across model modules, `nemochonk/`,
+  and `vulkan/mod.rs`.
+- **Shader, artifact & doc hygiene:** stopped `tools/gen_spirv.sh` from building
+  13 unreferenced unspecialized template `.comp` shaders (`470 → 457` `.spv`
+  files, byte-for-byte `spirv_is_fresh` verified), fixed a duplicate unreachable
+  `"gemvn"` arm in `examples/vk_sweep.rs` (0 warnings across `--all-targets`),
+  removed stale `tools/glm_ref/server_llama*.err` dumps, and reconciled
+  `STRATA_NEMO_COUPLED` and `STRATA_NEMO_ADAPTIVE_MARGIN_MB` docs/comments.
+
+### Verification
+
+- `forge build --release` & `forge check --all-targets`: 0 errors, 0 warnings.
+- Unit & integration tests: `681` lib, `121` bin, `73` serve, `27` quant,
+  `21` nemochonk_dev, `17` backend (incl. `spirv_is_fresh`), `16` ops, `7` model,
+  `2` nemo_staging, `33` launcher — all passing. *(Pre-existing
+  `tests/vulkan_split_kv.rs` remains gated on Vulkan TurboQuant support.)*
+- Live M1 Max check (`m1-verify`, `180k` ctx, DFlash `q4/B2`, `28/28` covered):
+  `prose_greedy` **49.40 tok/s**, `code_greedy` **52.61 tok/s**,
+  `prose_sampled` **51.42 tok/s** with identical draft acceptance (`42/85`,
+  `46/81`, `42/85`).
+
 ## 1.8.12 — 2027-01-01
 
 ### Default-ON Apple/Borealis & NemoChonk optimizations

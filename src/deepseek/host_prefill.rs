@@ -1,6 +1,6 @@
 // Opt-in prefill only. Each parallel task owns whole tokens or contiguous slices of them.
 use super::ops::Rope;
-use super::mat::{Mat, dev};
+use crate::mat::{Mat, dev};
 use crate::backend::{Backend, Buf, SharedHost};
 use rayon::prelude::*;
 

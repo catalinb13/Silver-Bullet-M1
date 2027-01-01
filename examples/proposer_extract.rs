@@ -4,7 +4,7 @@
 //! For each manifest entry, prefill the forced prefix with target taps and run the Q3 target greedily,
 //! recording the last prompt token and every generated token's taps `[5, 3072]` plus the greedy token IDs.
 //! Documents are split before sampling windows (the manifest enforces one split per doc_id).
-use rusting_strata::deepseek::mat;
+use rusting_strata::mat;
 use rusting_strata::gguf::Gguf;
 use rusting_strata::nemochonk::chat::gpu_defaults;
 use rusting_strata::nemochonk::forward::NemoModel;
