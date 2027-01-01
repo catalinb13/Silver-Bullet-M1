@@ -31,11 +31,11 @@ lifecycle launcher. It also includes a tested Vibe configuration.
 - **DFlash2** uses a Q4 repack and fixed two-token verification, plus Splash-style
   compressed-trie prompt lookup draft-skip (`STRATA_DFLASH_LOOKUP=1`, **+44%** on verbatim
   code edits) and coupled Gumbel-max sampling (`STRATA_NEMO_COUPLED=1`, `kDraftNoise=0.5`,
-  **+6.4–7.5%** on sampled `T=1` decode). The wrapper prefers
+  **+6.4–7.5%** on sampled `T=1` decode; launcher default ON, engine default OFF). The wrapper prefers
   `nemochonk/dflash2-tlwu/model-dflash-q8_0.gguf` when installed and otherwise uses
   TensorFold. Override with `NEMO_DRAFT_MODEL`. Suffix speculation is optional.
 - **Desktop-safe defaults**: `STRATA_VK_PRIORITY=low`, `gpu_fraction=0.82` (for `ctx > 32768`),
-  `SAFETY_HEADROOM_MB=3072`, `ADAPTIVE_MARGIN_MB=512`, and proactive NVMe spill below
+  `SAFETY_HEADROOM_MB=3072`, `ADAPTIVE_MARGIN_MB=512` (engine default `256`), and proactive NVMe spill below
   `PARK_HEADROOM_MB=6144`.
 - **Long-context serving**: 180 000-token context configured; 32k cold prefill measured at
   ~407 tok/s, cached replay ~0.13 s; over-limit requests fail with a clear 400.
@@ -55,7 +55,9 @@ The default `m1-verify` profile targets the 64 GB M1 Max. With 25 resident and
 three mapped layers, fixed Q4/B2 verification measured 53.89 tok/s on prose and
 51.80 tok/s on code with short greedy prompts and 180k context capacity.
 [Verification measurements](docs/SILVER_BULLET_M1.md#target-verification-on-the-m1-max)
-include the settings and limitations. The older B4 results below cover other profiles.
+include the settings and limitations. - **Measured in v1.8.13 (`m1-verify`, `180k` ctx, DFlash `q4/B2`, `28/28` covered, desktop load):**
+  `prose_greedy` **49.40 tok/s**, `code_greedy` **52.61 tok/s**, `prose_sampled` **51.42 tok/s**.
+- **Older v1.8.12 / B4 results below** cover other profiles and earlier settings.
 See [docs/AURORA_UMA.md](docs/AURORA_UMA.md#free-ram-vs-40-toks-pareto-frontier-180k-ctx-mxfp4-first-preload)
 for the full Pareto table, kernel/Mesa notes, and reproduction commands.
 
@@ -127,18 +129,21 @@ nemo-launcher logs -f
 ```
 
 OpenAI-compatible endpoint: `http://127.0.0.1:8080/v1` (model alias `nemochonk-q3`; Vibe alias
-`nemochonk`). Fresh settings use a 180k context, 2048-token chunks, 8 threads, a 0.86 GPU
+`nemochonk`). Fresh settings use a 180k context, 2048-token chunks, 8 threads, a 0.82 GPU
 fraction and fixed Q4 DFlash2 with block size 2. Use
 `nemo-launcher restart --profile m1-verify --dry-run` to preview the defaults
 on an existing installation, then omit `--dry-run` to apply them.
 `m1-prose` restores the previous block-4 preset with suffix drafting and no
 mapped experts. The suffix cap below only applies when suffix drafting is enabled.
 
-On Apple integrated GPUs (v1.8.12), Strata automatically selects `VK_SHARING_MODE_EXCLUSIVE`
+On Apple integrated GPUs (**v1.8.13**), Strata automatically selects `VK_SHARING_MODE_EXCLUSIVE`
 buffers (`STRATA_VK_TQ=1` opts back into a transfer queue), lossless MXFP4 2-bit E8M0 packing
-(`STRATA_VK_MXFP4_E2=0` disables), `nt==1` split-KV GQA-16 sparse attention, lock-free `min_p`
-pack, `GuidedForced` JSON/tool-call literal drafting, cached readback, single-dispatch top-1
-selection, and driver-assisted zero initialization when supported. `STRATA_NEMO_COUPLED=1`,
+(`STRATA_VK_MXFP4_E2=0` disables), lossless MXFP4 `E3_DN` packing (`428 MiB` saved across 15
+`ffn_down_exps` layers), AoS / `PAIR10` / `MAX_M=4` FP16-dot kernels, `defer_mode` up to `nt <= 4`,
+`nt==1` split-KV GQA-16 sparse attention, lock-free `min_p` pack, `GuidedForced` JSON/tool-call
+literal drafting, cached readback, single-dispatch top-1 selection, and driver-assisted zero
+initialization when supported. `STRATA_DFLASH_LOOKUP=1` and `STRATA_NEMO_COUPLED=1` are ON by
+default in `nemo-launcher` and `run-nemochonk-q3.sh` (engine defaults: `STRATA_NEMO_COUPLED` OFF).
 `STRATA_VK_NEMO_HEAD_SCREEN=1`, `STRATA_NEMO_ROUTE_EARLY=1`, `STRATA_VK_NEMO_INDEX_FILTER=1`,
 and `STRATA_VK_NEMO_ROUTE_RANK=1` remain opt-in. Existing launcher profiles work unchanged;
 `nemo-launcher status` and `--dry-run` now display the active runtime toggles. See
@@ -186,7 +191,8 @@ Switch back with `nemo-launcher restart --profile m1-desktop`.
 Preview adaptive mapping with `nemo-launcher start --profile m1-adaptive --dry-run`.
 This profile sets `preload_layers=28` (MXFP4-first, auto-sizing to the live GPU
 weight budget), then imports remaining expert pairs read-only up to `15,360 MiB`
-total (default `STRATA_NEMO_ADAPTIVE_MARGIN_MB=256`). Layers that do not fit
+total (engine default `STRATA_NEMO_ADAPTIVE_MARGIN_MB=256`, clamped `0..=16384`;
+launcher default `512`). Layers that do not fit
 use staging. Mapping decisions happen at load time. Use `m1-prose` to disable mapping. See [adaptive mapping](docs/AURORA_UMA.md#adaptive-expert-mapping).
 
 On a quiet machine, `nemo-launcher restart --profile m1-prose-27` targets 22

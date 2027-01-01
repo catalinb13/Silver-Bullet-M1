@@ -946,7 +946,7 @@ def engine_swap(pid: int, proc=Path("/proc"), root=Path("/sys/fs/cgroup")) -> st
 
 
 def engine_toggles(env: dict[str, str]) -> str:
-    """Summarize active v1.8.12 Apple/NemoChonk runtime toggles without adding persisted config keys."""
+    """Summarize active v1.8.13 Apple/NemoChonk runtime toggles without adding persisted config keys."""
     e2 = "off" if env.get("STRATA_VK_MXFP4_E2") == "0" else "on"
     tq = "on" if env.get("STRATA_VK_TQ") == "1" and "STRATA_VK_NO_TQ" not in env else "excl"
     forced = "off" if env.get("STRATA_NEMO_GUIDED_FORCED") == "0" else "on"
