@@ -33,7 +33,83 @@ float finish_val(float s) {
     return s;
 }
 
-#if FAST_T == 39
+#if FAST_T == 39 && defined(AOS_H)
+// Aligned 5-word shifted MXFP4 AoS GEMV with native FP16-dot + shared f16vec4 s_x (for mapped RO layers).
+// Every 17-byte block fits within 5 aligned u32 words (20 bytes) regardless of (b & 3); w4 is always on
+// the same aligned word/page as the block's final byte. +73% faster than generic AoS on M1 Max (129 -> 75 us).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifndef LPR
+#define LPR 4
+#endif
+#ifndef S_COLS_V4
+#define S_COLS_V4 192
+#endif
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32A { uint v[]; };
+uint e2m1_pair_f16(uint x) { return ((x & 0x00070007u) << 9u) | ((x & 0x00080008u) << 12u); }
+shared f16vec4 s_x[S_COLS_V4];
+void main() {
+    uint k = gl_WorkGroupID.y;
+    int e = p.ids.v[k];
+    if (e < 0) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint t = k / p.xg;
+    uint xbase = (t * p.cols) >> 2u;
+    uint nv4 = p.cols >> 2u;
+    for (uint i = tid; i < nv4; i += FAST_WG) s_x[i] = f16vec4(p.x.v[xbase + i]);
+    barrier();
+    const uint RPW = FAST_WG / uint(LPR);
+    uint row = gl_WorkGroupID.x * RPW + (tid / uint(LPR));
+    uint l_in_row = tid & (uint(LPR) - 1u);
+    uint nb = p.cols >> 5u;
+    uint rb = nb * 17u;
+    uint64_t wbase = uint64_t(p.w) + uint64_t(e) * p.stride + uint64_t(row) * uint64_t(rb);
+    float acc = 0.0;
+    if (row < p.rows) {
+        for (uint i = l_in_row; i < nb; i += uint(LPR)) {
+            uint64_t b = wbase + uint64_t(i) * 17ul;
+            uint64_t ab = b & ~3ul;
+            uint off = uint(b & 3ul);
+            uint w0 = U32A(ab).v[0];
+            uint w1 = U32A(ab).v[1];
+            uint w2 = U32A(ab).v[2];
+            uint w3 = U32A(ab).v[3];
+            uint w4 = U32A(ab).v[4];
+            uint sh = off * 8u;
+            uint s0w = sh == 0u ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
+            uint s1w = sh == 0u ? w1 : ((w1 >> sh) | (w2 << (32u - sh)));
+            uint s2w = sh == 0u ? w2 : ((w2 >> sh) | (w3 << (32u - sh)));
+            uint s3w = sh == 0u ? w3 : ((w3 >> sh) | (w4 << (32u - sh)));
+            uint s4w = sh == 0u ? w4 : (w4 >> sh);
+            uint eb = min(s0w & 255u, 240u);
+            float d = uintBitsToFloat((eb + 14u) << 23u);
+            uint qa[4] = uint[4](
+                (s0w >> 8u) | (s1w << 24u),
+                (s1w >> 8u) | (s2w << 24u),
+                (s2w >> 8u) | (s3w << 24u),
+                (s3w >> 8u) | (s4w << 24u));
+            uint xv = i * 8u;
+            f16vec4 s4 = f16vec4(0.0);
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                uint lo = qa[c] & 0x0F0F0F0Fu, hi = (qa[c] >> 4u) & 0x0F0F0F0Fu;
+                f16vec2 l0 = unpackFloat2x16(e2m1_pair_f16(lo));
+                f16vec2 l1 = unpackFloat2x16(e2m1_pair_f16(lo >> 8u));
+                f16vec2 h0 = unpackFloat2x16(e2m1_pair_f16(hi));
+                f16vec2 h1 = unpackFloat2x16(e2m1_pair_f16(hi >> 8u));
+                s4 = fma(s_x[xv + c], f16vec4(l0.x, l1.x, l0.y, l1.y), s4);
+                s4 = fma(s_x[xv + 4u + c], f16vec4(h0.x, h1.x, h0.y, h1.y), s4);
+            }
+            float s = (float(s4.x) + float(s4.y)) + (float(s4.z) + float(s4.w));
+            acc = fma(s, d, acc);
+        }
+    }
+    if (uint(LPR) >= 8u) acc += subgroupShuffleXor(acc, 4u);
+    if (uint(LPR) >= 4u) acc += subgroupShuffleXor(acc, 2u);
+    if (uint(LPR) >= 2u) acc += subgroupShuffleXor(acc, 1u);
+    if (l_in_row == 0u && row < p.rows) p.y.v[k * p.rows + row] = finish_val(acc);
+}
+
+#elif FAST_T == 39
 // MXFP4: 17 bytes per 32-value block (e8m0 scale + 16 code bytes; byte j holds values j and 16+j).
 // 4 lanes per block, 8 values per lane (2x vec4). Each lane reads 4 code bytes via aligned word loads.
 shared float s_fp4[16];
@@ -113,6 +189,81 @@ void main() {
 #endif
 }
 
+#elif FAST_T == 21 && defined(AOS_H)
+// Native FP16-dot IQ3_S AoS GEMV with shared f16vec4 s_lut[512] (for mapped RO layers).
+// +10.4% faster than generic AoS on M1 Max (133.7 -> 121.1 us, FAST_WG=128 FAST_ROWS=4).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+shared f16vec4 s_lut[512];
+#if FAST_WG > 32
+shared float s_red[FAST_WG / 32][FAST_ROWS];
+#endif
+f16vec4 apply_sign4(f16vec4 g, uint s) {
+    return f16vec4(
+        (s & 1u) != 0u ? -g.x : g.x,
+        (s & 2u) != 0u ? -g.y : g.y,
+        (s & 4u) != 0u ? -g.z : g.z,
+        (s & 8u) != 0u ? -g.w : g.w);
+}
+void main() {
+    uint k = gl_WorkGroupID.y;
+    int e = p.ids.v[k];
+    if (e < 0) return;
+    uint first_row = gl_WorkGroupID.x * FAST_ROWS;
+    if (first_row >= p.rows) return;
+    uint nrows = min(FAST_ROWS, p.rows - first_row);
+    uint tid = gl_LocalInvocationID.x, itid = tid & 31u, ix = tid >> 5u;
+    for (uint i = tid; i < 512u; i += FAST_WG) {
+        uint g = iq3s_grid[i];
+        s_lut[i] = f16vec4(float16_t(g & 255u), float16_t((g >> 8u) & 255u), float16_t((g >> 16u) & 255u), float16_t(g >> 24u));
+    }
+    barrier();
+    uint it_size = FAST_WG / 32u;
+    uint nb = p.cols >> 8u;
+    uint rb = nb * 110u;
+    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride);
+    uint t = k / p.xg;
+    uint xbase = (t * p.cols) >> 2u;
+    uint ib = itid >> 2u, l = itid & 3u;
+    float acc[FAST_ROWS];
+    [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) acc[r] = 0.0;
+    for (uint i = ix; i < nb; i += it_size) {
+        uint xv = xbase + i * 64u + itid * 2u;
+        f16vec4 bv0 = f16vec4(p.x.v[xv]);
+        f16vec4 bv1 = f16vec4(p.x.v[xv + 1u]);
+        uint qqa[FAST_ROWS], hba[FAST_ROWS], sga[FAST_ROWS], sba[FAST_ROWS];
+        float da[FAST_ROWS];
+        [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+            uint b = (first_row + min(r, nrows - 1u)) * rb + i * 110u;
+            qqa[r] = ld16_(w, b + 2u + 8u * ib + 2u * l);
+            hba[r] = u8_(w, b + 66u + ib);
+            sga[r] = u8_(w, b + 74u + 4u * ib + l);
+            sba[r] = u8_(w, b + 106u + (ib >> 1u));
+            da[r] = ldh_(w, b);
+        }
+        [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+            if (r >= nrows) continue;
+            uint qq = qqa[r], hb = hba[r], sg = sga[r];
+            float d = da[r] * float(1u + 2u * ((sba[r] >> (4u * (ib & 1u))) & 15u));
+            f16vec4 g0 = s_lut[(qq & 255u) | ((hb << (8u - 2u * l)) & 256u)];
+            f16vec4 g1 = s_lut[(qq >> 8u) | ((hb << (7u - 2u * l)) & 256u)];
+            f16vec4 s = fma(bv0, apply_sign4(g0, sg), f16vec4(0.0hf));
+            s = fma(bv1, apply_sign4(g1, sg >> 4u), s);
+            acc[r] = fma((float(s.x) + float(s.y)) + (float(s.z) + float(s.w)), d, acc[r]);
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+        float v = warp_sum(acc[r]);
+        if (itid == 0u) s_red[ix][r] = v;
+    }
+    barrier();
+    if (tid < nrows) {
+        float s = 0.0;
+        [[unroll]] for (uint m = 0u; m < FAST_WG / 32u; m++) s += s_red[m][tid];
+        p.y.v[k * p.rows + first_row + tid] = finish_val(s);
+    }
+}
+
 #elif FAST_T == 21
 // Expand four sign bits to independent byte lanes. Magnitudes are <128,
 // so the biased negative (127 ^ x) + 1 cannot carry across bytes.
@@ -186,6 +337,78 @@ void main() {
         p.y.v[k * p.rows + first_row + tid] = finish_val(s);
     }
 #endif
+}
+
+#elif FAST_T == 18 && defined(AOS_H)
+// Native FP16-dot IQ3_XXS AoS GEMV with shared f16vec4 s_lut[256] (for mapped RO layers).
+// +32.7% faster than generic AoS on M1 Max (144.5 -> 108.9 us, FAST_WG=64 FAST_ROWS=4).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+shared f16vec4 s_lut[256];
+#if FAST_WG > 32
+shared float s_red[FAST_WG / 32][FAST_ROWS];
+#endif
+f16vec4 apply_sign4(f16vec4 g, uint s) {
+    return f16vec4(
+        (s & 1u) != 0u ? -g.x : g.x,
+        (s & 2u) != 0u ? -g.y : g.y,
+        (s & 4u) != 0u ? -g.z : g.z,
+        (s & 8u) != 0u ? -g.w : g.w);
+}
+void main() {
+    uint k = gl_WorkGroupID.y;
+    int e = p.ids.v[k];
+    if (e < 0) return;
+    uint first_row = gl_WorkGroupID.x * FAST_ROWS;
+    if (first_row >= p.rows) return;
+    uint nrows = min(FAST_ROWS, p.rows - first_row);
+    uint tid = gl_LocalInvocationID.x, itid = tid & 31u, ix = tid >> 5u;
+    for (uint i = tid; i < 256u; i += FAST_WG) {
+        uint g = iq3xxs_grid[i];
+        s_lut[i] = f16vec4(float16_t(g & 255u), float16_t((g >> 8u) & 255u), float16_t((g >> 16u) & 255u), float16_t(g >> 24u));
+    }
+    barrier();
+    uint it_size = FAST_WG / 32u;
+    uint nb = p.cols >> 8u;
+    uint rb = nb * 98u;
+    U8 w = U8(uint64_t(p.w) + uint64_t(e) * p.stride);
+    uint t = k / p.xg;
+    uint xbase = (t * p.cols) >> 2u;
+    uint ib = itid >> 2u, l = itid & 3u;
+    float acc[FAST_ROWS];
+    [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) acc[r] = 0.0;
+    for (uint i = ix; i < nb; i += it_size) {
+        uint xv = xbase + i * 64u + itid * 2u;
+        f16vec4 bv0 = f16vec4(p.x.v[xv]);
+        f16vec4 bv1 = f16vec4(p.x.v[xv + 1u]);
+        uint qqa[FAST_ROWS], auxa[FAST_ROWS];
+        float da[FAST_ROWS];
+        [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+            uint b = (first_row + min(r, nrows - 1u)) * rb + i * 98u;
+            qqa[r] = ld16_(w, b + 2u + 8u * ib + 2u * l);
+            auxa[r] = ld32_2(w, b + 66u + 4u * ib);
+            da[r] = ldh_(w, b);
+        }
+        [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+            if (r >= nrows) continue;
+            uint qq = qqa[r], aux = auxa[r];
+            float d = da[r] * (0.5 + float(aux >> 28u)) * 0.5;
+            uint sg = ksign_((aux >> (7u * l)) & 127u);
+            f16vec4 s = fma(bv0, apply_sign4(s_lut[qq & 255u], sg), f16vec4(0.0hf));
+            s = fma(bv1, apply_sign4(s_lut[qq >> 8u], sg >> 4u), s);
+            acc[r] = fma((float(s.x) + float(s.y)) + (float(s.z) + float(s.w)), d, acc[r]);
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < FAST_ROWS; r++) {
+        float v = warp_sum(acc[r]);
+        if (itid == 0u) s_red[ix][r] = v;
+    }
+    barrier();
+    if (tid < nrows) {
+        float s = 0.0;
+        [[unroll]] for (uint m = 0u; m < FAST_WG / 32u; m++) s += s_red[m][tid];
+        p.y.v[k * p.rows + first_row + tid] = finish_val(s);
+    }
 }
 
 #elif FAST_T == 18

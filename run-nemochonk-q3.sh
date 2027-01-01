@@ -33,17 +33,22 @@ export STRATA_NEMO_PRESSURE_SOME_MAX="${STRATA_NEMO_PRESSURE_SOME_MAX:-25}"
 export STRATA_NEMO_PRESSURE_FULL_MAX="${STRATA_NEMO_PRESSURE_FULL_MAX:-25}"
 # Keep CAP_SYS_NICE independent of rebuilt target binaries: prefer the
 # one-time-installed capability wrapper, then fall back to a capped BIN.
+# Default to low GPU global priority so desktop compositing and mouse input stay
+# responsive on unified-memory systems (measured identical throughput to high on
+# M1 Max: 44.4 vs 44.2 tok/s). Set STRATA_VK_PRIORITY=high explicitly to opt in.
 CAP_WRAPPER="${NEMO_CAP_WRAPPER:-$HOME/.local/bin/rustingstrata-cap}"
 RUN_BIN=("$BIN")
 if [[ -x "$CAP_WRAPPER" ]] && command -v getcap >/dev/null 2>&1 \
     && getcap "$CAP_WRAPPER" 2>/dev/null | grep -q cap_sys_nice; then
     RUN_BIN=("$CAP_WRAPPER" "$BIN")
     if [[ -z ${STRATA_VK_PRIORITY+x} ]]; then
-        export STRATA_VK_PRIORITY=high
+        export STRATA_VK_PRIORITY=low
     fi
 elif [[ -z ${STRATA_VK_PRIORITY+x} ]] && command -v getcap >/dev/null 2>&1 \
     && getcap "$BIN" 2>/dev/null | grep -q cap_sys_nice; then
-    export STRATA_VK_PRIORITY=high
+    export STRATA_VK_PRIORITY=low
+elif [[ -z ${STRATA_VK_PRIORITY+x} ]]; then
+    export STRATA_VK_PRIORITY=low
 fi
 # On UMA an absolute weight budget can exceed available desktop memory.
 # Leave room for cache, draft and working buffers. An omitted context can
@@ -58,7 +63,7 @@ done
 if [[ $ctx =~ ^[1-9][0-9]*$ ]] && (( ctx <= 32768 )); then
     export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.90}"
 else
-    export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.86}"
+    export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.82}"
 fi
 # Default sampling comes from the GGUF (temp=1, top_p=1, min_p=0.005); pass --temp 0 for greedy.
 # Fixed-width DFlash2 verifies the anchor plus one draft. Explicit suffix
@@ -71,7 +76,7 @@ if [[ ${NEMO_VERIFY_TUNING:-1} == 1 ]]; then
 fi
 #   STRATA_DFLASH_Q6=1 (or Q5=1) for higher-precision draft weights, or STRATA_DFLASH_Q4=0 for raw Q8_0.
 #   STRATA_DFLASH_Q_MODE=softmax STRATA_DFLASH_Q_SCALE=1.5 for the opt-in sampled proposal calibration.
-#   STRATA_VK_PRIORITY=medium|low to override the auto-enabled high priority (requires cap_sys_nice+ep).
+#   STRATA_VK_PRIORITY=medium|high to override the default low priority (high requires cap_sys_nice+ep).
 if [[ ${1:-} == generate || ${1:-} == serve ]]; then
     if [[ ${NEMO_VERIFY_TUNING:-1} == 1 ]]; then
         export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-2}"
@@ -107,12 +112,21 @@ if [[ ${1:-} == generate || ${1:-} == serve ]]; then
     export STRATA_DFLASH_HISTORY="${STRATA_DFLASH_HISTORY:-4096}"
     export STRATA_DFLASH_Q_MODE="${STRATA_DFLASH_Q_MODE:-minp}"
     export STRATA_DFLASH_Q_SCALE="${STRATA_DFLASH_Q_SCALE:-1.0}"
+    export STRATA_DFLASH_LOOKUP="${STRATA_DFLASH_LOOKUP:-1}"
+    export STRATA_NEMO_COUPLED="${STRATA_NEMO_COUPLED:-1}"
     export STRATA_DFLASH_CONTROLLER="${STRATA_DFLASH_CONTROLLER:-1}"
     export STRATA_NEMO_DIRECT_WIDE="${STRATA_NEMO_DIRECT_WIDE:-1}"
     export STRATA_NEMO_SUFFIX_MAX="${STRATA_NEMO_SUFFIX_MAX:-15}"
     if [[ ${1:-} == serve ]]; then
         export STRATA_DFLASH_ADAPT="${STRATA_DFLASH_ADAPT:-1}"
         export STRATA_NEMO_READ_LINES="${STRATA_NEMO_READ_LINES:-256}"
+        # Keep desktop headroom free during long-context serving so browser/terminal
+        # spikes do not push swap >90% and trigger systemd-oomd against other apps.
+        # Parked KV sessions spill losslessly to NVMe below PARK_HEADROOM_MB; keep
+        # SAFETY_HEADROOM_MB and ADAPTIVE_MARGIN_MB balanced so 25p stays resident.
+        export STRATA_NEMO_SAFETY_HEADROOM_MB="${STRATA_NEMO_SAFETY_HEADROOM_MB:-3072}"
+        export STRATA_NEMO_ADAPTIVE_MARGIN_MB="${STRATA_NEMO_ADAPTIVE_MARGIN_MB:-512}"
+        export STRATA_NEMO_PARK_HEADROOM_MB="${STRATA_NEMO_PARK_HEADROOM_MB:-6144}"
         # Under pressure uploads can shrink to one expert. Pace those
         # transfers briefly, then recheck the same admission limits.
         export STRATA_NEMO_PACE_MS="${STRATA_NEMO_PACE_MS:-1}"

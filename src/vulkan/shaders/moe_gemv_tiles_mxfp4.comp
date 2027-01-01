@@ -18,6 +18,8 @@ layout(local_size_x = FAST_WG) in;
 #include "common.glsl"
 #ifdef MXFP4_E2
 #include "mxfp4_e2.glsl"
+#elif defined(MXFP4_E3_DN)
+#include "mxfp4_e3_dn.glsl"
 #endif
 
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
@@ -82,6 +84,8 @@ void main() {
             uint qw = U32(wbase + uint64_t(idx) * 16ul + uint64_t(itid * 4u)).v[0];
 #ifdef MXFP4_E2
             uint eb = mxfp4_e2_at(ebase, first_row + r, i);
+#elif defined(MXFP4_E3_DN)
+            uint eb = mxfp4_e3_dn_at(ebase, first_row + r, i);
 #else
             uint eb = uint(U8(ebase).v[idx]);
 #endif

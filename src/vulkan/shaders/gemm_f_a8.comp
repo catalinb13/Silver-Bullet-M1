@@ -9,6 +9,8 @@ layout(local_size_x = 512) in;
 #include "common.glsl"
 #ifdef MXFP4_E2
 #include "mxfp4_e2.glsl"
+#elif defined(MXFP4_E3_DN)
+#include "mxfp4_e3_dn.glsl"
 #endif
 #define SHARED_TABLES
 #include "deq.glsl"
@@ -51,6 +53,8 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
             uint idx = (n0 + row) * nb + sblk * 8u + blk;
 #ifdef MXFP4_E2
             uint e = mxfp4_e2_at(wb + uint64_t(N) * 16ul, n0 + row, sblk * 8u + blk);
+#elif defined(MXFP4_E3_DN)
+            uint e = mxfp4_e3_dn_at(wb + uint64_t(N) * 16ul, n0 + row, sblk * 8u + blk);
 #else
             uint e = uint(U8(wb + uint64_t(N) * 16ul).v[idx]);
 #endif

@@ -67,6 +67,8 @@ impl GpuTensor {
     pub fn bytes(&self) -> usize {
         if self.e2 && self.ty == GgmlType::MXFP4 && self.cols == crate::nemochonk::mxfp4_e2::NEMO_UP_COLS {
             crate::nemochonk::mxfp4_e2::e2_stride(self.rows)
+        } else if self.e2 && self.ty == GgmlType::MXFP4 && self.cols == crate::nemochonk::mxfp4_e2::NEMO_DN_COLS {
+            crate::nemochonk::mxfp4_e2::e3_dn_stride(self.rows)
         } else {
             self.ty.row_bytes(self.cols as u64) * self.rows
         }
@@ -636,6 +638,10 @@ pub trait Backend: Send {
     /// Single-pass AoS->SoA + lossless 2-bit E8M0 pack for MXFP4 `ffn_up_exps` (`cols = 768`, `nb = 24`).
     /// Returns `Ok(true)` if every row fit losslessly (`max_e - min_e <= 3`), or `Ok(false)` on any outlier.
     fn repack_soa_mxfp4_e2(&self, _rows: usize, _n_mats: usize, _src_stride: usize, _dst_stride: usize, _src: u64, _dst: u64) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Repack `n_mats` MXFP4 `ffn_down_exps` matrices (`cols = 4096`) into SoA + lossless 3-bit E8M0 delta-packing.
+    fn repack_soa_mxfp4_e3_dn(&self, _rows: usize, _n_mats: usize, _src_stride: usize, _dst_stride: usize, _src: u64, _dst: u64) -> anyhow::Result<bool> {
         Ok(false)
     }
     /// Fused `memset + moe_combine + rms_norm` for single-token MoE (`nl <= 1024`).

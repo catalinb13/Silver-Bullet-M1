@@ -28,9 +28,15 @@ lifecycle launcher. It also includes a tested Vibe configuration.
 
 - **NemoChonk expert coverage** varies by memory profile. The engine can keep
   weights resident, map them read-only or stage experts on demand.
-- **DFlash2** uses a Q4 repack and fixed two-token verification. The wrapper prefers
+- **DFlash2** uses a Q4 repack and fixed two-token verification, plus Splash-style
+  compressed-trie prompt lookup draft-skip (`STRATA_DFLASH_LOOKUP=1`, **+44%** on verbatim
+  code edits) and coupled Gumbel-max sampling (`STRATA_NEMO_COUPLED=1`, `kDraftNoise=0.5`,
+  **+6.4–7.5%** on sampled `T=1` decode). The wrapper prefers
   `nemochonk/dflash2-tlwu/model-dflash-q8_0.gguf` when installed and otherwise uses
   TensorFold. Override with `NEMO_DRAFT_MODEL`. Suffix speculation is optional.
+- **Desktop-safe defaults**: `STRATA_VK_PRIORITY=low`, `gpu_fraction=0.82` (for `ctx > 32768`),
+  `SAFETY_HEADROOM_MB=3072`, `ADAPTIVE_MARGIN_MB=512`, and proactive NVMe spill below
+  `PARK_HEADROOM_MB=6144`.
 - **Long-context serving**: 180 000-token context configured; 32k cold prefill measured at
   ~407 tok/s, cached replay ~0.13 s; over-limit requests fail with a clear 400.
 - **Session features**: prefix/anchor cache, RAM + NVMe session parking, side cache, streaming,
@@ -154,7 +160,7 @@ prefills. Restore the original context and memory settings with
 
 | Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap | Context | Chunk | GPU fraction |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| m1-verify | 25 | 15360 | 0 | 15 | 180000 | 2048 | 0.86 |
+| m1-verify | 25 | 15360 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-prose | 26 | 0 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-adaptive | 28 | 15360 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-prose-27 | 22 | 7680 | 0 | 15 | 180000 | 2048 | 0.82 |

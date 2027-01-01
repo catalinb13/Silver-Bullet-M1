@@ -604,15 +604,15 @@ fn suffix_decode(
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0
         && std::env::var("STRATA_NEMO_GUIDED_FORCED").as_deref() != Ok("0");
     let trace = std::env::var_os("STRATA_NEMO_NGRAM_TRACE").is_some();
-    // Opt-in coupled Gumbel-max sampling (STRATA_NEMO_COUPLED=1). Default OFF because DFlash2
-    // samples proposals independently from q rather than sharing the Gumbel key; on tool-enabled
-    // temp=1 requests default-ON dropped acceptance from 47.6% to 40.4% (38.97 -> 37.53 tok/s).
+    // Coupled Gumbel-max sampling with Splash's `kDraftNoise = 0.5` draft-side damping
+    // (`STRATA_NEMO_COUPLED=1` / `0` to disable). Preserves the exact target distribution.
     let coupled_on = std::env::var("STRATA_NEMO_COUPLED").as_deref() == Ok("1");
-    let coupled_key = (coupled_on && smp.temp > 0.0 && smp.top_k == 0 && smp.top_p >= 1.0 && can_spec && steer.ban.is_none())
+    let coupled_key = (coupled_on && smp.temp > 0.0 && smp.top_k == 0 && smp.top_p >= 1.0 && can_spec)
         .then(|| super::coupled::CoupledKey::from_seed(smp.rng));
+    let steer_ban = steer.ban;
     let pick_step = |smp: &mut Sampler, logits: &[f32], pos: usize| -> u32 {
         if let Some(ck) = coupled_key {
-            if let Some(t) = super::coupled::pick_full(ck, pos as u32, smp.temp, smp.min_p, logits) {
+            if let Some(t) = super::coupled::pick_full_ban(ck, pos as u32, smp.temp, smp.min_p, logits, steer_ban) {
                 smp.note(t as usize);
                 return t;
             }
@@ -744,8 +744,20 @@ fn copy_min() -> Option<usize> {
         .filter(|n| (2..=64).contains(n))
 }
 
+fn lookup_max_draft() -> usize {
+    if std::env::var("STRATA_DFLASH_LOOKUP").as_deref() == Ok("1") {
+        std::env::var("STRATA_DFLASH_LOOKUP_MAX").ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(15)
+            .clamp(1, super::memory::MAX_VERIFY_NT.saturating_sub(1))
+    } else {
+        0
+    }
+}
+
 fn snap_width(blk: usize) -> usize {
-    if copy_min().is_some() { blk.max(4) } else { blk }
+    let base = if copy_min().is_some() { blk.max(4) } else { blk };
+    base.max(lookup_max_draft().saturating_add(1)).min(super::memory::MAX_VERIFY_NT)
 }
 
 /// Verify rows needed by context suffix/ngram drafts (anchor row + proposed tokens).
@@ -878,15 +890,18 @@ fn spec_decode(
 
     let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
-    // Opt-in coupled Gumbel-max sampling (STRATA_NEMO_COUPLED=1). Default OFF because DFlash2
-    // samples proposals independently from q rather than sharing the Gumbel key; on tool-enabled
-    // temp=1 requests default-ON dropped acceptance from 47.6% to 40.4% (38.97 -> 37.53 tok/s).
+    // Coupled Gumbel-max sampling with Splash's `kDraftNoise = 0.5` draft-side damping
+    // (`STRATA_NEMO_COUPLED=1` / `0` to disable). Preserves the exact target distribution.
     let coupled_on = std::env::var("STRATA_NEMO_COUPLED").as_deref() == Ok("1");
-    let coupled_key = (coupled_on && smp.temp > 0.0 && smp.top_k == 0 && smp.top_p >= 1.0 && can_spec && steer.ban.is_none())
+    let coupled_key = (coupled_on && smp.temp > 0.0 && smp.top_k == 0 && smp.top_p >= 1.0 && can_spec)
         .then(|| super::coupled::CoupledKey::from_seed(smp.rng));
+    if prof && smp.temp > 0.0 {
+        crate::say!("dflash2: coupled={}", usize::from(coupled_key.is_some()));
+    }
+    let steer_ban = steer.ban;
     let pick_step = |smp: &mut Sampler, logits: &[f32], pos: usize| -> u32 {
         if let Some(ck) = coupled_key {
-            if let Some(t) = super::coupled::pick_full(ck, pos as u32, smp.temp, smp.min_p, logits) {
+            if let Some(t) = super::coupled::pick_full_ban(ck, pos as u32, smp.temp, smp.min_p, logits, steer_ban) {
                 smp.note(t as usize);
                 return t;
             }
@@ -897,9 +912,12 @@ fn spec_decode(
         Some(t) => { smp.note(t as usize); t }
         None => pick_step(smp, &logits, m.toks.len()),
     };
+    let greedy_short = smp.temp <= 0.0
+        && std::env::var("STRATA_DFLASH_GREEDY_SHORT").as_deref() == Ok("1");
+    let use_head_short = smp.temp > 0.0 || greedy_short;
     let mut head_short: Vec<u32> = Vec::with_capacity(HEAD_SHORT_CAP);
     let mut head_seen: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(HEAD_SHORT_CAP);
-    if smp.temp > 0.0 {
+    if use_head_short {
         let n0 = logits.len();
         let seed = std::env::var("STRATA_DFLASH_SHORT_SEED").ok().and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(8192).clamp(1, HEAD_SHORT_CAP).min(n0);
@@ -921,6 +939,18 @@ fn spec_decode(
     let copy_threshold = copy_min().filter(|_| (pure_greedy || coupled_key.is_some()) && blk <= 4);
     let (mut copies, mut hits) = (0usize, 0usize);
     let (mut suffix_rounds, mut suffix_proposed, mut suffix_hits) = (0usize, 0usize, 0usize);
+    let lookup_max = lookup_max_draft().min(snap.cap.saturating_sub(1));
+    let lookup_step_ms = std::env::var("STRATA_DFLASH_LOOKUP_STEP_MS").ok()
+        .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(8.0);
+    let lookup_min_match = std::env::var("STRATA_DFLASH_LOOKUP_MIN_MATCH").ok()
+        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(5).max(super::lookup::LookupIndex::MIN_MATCH);
+    let lookup_swap = std::env::var("STRATA_DFLASH_LOOKUP_SWAP").as_deref() == Ok("1");
+    let mut lookup = (lookup_max > 0).then(|| {
+        let mut idx = super::lookup::LookupIndex::new();
+        idx.append(&m.toks);
+        (idx, super::lookup::LookupAcceptance::new())
+    });
+    let (mut lookup_rounds, mut lookup_skips, mut lookup_proposed, mut lookup_hits) = (0usize, 0usize, 0usize, 0usize);
 
     let single = |m: &mut NemoModel, df: &mut super::dflash::NemoDFlash, token| -> Result<Vec<f32>> {
         ensure!(df.pos == m.toks.len(), "draft out of sync before plain step");
@@ -1071,19 +1101,127 @@ fn spec_decode(
             copy_threshold.filter(|_| room >= 3 && n - i >= 3)
                 .and_then(|min| copy_draft(&m.toks, next, min))
         };
+        // Splash prompt lookup (`LookupProposals.hpp`): check the compressed reversed-suffix trie
+        // for the latest longest match (3..=64 tokens). When `kSure = 0.9` covers at least `k_eff`
+        // tokens, skip running DFlash2 completely and verify the deep lookup chain directly.
+        let mut lookup_used = false;
+        let mut lookup_skipped = false;
+        let mut lookup_len = 0usize;
+        let mut lookup_agrs: Vec<super::lookup::LookupAgreement> = Vec::new();
+        let lookup_cand: Option<(Vec<u32>, usize)> = if !suffix_used && copied.is_none() && room >= 1 && n - i >= 1 {
+            if let Some((idx, _)) = lookup.as_mut() {
+                idx.sync_to(&m.toks);
+                let lcap = lookup_max.min(room).min(n - i);
+                let (mut prop, lmatch) = idx.draft_after(next, lcap);
+                if let Some(eos_pos) = prop.iter().position(|t| eos.contains(t)) {
+                    prop.truncate(eos_pos);
+                }
+                if lmatch.length >= lookup_min_match && !prop.is_empty() {
+                    Some((prop, lmatch.length))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let lookup_skip_len = match (&lookup_cand, &lookup) {
+            (Some((prop, mlen)), Some((_, acc))) => {
+                let chances = acc.chances(!pure_greedy, *mlen, prop.len());
+                if !super::lookup::LookupAcceptance::needs_draft(&chances, k_eff + 1) {
+                    let mut best_k = 0usize;
+                    for (idx, &c) in chances.iter().enumerate() {
+                        if c >= super::lookup::LookupAcceptance::K_SURE { best_k = idx + 1; } else { break; }
+                    }
+                    best_k
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
         let (mut draft, _qdists) = if suffix_used {
             (suffix.0, None)
         } else if let Some(ids) = copied {
             (ids.to_vec(), None)
+        } else if lookup_skip_len > 0 {
+            let (prop, mlen) = lookup_cand.as_ref().unwrap();
+            lookup_used = true;
+            lookup_skipped = true;
+            lookup_len = *mlen;
+            lookup_agrs = vec![super::lookup::LookupAgreement::Unknown; lookup_skip_len];
+            (prop[..lookup_skip_len].to_vec(), None)
         } else {
             if std::env::var_os("STRATA_DFLASH_SHORT_SORT").is_some() { head_short.sort_unstable(); }
             df.set_head_shortlist(&head_short);
             let draft_k = depth_ctrl.as_ref().map_or(k_eff, |c| c.request_draft_k(k_eff));
+            let coupled_arg = coupled_key.map(|ck| (ck, m.toks.len() as u32));
             let d = d_arc.lock().unwrap();
-            df.draft_block(&d, next, draft_k, |t, dst| m.embed_tok(t, dst), m.out_w(), smp)?
+            df.draft_block_coupled(&d, next, draft_k, |t, dst| m.embed_tok(t, dst), m.out_w(), smp, coupled_arg)?
         };
         let r_draft = t0.elapsed().as_secs_f64();
         t_draft += r_draft;
+        // When DFlash2 ran beside a lookup match (opt-in `STRATA_DFLASH_LOOKUP_SWAP=1`), classify
+        // token agreement against `df.last_slots` and switch to the lookup chain if it beats DFlash2.
+        if lookup_swap && !lookup_used && let (Some((prop, mlen)), Some((_, acc))) = (&lookup_cand, &lookup) {
+            let draft_ms = (r_draft * 1e3) as f32;
+            let v_base = depth_ctrl.as_ref().map_or(28.0f32, |c| c.verify_cost_ms(2, m.toks.len()));
+            let v_step = lookup_step_ms;
+            let agrs: Vec<_> = prop.iter().enumerate().map(|(d, &t)| {
+                if let Some(slot) = df.last_slots.get(d) {
+                    super::lookup::agreement_for_slot(t, slot.chosen, &slot.cands)
+                } else {
+                    super::lookup::LookupAgreement::Unknown
+                }
+            }).collect();
+            let mut best_k = 0usize;
+            let mut best_rate = 0.0f32;
+            let mut exp = 1.0f32;
+            let mut cum = 1.0f32;
+            for (d, &agr) in agrs.iter().enumerate() {
+                let r = acc.rate(!pure_greedy, *mlen, d, agr);
+                cum *= r;
+                exp += cum;
+                let k = d + 1;
+                let cost = draft_ms + v_base + v_step * (k as f32 - 1.0);
+                let rate = exp / cost.max(0.5);
+                if rate > best_rate {
+                    best_rate = rate;
+                    best_k = k;
+                }
+            }
+            // Compare against DFlash2's own estimated chain acceptance instead of a fixed constant.
+            if best_k > draft.len() && agrs.first() == Some(&super::lookup::LookupAgreement::Top) {
+                let mut df_exp = 1.0f32;
+                let mut df_cum = 1.0f32;
+                for (idx, slot) in df.last_slots.iter().enumerate().take(draft.len()) {
+                    let p = if slot.cands.is_empty() {
+                        0.65
+                    } else {
+                        let mx = slot.cands.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+                        let mut num = 0.0f32;
+                        let mut den = 0.0f32;
+                        for &(id, sc, _) in &slot.cands {
+                            let e = (sc - mx).exp();
+                            den += e;
+                            if id == draft[idx] { num += e; }
+                        }
+                        if den > 0.0 { num / den } else { 0.65 }
+                    };
+                    df_cum *= p;
+                    df_exp += df_cum;
+                }
+                let df_rate = df_exp / (draft_ms + v_base + v_step * (draft.len() as f32 - 1.0).max(0.0)).max(0.5);
+                if best_rate > df_rate * 1.05 {
+                    draft = prop[..best_k].to_vec();
+                    lookup_used = true;
+                    lookup_len = *mlen;
+                    lookup_agrs = agrs[..best_k].to_vec();
+                }
+            }
+        }
 
         // Dinkelbach renewal-reward depth control: keep the draft block width (env
         // STRATA_DFLASH_BLOCK) as the maximum, then price the candidate chain from its
@@ -1115,7 +1253,7 @@ fn spec_decode(
                     draft.truncate(k);
                 }
                 ctrl_info = Some((req, k));
-            } else if !suffix_used && copied.is_none() && !draft.is_empty() && !df.last_slots.is_empty() {
+            } else if !suffix_used && !lookup_used && copied.is_none() && !draft.is_empty() && !df.last_slots.is_empty() {
                 let req = draft.len();
                 let mut probs = Vec::with_capacity(req);
                 for (i, slot) in df.last_slots.iter().enumerate().take(req) {
@@ -1132,7 +1270,7 @@ fn spec_decode(
                     probs.push(if p > 0.0 { p } else { 1.0 / (cands.len() + 1) as f32 });
                 }
                 let draft_ms = (r_draft * 1e3) as f32;
-                let k = ctrl.choose_depth(&probs, draft_ms, m.toks.len(), 0.1).clamp(1, req);
+                let k = ctrl.choose_depth_mode(!pure_greedy, &probs, draft_ms, m.toks.len(), 0.1).clamp(1, req);
                 if k < req {
                     draft.truncate(k);
                     df.last_slots.truncate(k);
@@ -1165,7 +1303,7 @@ fn spec_decode(
         let tree_width = std::env::var("STRATA_DFLASH_TREE").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).clamp(0, 3);
         let tree_on = tree_width >= 2 && pure_greedy
-            && !suffix_used && copied.is_none() && smp.temp <= 0.0
+            && !suffix_used && !lookup_used && copied.is_none() && smp.temp <= 0.0
             && !draft.is_empty() && df.last_slots.len() >= 1
             && df.last_slots[0].cands.iter().filter(|c| c.0 != draft[0]).count() >= 1;
         let t1 = std::time::Instant::now();
@@ -1293,12 +1431,12 @@ fn spec_decode(
                     let row = &rows[j];
                     let d_tok = draft[j];
                     let res = if let Some(ck) = coupled_key {
-                        let pick = super::coupled::pick_candidates(ck, (p0 + j) as u32, smp.temp, row)
+                        let pick = super::coupled::pick_candidates_ban(ck, (p0 + j) as u32, smp.temp, row, steer.ban)
                             .unwrap_or(d_tok);
                         if pick == d_tok { None } else { Some(pick as usize) }
                     } else if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
                         smp.accept_filtered_dist(row, d_tok as usize, q_row)?
-                    } else if suffix_used {
+                    } else if suffix_used || lookup_used {
                         smp.accept_filtered(row, d_tok as usize)?
                     } else {
                         let pick = smp.pick_filtered(row)? as u32;
@@ -1312,7 +1450,7 @@ fn spec_decode(
                 if matched == k_eff {
                     let tb = std::time::Instant::now();
                     c = if let Some(ck) = coupled_key {
-                        super::coupled::pick_candidates(ck, (p0 + k_eff) as u32, smp.temp, &rows[k_eff])
+                        super::coupled::pick_candidates_ban(ck, (p0 + k_eff) as u32, smp.temp, &rows[k_eff], steer.ban)
                             .unwrap_or_else(|| smp.pick_filtered(&rows[k_eff]).unwrap_or(0) as u32)
                     } else {
                         smp.pick_filtered(&rows[k_eff])? as u32
@@ -1331,7 +1469,7 @@ fn spec_decode(
                             Some(r) => r,
                             None => anyhow::bail!("nemochonk: exact top-k acceptance fell back"),
                         }
-                    } else if suffix_used {
+                    } else if suffix_used || lookup_used {
                         match smp.accept_topk(row, d_tok as usize)? {
                             Some(r) => r,
                             None => anyhow::bail!("nemochonk: exact suffix top-k acceptance fell back"),
@@ -1394,12 +1532,12 @@ fn spec_decode(
                         }
                     }
                     let res = if let Some(ck) = coupled_key {
-                        let pick = super::coupled::pick_full(ck, (p0 + j) as u32, smp.temp, smp.min_p, row)
+                        let pick = super::coupled::pick_full_ban(ck, (p0 + j) as u32, smp.temp, smp.min_p, row, steer.ban)
                             .unwrap_or(d_tok);
                         if pick == d_tok { None } else { Some(pick as usize) }
                     } else if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
                         smp.accept_dist(row, d_tok as usize, q_row)?
-                    } else if suffix_used {
+                    } else if suffix_used || lookup_used {
                         smp.accept(row, d_tok as usize)?
                     } else {
                         let pick = smp.pick(row)? as u32;
@@ -1416,7 +1554,7 @@ fn spec_decode(
                 if matched == k_eff {
                     let tb = std::time::Instant::now();
                     c = if let Some(ck) = coupled_key {
-                        super::coupled::pick_full(ck, (p0 + k_eff) as u32, smp.temp, smp.min_p, &full[k_eff * nv..(k_eff + 1) * nv])
+                        super::coupled::pick_full_ban(ck, (p0 + k_eff) as u32, smp.temp, smp.min_p, &full[k_eff * nv..(k_eff + 1) * nv], steer.ban)
                             .unwrap_or_else(|| smp.pick(&full[k_eff * nv..(k_eff + 1) * nv]).unwrap_or(0) as u32)
                     } else {
                         smp.pick(&full[k_eff * nv..(k_eff + 1) * nv])? as u32
@@ -1430,7 +1568,7 @@ fn spec_decode(
         let r_verify = t1.elapsed().as_secs_f64();
         t_verify += r_verify;
 
-        if smp.temp > 0.0 {
+        if use_head_short {
             short_add(&mut head_short, &mut head_seen, next, HEAD_SHORT_PIN);
             short_add(&mut head_short, &mut head_seen, corr, HEAD_SHORT_PIN);
             for &dt in &draft { short_add(&mut head_short, &mut head_seen, dt, HEAD_SHORT_PIN); }
@@ -1459,14 +1597,23 @@ fn spec_decode(
         t_rounds += round_s;
         let round_ms = round_s * 1e3;
         let observed_drafts = draft.len();
+        if lookup_used {
+            lookup_rounds += 1;
+            if lookup_skipped { lookup_skips += 1; }
+            lookup_proposed += k_eff;
+            lookup_hits += n_match;
+            if let Some((_, acc)) = lookup.as_mut() {
+                acc.observe(!pure_greedy, lookup_len, &lookup_agrs, n_match);
+            }
+        }
         if let Some(ctrl) = depth_ctrl.as_mut() {
             if suffix_used {
                 let suffix_req = ctrl_info.map(|x| x.0).unwrap_or(observed_drafts);
                 ctrl.observe_suffix(suffix_order, n_match, observed_drafts, suffix_req);
-            } else if !tree_used && !chain_probs.is_empty() {
-                ctrl.observe_chain(&chain_probs, n_match);
+            } else if !tree_used && !lookup_used && !chain_probs.is_empty() {
+                ctrl.observe_chain_mode(!pure_greedy, &chain_probs, n_match);
             }
-            let (drafted_for_ctrl, requested_for_ctrl) = if suffix_used || copied.is_some() {
+            let (drafted_for_ctrl, requested_for_ctrl) = if suffix_used || lookup_used || copied.is_some() {
                 (0, 0)
             } else {
                 // Track the verified width separately from the wider requested block.
@@ -1502,7 +1649,7 @@ fn spec_decode(
                 "round": rounds,
                 "p0": p0,
                 "mode": if pure_greedy { "greedy" } else { "sampled" },
-                "source": if suffix_used { "suffix" } else if copied.is_some() { "copy" } else { "dflash" },
+                "source": if suffix_used { "suffix" } else if lookup_used { if lookup_skipped { "lookup_skip" } else { "lookup" } } else if copied.is_some() { "copy" } else { "dflash" },
                 "anchor": next,
                 "order": suffix_order,
                 "draft": draft,
@@ -1554,6 +1701,9 @@ fn spec_decode(
         }
         if suffix_rounds > 0 {
             crate::say!("dflash2: {suffix_rounds} suffix rounds, accepted {suffix_hits}/{suffix_proposed} suffix drafts");
+        }
+        if lookup_rounds > 0 {
+            crate::say!("dflash2: {lookup_rounds} lookup rounds ({lookup_skips} draft-skip), accepted {lookup_hits}/{lookup_proposed} lookup drafts");
         }
         let tot_ms = t_rounds * 1e3;
         crate::say!(
@@ -2206,9 +2356,12 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         } else {
             writer.join();
             let mut parked = writer.pool.lock().unwrap();
+            // Proactively spill RAM-parked sessions to NVMe when desktop memory gets tight
+            // so stale 150k+ sessions do not stay pinned in RAM while the user browses.
+            parked.free_ram_for(0);
             let pc_best = pcache.best_match(&ids, m.kv_prefix_len()).map(|i| (i, pcache.slots[i].toks.len()));
             let staging_budget = if parked.disk.is_empty() { 0 } else {
-                crate::deepseek::mat::dev::mem_available_opt().unwrap_or(0).saturating_sub(PARK_HEADROOM_BYTES)
+                crate::deepseek::mat::dev::mem_available_opt().unwrap_or(0).saturating_sub(super::parking::park_headroom_bytes())
             };
             let pk_best = parked.best_available(&ids, staging_budget);
             let pc_len = pc_best.map_or(0, |(_, l)| l);

@@ -21,6 +21,9 @@ const TARGET_TAP_LAYERS: usize = 8;
 /// (Q6-repacked GPU weights ~516 MB, 5-layer f16 KV ring ~169 MB, scratch ~62 MB, host selector
 /// codebooks ~143 MB) plus a small headroom over the transient Q6 repack buffer.
 pub const DRAFT_ALLOWANCE: usize = 1024 * MIB;
+/// Right-sized draft allowance when DFlash2 weights are repacked in-memory to Q4_0 SoA
+/// (~280 MiB weights + ~180 MiB KV/scratch/head_cache = ~460 MiB actual, leaving >115 MiB slack).
+pub const DRAFT_Q4_ALLOWANCE: usize = 576 * MIB;
 /// Desktop/OS/allocator/transient headroom kept free beyond reserved model-owned buffers.
 pub const SAFETY_HEADROOM: usize = 3 * GIB;
 /// Anonymous copy-on-write/page-table headroom and pinned-page-cache reclaim error allowance.
@@ -168,10 +171,13 @@ impl ReserveOptions {
     /// testable without mutating process-global environment state.
     pub fn from_env_with(chunk: usize, var: impl Fn(&str) -> Option<String>, cuda_present: bool) -> Self {
         let stage_mb = var("STRATA_NEMO_STAGE_MB").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_STAGE_MB);
+        let safety_headroom = var("STRATA_NEMO_SAFETY_HEADROOM_MB")
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(SAFETY_HEADROOM, |mb| mb.clamp(512, 16_384).saturating_mul(MIB));
         let host_sparse_backend = host_sparse_backend_with(&var, cuda_present);
         let f16_device_kv = host_sparse_backend == HostSparseBackend::Vulkan
             && var("STRATA_NEMO_F16_KV").as_deref() != Some("0");
-        Self { chunk: chunk.max(1), stage_mb, host_sparse_backend, f16_device_kv, ..Self::default() }
+        Self { chunk: chunk.max(1), stage_mb, safety_headroom, host_sparse_backend, f16_device_kv, ..Self::default() }
     }
 
     /// Runtime options for a real NemoChonk run. Unused allocations are not charged:
@@ -225,12 +231,24 @@ impl ReserveOptions {
             opts.host_sparse_backend = HostSparseBackend::None;
         }
         if draft {
-            opts.draft_bytes = DRAFT_ALLOWANCE;
+            let q4 = var("STRATA_DFLASH_Q4").as_deref() == Some("1")
+                && var("STRATA_DFLASH_Q5").is_none()
+                && var("STRATA_DFLASH_Q6").is_none();
+            opts.draft_bytes = if q4 { DRAFT_Q4_ALLOWANCE } else { DRAFT_ALLOWANCE };
             let blk = var("STRATA_DFLASH_BLOCK")
                 .and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(2, 16);
             let copy_min = var("STRATA_DFLASH_COPY_MIN").and_then(|v| v.parse::<usize>().ok());
+            let lookup_nt = if var("STRATA_DFLASH_LOOKUP").as_deref() == Some("1") {
+                var("STRATA_DFLASH_LOOKUP_MAX")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(15)
+                    .clamp(1, MAX_VERIFY_NT.saturating_sub(1))
+                    .saturating_add(1)
+            } else {
+                0
+            };
             opts.max_verify_nt = if var("STRATA_NEMO_VERIFY_REPLAY").is_some() { 16 }
-                else if copy_min.is_some() { blk.max(4) } else { blk };
+                else { blk.max(if copy_min.is_some() { 4 } else { 0 }).max(lookup_nt) };
         } else {
             opts.draft_bytes = 0;
             opts.max_verify_nt = 0;
@@ -1069,10 +1087,10 @@ impl PinAccounting {
         let drop = pre.saturating_sub(post);
         // Ignore tiny samples, unrelated increases, and drops far below the pin size (cold
         // compressed-file faults can under-report slightly; only observed drop is credited, so
-        // a smaller credit stays conservative). Allow up to 25% overshoot for kernel/UAT/btrfs
-        // overhead during a large MAP_POPULATE pin without wiping prior proven credit; larger
-        // drops indicate uncorrelated noise and revoke credit.
-        if bytes < 64 * MIB || drop < bytes / 2 || drop > bytes + bytes / 4 {
+        // a smaller credit stays conservative). Allow up to 50% overshoot for kernel/UAT/btrfs
+        // overhead and ambient desktop churn during a large MAP_POPULATE pin (observed 1.32x on
+        // Aurora M1 Max) without wiping prior proven credit; larger drops still revoke credit.
+        if bytes < 64 * MIB || drop < bytes / 2 || drop > bytes + bytes / 2 {
             *evidence = PinEvidence::default();
             return;
         }
@@ -1319,14 +1337,14 @@ mod tests {
         trial.observe(true, 5 * GIB, 3 * GIB, GIB);
         trial.observe(true, 3 * GIB, 2 * GIB, GIB);
         assert_eq!(trial.charge(6 * GIB), 6 * GIB);
-        // Moderate overshoot (e.g. 1610 MiB drop on a 1404 MiB MAP_POPULATE pin from UAT/btrfs
-        // overhead) keeps credit bounded to `bytes` instead of wiping prior proven observations.
+        // Moderate overshoot (e.g. 1610-1856 MiB drop on a 1404 MiB MAP_POPULATE pin from UAT/btrfs
+        // overhead and desktop churn) keeps credit bounded to `bytes` instead of wiping prior proven observations.
         let mut overshoot = PinAccounting::default();
         overshoot.observe(true, 20 * GIB, 20 * GIB - 1404 * MIB, 1404 * MIB);
-        overshoot.observe(true, 18 * GIB, 18 * GIB - 1610 * MIB, 1404 * MIB);
+        overshoot.observe(true, 18 * GIB, 18 * GIB - 1856 * MIB, 1404 * MIB);
         assert_eq!(overshoot.charge(2808 * MIB), 0);
-        // Drops above 1.25x still revoke credit.
-        overshoot.observe(true, 16 * GIB, 16 * GIB - 1800 * MIB, 1404 * MIB);
+        // Drops above 1.5x still revoke credit.
+        overshoot.observe(true, 16 * GIB, 16 * GIB - 2200 * MIB, 1404 * MIB);
         assert_eq!(overshoot.charge(4212 * MIB), 4212 * MIB);
     }
 
@@ -1697,6 +1715,14 @@ mod tests {
         let spec_draft = ReserveOptions::from_env_runtime_mtp_spec(512, true, false, 8);
         assert_eq!(spec_draft.max_verify_nt, 8);
         assert_eq!(spec_draft.draft_bytes, DRAFT_ALLOWANCE);
+        let q4_draft = ReserveOptions::from_env_runtime_with(1024, true, |k| match k {
+            "STRATA_DFLASH_Q4" => Some("1".into()),
+            "STRATA_DFLASH_BLOCK" => Some("2".into()),
+            "STRATA_DFLASH_LOOKUP" => Some("1".into()),
+            _ => None,
+        }, false);
+        assert_eq!(q4_draft.draft_bytes, DRAFT_Q4_ALLOWANCE);
+        assert_eq!(q4_draft.max_verify_nt, MAX_VERIFY_NT);
         let spec_cap = ReserveOptions::from_env_runtime_mtp_spec(512, false, false, 99);
         assert_eq!(spec_cap.max_verify_nt, MAX_VERIFY_NT);
         // Explicit host-sparse reservation restores the defensive Vulkan allowance.

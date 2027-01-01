@@ -1,6 +1,13 @@
 #version 460
 #pragma use_vulkan_memory_model
 #extension GL_EXT_control_flow_attributes : require
+#ifdef PAIR10
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifndef S_COLS_V4
+#define S_COLS_V4 192
+#endif
+#endif
 // Matrix-level SoA unique-slot float-activation MoE GEMV for Apple AGX / UMA.
 //   FAST_T=39 (MXFP4):   [qs: N*16][e: N*1]  + 256-entry f16vec2 LUT (+32-49% vs AoS)
 //   FAST_T=21 (IQ3_S):   [qs: N*64][signs: N*32][qh: N*8][scales: N*4][d: N*2] (+18-29% vs AoS)
@@ -18,6 +25,8 @@ layout(local_size_x = FAST_WG) in;
 #include "common.glsl"
 #ifdef MXFP4_E2
 #include "mxfp4_e2.glsl"
+#elif defined(MXFP4_E3_DN)
+#include "mxfp4_e3_dn.glsl"
 #endif
 #include "tables.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
@@ -37,6 +46,9 @@ float finish_val(float s) {
 #endif
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
 uint e2m1_pair_f16(uint x) { return ((x & 0x00070007u) << 9u) | ((x & 0x00080008u) << 12u); }
+#ifdef PAIR10
+shared f16vec4 s_x[2][S_COLS_V4];
+#endif
 void main() {
     uint k = gl_WorkGroupID.y;
     int e = p.ids.v[k];
@@ -55,14 +67,21 @@ void main() {
 #ifdef PAIR10
     // Exactly two top-10 lists. Each list has distinct IDs. A match
     // belongs to the first token and writes both slots in one pass.
+    // Native FP16-dot + shared f16vec4 s_x: 1.63x faster UP (305 GB/s), 1.38x faster DN (328 GB/s).
     uint peer = 20u;
     [[unroll]] for (uint j = 0u; j < 10u; j++) {
         uint slot = (k < 10u ? 10u : 0u) + j;
         if (p.ids.v[slot] == e) peer = slot;
     }
     if (peer < 10u) return;
+    uint nv4 = p.cols >> 2u;
+    for (uint i = tid; i < nv4; i += FAST_WG) s_x[0][i] = f16vec4(p.x.v[xbase + i]);
     if (peer < 20u) {
         uint other = ((peer / p.xg) * p.cols) >> 2u;
+        for (uint i = tid; i < nv4; i += FAST_WG) s_x[1][i] = f16vec4(p.x.v[other + i]);
+    }
+    barrier();
+    if (peer < 20u) {
         float a = 0.0, b = 0.0;
         if (row < p.rows) {
             for (uint i = l_in_row; i < nb; i += uint(LPR)) {
@@ -71,20 +90,30 @@ void main() {
 #ifdef MXFP4_E2
                 uint eb_p = mxfp4_e2_at(ebase, row, i);
                 float d = uintBitsToFloat((min(eb_p, 240u) + 14u) << 23u);
+#elif defined(MXFP4_E3_DN)
+                uint eb_p = mxfp4_e3_dn_at(ebase, row, i);
+                float d = uintBitsToFloat((min(eb_p, 240u) + 14u) << 23u);
 #else
                 float d = uintBitsToFloat((min(uint(U8(ebase).v[idx]), 240u) + 14u) << 23u);
 #endif
-                float s = 0.0, t2 = 0.0;
+                uint xv = i * 8u;
+                uint qa[4] = uint[4](q.x, q.y, q.z, q.w);
+                f16vec4 s0 = f16vec4(0.0), s1 = f16vec4(0.0);
                 [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                    uint lo = q[c] & 0x0F0F0F0Fu, hi = (q[c] >> 4u) & 0x0F0F0F0Fu;
-                    vec4 l = vec4(unpackFloat2x16(e2m1_pair_f16(lo)), unpackFloat2x16(e2m1_pair_f16(lo >> 8u))).xzyw;
-                    vec4 h = vec4(unpackFloat2x16(e2m1_pair_f16(hi)), unpackFloat2x16(e2m1_pair_f16(hi >> 8u))).xzyw;
-                    uint x0 = xbase + i*8u + c, x1 = other + i*8u + c;
-                    s += dot(p.x.v[x0], l) + dot(p.x.v[x0+4u], h);
-                    t2 += dot(p.x.v[x1], l) + dot(p.x.v[x1+4u], h);
+                    uint lo = qa[c] & 0x0F0F0F0Fu, hi = (qa[c] >> 4u) & 0x0F0F0F0Fu;
+                    f16vec2 l0 = unpackFloat2x16(e2m1_pair_f16(lo));
+                    f16vec2 l1 = unpackFloat2x16(e2m1_pair_f16(lo >> 8u));
+                    f16vec2 h0 = unpackFloat2x16(e2m1_pair_f16(hi));
+                    f16vec2 h1 = unpackFloat2x16(e2m1_pair_f16(hi >> 8u));
+                    f16vec4 vl = f16vec4(l0.x, l1.x, l0.y, l1.y);
+                    f16vec4 vh = f16vec4(h0.x, h1.x, h0.y, h1.y);
+                    s0 = fma(s_x[0][xv + c], vl, s0);
+                    s0 = fma(s_x[0][xv + 4u + c], vh, s0);
+                    s1 = fma(s_x[1][xv + c], vl, s1);
+                    s1 = fma(s_x[1][xv + 4u + c], vh, s1);
                 }
-                a = fma(s, d, a);
-                b = fma(t2, d, b);
+                a = fma((float(s0.x) + float(s0.y)) + (float(s0.z) + float(s0.w)), d, a);
+                b = fma((float(s1.x) + float(s1.y)) + (float(s1.z) + float(s1.w)), d, b);
             }
         }
         // PAIR10 is compiled only with four lanes per row.
@@ -98,7 +127,6 @@ void main() {
         }
         return;
     }
-#endif
     float acc = 0.0;
     if (row < p.rows) {
         for (uint i = l_in_row; i < nb; i += uint(LPR)) {
@@ -106,6 +134,41 @@ void main() {
             uvec4 q = U4R(wbase + uint64_t(idx) * 16ul).v[0];
 #ifdef MXFP4_E2
             uint eb = mxfp4_e2_at(ebase, row, i);
+#elif defined(MXFP4_E3_DN)
+            uint eb = mxfp4_e3_dn_at(ebase, row, i);
+#else
+            uint eb = uint(U8(ebase).v[idx]);
+#endif
+            float d = uintBitsToFloat((min(eb, 240u) + 14u) << 23u);
+            uint xv = i * 8u;
+            uint qa[4] = uint[4](q.x, q.y, q.z, q.w);
+            f16vec4 s4 = f16vec4(0.0);
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                uint lo = qa[c] & 0x0F0F0F0Fu, hi = (qa[c] >> 4u) & 0x0F0F0F0Fu;
+                f16vec2 l0 = unpackFloat2x16(e2m1_pair_f16(lo));
+                f16vec2 l1 = unpackFloat2x16(e2m1_pair_f16(lo >> 8u));
+                f16vec2 h0 = unpackFloat2x16(e2m1_pair_f16(hi));
+                f16vec2 h1 = unpackFloat2x16(e2m1_pair_f16(hi >> 8u));
+                s4 = fma(s_x[0][xv + c], f16vec4(l0.x, l1.x, l0.y, l1.y), s4);
+                s4 = fma(s_x[0][xv + 4u + c], f16vec4(h0.x, h1.x, h0.y, h1.y), s4);
+            }
+            acc = fma((float(s4.x) + float(s4.y)) + (float(s4.z) + float(s4.w)), d, acc);
+        }
+    }
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+    if (l_in_row == 0u && row < p.rows) p.y.v[k * p.rows + row] = finish_val(acc);
+}
+#else
+    float acc = 0.0;
+    if (row < p.rows) {
+        for (uint i = l_in_row; i < nb; i += uint(LPR)) {
+            uint idx = row * nb + i;
+            uvec4 q = U4R(wbase + uint64_t(idx) * 16ul).v[0];
+#ifdef MXFP4_E2
+            uint eb = mxfp4_e2_at(ebase, row, i);
+#elif defined(MXFP4_E3_DN)
+            uint eb = mxfp4_e3_dn_at(ebase, row, i);
 #else
             uint eb = uint(U8(ebase).v[idx]);
 #endif
@@ -132,6 +195,7 @@ void main() {
     if (uint(LPR) >= 2u)  acc += subgroupShuffleXor(acc, 1u);
     if (l_in_row == 0u && row < p.rows) p.y.v[k * p.rows + row] = finish_val(acc);
 }
+#endif
 
 #elif FAST_T == 21
 // Expand four sign bits to independent byte lanes. Magnitudes are <128,

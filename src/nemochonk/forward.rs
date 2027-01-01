@@ -849,13 +849,13 @@ fn adaptive_imports() -> bool {
     std::env::var("STRATA_NEMO_ADAPTIVE_MAP").as_deref() == Ok("1")
 }
 
-/// Extra reserve margin (above the full model reserve, which already includes 3 GiB desktop
+/// Extra reserve margin (above the full model reserve, which already includes desktop
 /// `SAFETY_HEADROOM`) kept free during post-preload adaptive read-only growth. Configurable via
-/// `STRATA_NEMO_ADAPTIVE_MARGIN_MB` (default 256 MiB, clamped to 0..=4096).
+/// `STRATA_NEMO_ADAPTIVE_MARGIN_MB` (default 256 MiB, clamped to 0..=16384).
 fn adaptive_margin_bytes() -> usize {
     std::env::var("STRATA_NEMO_ADAPTIVE_MARGIN_MB").ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256).min(4096).saturating_mul(memory::MIB)
+        .unwrap_or(256).min(16_384).saturating_mul(memory::MIB)
 }
 
 /// Sort key for read-only expert imports: non-MXFP4 layers first (smallest-first so a fixed

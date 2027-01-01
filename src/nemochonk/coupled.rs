@@ -58,11 +58,16 @@ impl CoupledKey {
 /// that already contains every token with `logit >= max_logit + temp * ln(min_p)` (e.g. from
 /// `read_verify_minp_auto`). Ties break by lower token ID.
 pub fn pick_candidates(key: CoupledKey, pos: u32, temp: f32, cands: &[(u32, f32)]) -> Option<u32> {
+    pick_candidates_ban(key, pos, temp, cands, None)
+}
+
+pub fn pick_candidates_ban(key: CoupledKey, pos: u32, temp: f32, cands: &[(u32, f32)], ban: Option<u32>) -> Option<u32> {
     if cands.is_empty() || !temp.is_finite() || temp <= 0.0 {
         return None;
     }
     let max_logit = cands
         .iter()
+        .filter(|&&(id, _)| ban != Some(id))
         .map(|&(_, v)| v)
         .filter(|v| v.is_finite())
         .fold(f32::NEG_INFINITY, f32::max);
@@ -73,7 +78,7 @@ pub fn pick_candidates(key: CoupledKey, pos: u32, temp: f32, cands: &[(u32, f32)
     let mut best_id = u32::MAX;
     let mut best_score = f32::NEG_INFINITY;
     for &(id, logit) in cands {
-        if !logit.is_finite() {
+        if ban == Some(id) || !logit.is_finite() {
             continue;
         }
         let score = (logit - max_logit) * inv_t + key.gumbel(pos, id);
@@ -88,12 +93,18 @@ pub fn pick_candidates(key: CoupledKey, pos: u32, temp: f32, cands: &[(u32, f32)
 /// Exact coupled Gumbel-max pick over a full logits vector with optional `min_p > 0` filter.
 /// Ties break by lower token ID.
 pub fn pick_full(key: CoupledKey, pos: u32, temp: f32, min_p: f32, logits: &[f32]) -> Option<u32> {
+    pick_full_ban(key, pos, temp, min_p, logits, None)
+}
+
+pub fn pick_full_ban(key: CoupledKey, pos: u32, temp: f32, min_p: f32, logits: &[f32], ban: Option<u32>) -> Option<u32> {
     if logits.is_empty() || !temp.is_finite() || temp <= 0.0 {
         return None;
     }
     let max_logit = logits
         .iter()
-        .copied()
+        .enumerate()
+        .filter(|&(i, _)| ban != Some(i as u32))
+        .map(|(_, &v)| v)
         .filter(|v| v.is_finite())
         .fold(f32::NEG_INFINITY, f32::max);
     if !max_logit.is_finite() {
@@ -108,10 +119,10 @@ pub fn pick_full(key: CoupledKey, pos: u32, temp: f32, min_p: f32, logits: &[f32
     let mut best_id = u32::MAX;
     let mut best_score = f32::NEG_INFINITY;
     for (i, &logit) in logits.iter().enumerate() {
-        if !logit.is_finite() || logit < cutoff {
+        let id = i as u32;
+        if ban == Some(id) || !logit.is_finite() || logit < cutoff {
             continue;
         }
-        let id = i as u32;
         let score = (logit - max_logit) * inv_t + key.gumbel(pos, id);
         if score > best_score || (score == best_score && id < best_id) {
             best_score = score;

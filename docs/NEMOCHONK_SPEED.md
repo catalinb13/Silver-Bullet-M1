@@ -208,3 +208,59 @@ prompts/seeds, so the default stays `minp` scale 1.0. `Sampler::draft_dist_softm
 by the sampler temperature (earlier it ignored `temp`). The remaining acceptance path is
 structural: tree-DFlash2 selector expansion with cheaper tree verification, or a stronger
 drafter/tap contract.
+
+## Desktop stability, OOM protection, E3_DN & Splash DFlash2 cherry-picks (2027-01-01)
+
+### Desktop & OOM defaults
+- `STRATA_VK_PRIORITY=low` by default in `run-nemochonk-q3.sh` and `nemo-launcher` (eliminates
+  cursor/desktop stutter on Aurora AGX with no throughput penalty: `low` 44.4 vs `high` 44.2 tok/s).
+- Long-context (`ctx > 32768`) default `STRATA_DS_GPU_FRACTION` lowered from `0.86` → `0.82` with
+  `STRATA_NEMO_SAFETY_HEADROOM_MB=3072`, `STRATA_NEMO_ADAPTIVE_MARGIN_MB=512`, and
+  `STRATA_NEMO_PARK_HEADROOM_MB=6144`. Every request proactively spills stale RAM-parked sessions
+  losslessly to NVMe when `MemAvailable < park_headroom_bytes()`.
+- `DRAFT_Q4_ALLOWANCE` right-sized from `1024 → 576 MiB` for in-memory Q4 DFlash2 (still >115 MiB
+  above ~460 MiB actual usage) while explicitly accounting for `STRATA_DFLASH_LOOKUP=1`'s
+  `max_verify_nt = 16` reserve.
+
+### Bandwidth & kernel optimizations
+- **Lossless MXFP4 `E3_DN` packing** (`mxfp4_e3_dn.glsl`, `repack_soa_mxfp4_e3_dn.comp`, 52 B/row vs
+  128 B/row exponents across all 15 MXFP4 `ffn_down_exps` layers): saves **428 MiB** of GPU/UMA
+  memory (`25p`: 38,368 → 37,940 MiB; `28p`: 42,484 → 42,056 MiB), bit-exact across decode, pair10,
+  scheduled verify, and prefill GEMMs (`mxfp4_e3_dn_kernels_match_unpacked_soa`).
+- **AoS `IQ3_S`/`IQ3_XXS`/`MXFP4` FP16-dot mapped-layer kernels** (`moe_gemv_f_fast.comp` `#ifdef AOS_H`):
+  `vk_sweep` MXFP4 129.2 → 74.7 µs (1.73×), IQ3_XXS 144.5 → 108.9 µs (+32.7%), IQ3_S 133.7 → 121.1 µs (+10.4%).
+- **Upgraded `PAIR10` FP16-dot + shared `s_x`** (`moe_gemv_f_soa.comp`, opt-in `STRATA_NEMO_PAIR10=1`):
+  `vk_sweep` UP 179.0 → 109.5 µs (1.63×), DN 140.9 → 101.8 µs (1.38×).
+- **`MAX_M=4` shared-`s_x` magic-bias FP16 kernels** (60-rep M1 Max micro-benchmarks):
+  `Q5_K` `16384×3072` 389.4 → **219.5 µs (1.77×)** (+ exact argmax index match),
+  `Q6_K` `12288×3072` (`l4_sx`) 185.1 → **161.4 µs (1.15×)**,
+  `Q6_K` `4096×3072` (`l8_sx`) 93.4 → **64.2 µs (1.45×)**,
+  `Q6_K` `1024×3072` (`l16_sx`) 39.1 → **24.5 µs (1.59×)**.
+  Losing variants (`Q8_0` `m4_sx`/`l32`/`lim_sx`, `Q6_K` `m4_ns`, `MXFP4` `dn_h_m4_sx_e3`) were dropped.
+- **Extended `defer_mode` (`shared_down` overlapped with routed experts)** from `nt <= 2` → `nt <= 4`
+  in `src/deepseek/mat.rs`: `block=4` `code` verify 51.53 → **49.57 ms/rd (−1.96 ms/rd, +3.8%)**.
+
+### Splash DFlash2 cherry-picks (ported from `incoai/splash` 1.9.3 & `paperniuk/splash`)
+- **Prompt lookup draft-skip** (`src/nemochonk/lookup.rs`, `STRATA_DFLASH_LOOKUP=1`, default ON;
+  `skip_only` default, `min_match=5`, `max=15`; `STRATA_DFLASH_LOOKUP_SWAP=1` enables short swaps):
+  compressed reversed-suffix trie (3..=64 tokens) + `[6][6][4]` fitted prior table with separate
+  greedy/sampled decayed counts and `kSure = 0.9` draft-skip.
+  | Workload | `lookup_off` | `lookup_skip_only` | Lookup acceptance |
+  |---|---:|---:|---:|
+  | `copy_edit` (314 tok) | 55.27 tok/s | **79.68 tok/s (+44.2%)** | **233/234 (99.6%, 22 skips)** |
+  | `code` / `prose` / `repeat` | 51.84 / 44.92 / 59.64 | 51.25 / 44.77 / 59.37 | identical |
+- **Coupled Gumbel-max sampling with `kDraftNoise = 0.5`** (`STRATA_NEMO_COUPLED=1`, default ON;
+  `STRATA_DFLASH_COUPLED_NOISE=0.5`): also fixed a latent bug where `steer.ban` (`[TOOL_CALLS]`)
+  disabled coupling on all non-tool chat requests (`pick_candidates_ban` / `pick_full_ban`).
+  | Sampled (`T=1`, `top_k=0`) | `coupled_off` | `noise=0.0` | **`noise=0.5`** | `noise=1.0` |
+  |---|---:|---:|---:|---:|
+  | `prose` (`min_p=0.0`) | 37.1% (39.36) | 47.2% (38.03) | **52.9% (40.87)** | 52.4% (40.41) |
+  | `prose` (`min_p=0.05`) | 48.6% (46.65) | 51.4% (45.70) | **55.9% (49.65, +6.4%)** | 52.9% (48.13) |
+  | `code` (`min_p=0.05`) | 59.0% (49.69) | 63.9% (49.16) | **67.4% (53.43, +7.5%)** | 55.9% (49.08) |
+- **`VerifyBudget` calibration** (`src/nemochonk/controller.rs`, `STRATA_DFLASH_CALIBRATE=1`):
+  separate greedy/sampled models, per-row `cap`, exact 8×8 Gaussian-elimination Newton solver with
+  backtracking line search, and `merge_chances`.
+- **Kept OFF after measurement:** `STRATA_DFLASH_GREEDY_SHORT=1` (cut greedy `draft_ms` 3.83 → 3.05 ms
+  but dropped acceptance on `code`/`prose`), `STRATA_NEMO_SCHED_VERIFY=1` (`nt=4` +2.5 ms/rd slower),
+  and `block=4` default (`28/28` `verify`: 46.2 ms at `nt=4` vs 26.7 ms at `nt=2`, dominated by
+  ~30–31 unique routed experts/layer vs ~15/layer).

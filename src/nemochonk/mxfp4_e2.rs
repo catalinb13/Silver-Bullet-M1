@@ -15,16 +15,75 @@ pub const NEMO_UP_NB: usize = 24;
 pub const NEMO_UP_COLS: usize = NEMO_UP_NB * 32;
 pub const NEMO_UP_ROW_BYTES_E2: usize = NEMO_UP_NB * 16 + 8;
 
+/// Lossless 3-bit delta-packed E8M0 layout for `ffn_down_exps` (`cols = 4096`, `nb = 128`).
+/// Saves `128 - 52 = 76` bytes/row = `58,368` B/expert = `28.5 MiB/layer` (`427.5 MiB` across 15 layers).
+pub const NEMO_DN_NB: usize = 128;
+pub const NEMO_DN_COLS: usize = NEMO_DN_NB * 32;
+pub const NEMO_DN_E_BYTES_E3: usize = 52;
+pub const NEMO_DN_ROW_BYTES_E3: usize = NEMO_DN_NB * 16 + NEMO_DN_E_BYTES_E3;
+
 /// Byte stride of one E2-packed `ffn_up_exps` expert matrix (`rows x 768`, MXFP4 SoA + 2-bit E8M0).
 #[inline]
 pub const fn e2_stride(rows: usize) -> usize {
     rows * NEMO_UP_ROW_BYTES_E2
 }
 
-/// True if `(ty, rows, cols, stride)` identifies an E2-packed MXFP4 SoA `ffn_up_exps` tensor.
+/// Byte stride of one E3-packed `ffn_down_exps` expert matrix (`rows x 4096`, MXFP4 SoA + 3-bit E8M0).
+#[inline]
+pub const fn e3_dn_stride(rows: usize) -> usize {
+    rows * NEMO_DN_ROW_BYTES_E3
+}
+
+/// True if `(cols, rows, stride)` identifies an E2-packed MXFP4 SoA `ffn_up_exps` tensor.
 #[inline]
 pub const fn is_e2_layout(cols: usize, rows: usize, stride: usize) -> bool {
     cols == NEMO_UP_COLS && rows > 0 && stride == e2_stride(rows)
+}
+
+/// True if `(cols, rows, stride)` identifies an E3-packed MXFP4 SoA `ffn_down_exps` tensor.
+#[inline]
+pub const fn is_e3_dn_layout(cols: usize, rows: usize, stride: usize) -> bool {
+    cols == NEMO_DN_COLS && rows > 0 && stride == e3_dn_stride(rows)
+}
+
+/// Losslessly pack a 128-exponent `ffn_down_exps` row into 13 `u32` words (52 bytes).
+/// Returns `None` if `max(e) - min(e) > 7`.
+#[inline]
+pub fn pack_row_128_e3(e: &[u8; NEMO_DN_NB]) -> Option<[u32; 13]> {
+    let mut lo = u8::MAX;
+    let mut hi = 0u8;
+    for &x in e {
+        if x < lo { lo = x; }
+        if x > hi { hi = x; }
+    }
+    if hi - lo > 7 { return None; }
+    let mut out = [0u32; 13];
+    out[0] = lo as u32;
+    for (i, &x) in e.iter().enumerate() {
+        let d = (x - lo) as u32;
+        let bit = i * 3;
+        let wi = 1 + (bit >> 5);
+        let sh = bit & 31;
+        out[wi] |= d << sh;
+        if sh > 29 { out[wi + 1] |= d >> (32 - sh); }
+    }
+    Some(out)
+}
+
+/// Unpack a 13-word E3 `ffn_down_exps` row back into 128 exact E8M0 exponent bytes.
+#[inline]
+pub fn unpack_row_128_e3(pk: [u32; 13]) -> [u8; NEMO_DN_NB] {
+    let lo = (pk[0] & 0xFF) as u8;
+    let mut out = [0u8; NEMO_DN_NB];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let bit = i * 3;
+        let wi = 1 + (bit >> 5);
+        let sh = bit & 31;
+        let mut d = pk[wi] >> sh;
+        if sh > 29 { d |= pk[wi + 1] << (32 - sh); }
+        *slot = lo + ((d & 7) as u8);
+    }
+    out
 }
 
 /// Try to losslessly pack a single 24-exponent row into `[u32; 2]`.
@@ -121,5 +180,15 @@ mod tests {
 
         let bad_plane: Vec<u8> = [e, bad].concat();
         assert_eq!(try_pack_plane(&bad_plane, 2, 1), None);
+
+        let mut dn = [118u8; NEMO_DN_NB];
+        for (i, v) in dn.iter_mut().enumerate() { *v = 118 + (i % 8) as u8; }
+        let pk_dn = pack_row_128_e3(&dn).expect("span 7 should pack");
+        assert_eq!(unpack_row_128_e3(pk_dn), dn);
+        let mut dn_bad = dn;
+        dn_bad[127] = 126; // span = 8
+        assert_eq!(pack_row_128_e3(&dn_bad), None);
+        assert!(is_e3_dn_layout(NEMO_DN_COLS, 768, e3_dn_stride(768)));
+        assert_eq!(e3_dn_stride(768) % 16, 0);
     }
 }

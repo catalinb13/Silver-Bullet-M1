@@ -8,6 +8,13 @@ const PARK_LONG_TOKS: usize = 10240;
 pub(super) const PARK_KV_ROW_BYTES_F16: usize = 10_240;
 pub(super) const PARK_KV_ROW_BYTES_F32: usize = 20_480;
 pub(super) const PARK_HEADROOM_BYTES: usize = 2usize << 30;
+/// Live RAM headroom kept free before parking or retaining parked sessions in host RAM.
+/// Configurable via `STRATA_NEMO_PARK_HEADROOM_MB` (default `PARK_HEADROOM_BYTES`, clamped `0..=32768`).
+pub(super) fn park_headroom_bytes() -> usize {
+    std::env::var("STRATA_NEMO_PARK_HEADROOM_MB").ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(PARK_HEADROOM_BYTES, |mb| mb.min(32_768).saturating_mul(1 << 20))
+}
 const PARK_DISK_HEADROOM_BYTES: u64 = 2u64 << 30;
 const PARK_MAGIC: &[u8; 8] = b"NMPARK01";
 const PARK_VERSION: u32 = 1;
@@ -501,9 +508,9 @@ impl ParkedSessions {
     }
 
     /// Free enough RAM parked sessions (spilling to NVMe if enabled) so live `MemAvailable` can cover `need_bytes`.
-    fn free_ram_for(&mut self, need_bytes: usize) {
+    pub(super) fn free_ram_for(&mut self, need_bytes: usize) {
         if !self.disk_enabled() || self.ram.is_empty() { return; }
-        let target = need_bytes.saturating_add(PARK_HEADROOM_BYTES);
+        let target = need_bytes.saturating_add(park_headroom_bytes());
         while !self.ram.is_empty() {
             let Some(avail) = crate::deepseek::mat::dev::mem_available_opt() else { break };
             if avail >= target { break; }
@@ -666,7 +673,7 @@ impl SessionWriter {
 impl Drop for SessionWriter { fn drop(&mut self) { self.join(); } }
 
 pub(super) fn room_for(bytes: usize) -> bool {
-    crate::deepseek::mat::dev::mem_available_opt().is_some_and(|a| a >= bytes.saturating_add(PARK_HEADROOM_BYTES))
+    crate::deepseek::mat::dev::mem_available_opt().is_some_and(|a| a >= bytes.saturating_add(park_headroom_bytes()))
 }
 
 pub(super) fn park_estimate(m: &NemoModel, df: Option<&super::dflash::NemoDFlash>) -> usize {

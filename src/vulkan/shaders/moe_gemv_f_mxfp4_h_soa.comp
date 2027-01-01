@@ -20,6 +20,8 @@ layout(local_size_x = FAST_WG) in;
 #include "common.glsl"
 #ifdef MXFP4_E2
 #include "mxfp4_e2.glsl"
+#elif defined(MXFP4_E3_DN)
+#include "mxfp4_e3_dn.glsl"
 #endif
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4R { uvec4 v[]; };
@@ -53,6 +55,8 @@ void main() {
             uvec4 q = U4R(wbase + uint64_t(idx) * 16ul).v[0];
 #ifdef MXFP4_E2
             uint eb = mxfp4_e2_at(ebase, row, i);
+#elif defined(MXFP4_E3_DN)
+            uint eb = mxfp4_e3_dn_at(ebase, row, i);
 #else
             uint eb = uint(U8(ebase).v[idx]);
 #endif

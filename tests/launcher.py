@@ -298,9 +298,9 @@ class Launcher(unittest.TestCase):
         env = {"NEMO_BIN": str(probe), "NEMO_SWAP_POLICY": "inherit"}
         with patch.dict(os.environ, {"HOME": str(self.ns["STATE_DIR"]), "PATH": os.environ["PATH"], "NEMO_CAP_WRAPPER": "/nonexistent"}, clear=True):
             self.assertEqual(self.run_script(["serve"], env),
-                             ["0.86", "2", "256", "0"])
+                             ["0.82", "2", "256", "0"])
             self.assertEqual(self.run_script(["serve"], dict(env, NEMO_PROSE_TUNING="0", STRATA_DFLASH_BLOCK="8")),
-                             ["0.86", "8"])
+                             ["0.82", "8"])
 
     def test_restart_requires_shutdown(self):
         self.ns.update(BIN_PATH=Path("/bin/true"), read_pid=lambda: 123, stop_server=lambda **kw: (False, "occupied"),
@@ -314,7 +314,7 @@ class Launcher(unittest.TestCase):
     def test_optimal_defaults_forwarded(self):
         env = self.ns["build_env"](self.ns["DEFAULT_CFG"])
         want = {
-            "STRATA_DS_GPU_FRACTION": "0.86",
+            "STRATA_DS_GPU_FRACTION": "0.82",
             "STRATA_DFLASH_BLOCK": "2",
             "STRATA_DFLASH_CONTROLLER": "0",
             "STRATA_DFLASH_AUTO_VOCAB": "1",
@@ -468,10 +468,17 @@ class Launcher(unittest.TestCase):
         self.assertEqual(f({}), "e2=on  vk=excl  forced=on")
         self.assertEqual(
             f({"STRATA_VK_MXFP4_E2": "0", "STRATA_VK_TQ": "1", "STRATA_NEMO_GUIDED_FORCED": "0",
-               "STRATA_NEMO_COUPLED": "1", "STRATA_VK_NEMO_HEAD_SCREEN": "1"}),
-            "e2=off  vk=on  forced=off  coupled=on  screen=on",
+               "STRATA_DFLASH_LOOKUP": "1", "STRATA_NEMO_COUPLED": "1", "STRATA_VK_NEMO_HEAD_SCREEN": "1"}),
+            "e2=off  vk=on  forced=off  lookup=on  coupled=on  screen=on",
         )
         self.assertEqual(f({"STRATA_VK_TQ": "1", "STRATA_VK_NO_TQ": "1"}), "e2=on  vk=excl  forced=on")
+        env = self.ns["build_env"](self.ns["DEFAULT_CFG"])
+        self.assertEqual(env["STRATA_DFLASH_LOOKUP"], "1")
+        self.assertEqual(env["STRATA_NEMO_COUPLED"], "1")
+        self.assertEqual(env["STRATA_VK_PRIORITY"], "low")
+        env_off = self.ns["build_env"](dict(self.ns["DEFAULT_CFG"], dflash_lookup=False, coupled=False))
+        self.assertEqual(env_off["STRATA_DFLASH_LOOKUP"], "0")
+        self.assertEqual(env_off["STRATA_NEMO_COUPLED"], "0")
 
 
 if __name__ == "__main__":

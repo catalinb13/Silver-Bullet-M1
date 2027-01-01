@@ -818,13 +818,30 @@ impl<'a> NemoDFlash<'a> {
         out_w: &Mat,
         smp: &mut Sampler,
     ) -> Result<(Vec<u32>, Option<Vec<Vec<(usize, f32)>>>)> {
+        self.draft_block_coupled(d, anchor, k_eff, embed_fn, out_w, smp, None)
+    }
+
+    /// Like `draft_block`, optionally sharing the target's coupled Gumbel-max key at `target_pos`
+    /// with Splash's `kDraftNoise = 0.5` damping factor so sampled proposals align with target draws.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_coupled(
+        &mut self,
+        d: &Dev,
+        anchor: u32,
+        k_eff: usize,
+        embed_fn: impl Fn(u32, &mut [f32]),
+        out_w: &Mat,
+        smp: &mut Sampler,
+        coupled: Option<(super::coupled::CoupledKey, u32)>,
+    ) -> Result<(Vec<u32>, Option<Vec<Vec<(usize, f32)>>>)> {
         let k_eff = k_eff.min(self.block_size - 1);
         ensure!(k_eff > 0 && self.pos + k_eff + 1 <= self.kv_cap, "dflash draft out of range");
         let trace = std::env::var_os("STRATA_DFLASH_TRACE_JSONL").is_some()
             || self.scorer.is_some()
             || std::env::var_os("STRATA_DFLASH_CONTROLLER").is_some()
             || std::env::var_os("STRATA_DFLASH_TREE").is_some()
-            || std::env::var_os("STRATA_DFLASH_SUFFIX_PROBE").is_some();
+            || std::env::var_os("STRATA_DFLASH_SUFFIX_PROBE").is_some()
+            || std::env::var("STRATA_DFLASH_LOOKUP").as_deref() == Ok("1");
         self.last_slots.clear();
         let draft_prof = std::env::var_os("STRATA_DFLASH_DRAFT_PROF").is_some();
         let t_draft0 = std::time::Instant::now();
@@ -862,7 +879,10 @@ impl<'a> NemoDFlash<'a> {
         let head_rows = std::env::var("STRATA_DFLASH_HEAD_ROWS").ok()
             .and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=out_w.rows).contains(n)).unwrap_or(out_w.rows.min(131072)).min(self.vocab_limit);
         let use_sel = self.selector.as_ref().filter(|_| !self.no_selector);
-        let short_ok = use_sel.is_some() && k_eff == 1 && smp.temp > 0.0 && !self.head_short.is_empty()
+        let greedy_short = smp.temp <= 0.0
+            && std::env::var("STRATA_DFLASH_GREEDY_SHORT").as_deref() == Ok("1");
+        let short_ok = use_sel.is_some() && k_eff == 1 && (smp.temp > 0.0 || greedy_short)
+            && !self.head_short.is_empty()
             && std::env::var_os("STRATA_DFLASH_NO_SHORTLIST").is_none();
 
         let run_backbone = || -> Result<bool> {
@@ -1070,7 +1090,7 @@ impl<'a> NemoDFlash<'a> {
             let t_topk_get = std::time::Instant::now();
             let mut trace_slots = Vec::new();
             let (toks, qdists) = Self::select_path_topk(
-                sel, anchor, k_eff, &topk, k_top, h_proj, smp,
+                sel, anchor, k_eff, &topk, k_top, h_proj, smp, coupled,
                 &mut self.sel_pred_scratch, &mut self.sel_succ_scratch,
                 &mut self.sel_q_scratch, &mut self.sel_scores_scratch,
                 &mut trace_slots, trace, self.scorer.as_ref(),
@@ -1111,6 +1131,7 @@ impl<'a> NemoDFlash<'a> {
         k_top: usize,
         h_proj: &[f32],
         smp: &mut Sampler,
+        coupled: Option<(super::coupled::CoupledKey, u32)>,
         pred_vec: &mut Vec<f32>,
         succ_vec: &mut Vec<f32>,
         q_vec: &mut Vec<f32>,
@@ -1223,7 +1244,28 @@ impl<'a> NemoDFlash<'a> {
                 }
                 slots.push(DraftSlot { cands: cands_v, chosen: 0 });
             }
-            if smp.temp <= 0.0 || q_mode == "argmax" {
+            if let Some((ck, target_pos)) = coupled.filter(|_| smp.temp > 0.0) {
+                // Splash's `sampling.metal` (`kDraftNoise = 0.5`): share the target's exact Gumbel key
+                // with 0.5 damping on draft logits because draft scores deviate from the target's.
+                // Exactness is preserved by target-side coupled Gumbel-max verification.
+                let draft_noise = std::env::var("STRATA_DFLASH_COUPLED_NOISE").ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && (0.0..=2.0).contains(v))
+                    .unwrap_or(0.5);
+                let inv_t = 1.0 / smp.temp;
+                let gpos = target_pos.wrapping_add(pos as u32);
+                let mut best_c = 0usize;
+                let mut best_g = f32::NEG_INFINITY;
+                for (j, &(idx, _)) in cands.iter().enumerate() {
+                    let gs = scores[j] * inv_t + draft_noise * ck.gumbel(gpos, idx);
+                    if gs > best_g || (gs == best_g && idx < cands[best_c].0) {
+                        best_g = gs;
+                        best_c = j;
+                    }
+                }
+                pred = cands[best_c].0;
+                toks.push(pred);
+            } else if smp.temp <= 0.0 || q_mode == "argmax" {
                 pred = cands[choose_i].0;
                 toks.push(pred);
             } else {

@@ -67,27 +67,55 @@ impl DfScorer {
     }
 }
 
-/// Splash VerifyBudget priors and rolling window, for one request's chain.
-/// Positions past seven share the last estimate. Each observation touches
-/// just the common slope and its own position, so we can eliminate the
-/// diagonal intercept block and solve a scalar equation for the slope.
+/// Splash `VerifyBudget` exact Newton logistic calibration with separate greedy/sampled models,
+/// per-row probability cap support (for shared lookup/tree budgets), and 8x8 Gaussian elimination
+/// with backtracking line search.
 #[derive(Clone)]
-struct Calibration {
+pub struct VerifyBudgetLabel {
+    pub position: usize,
+    pub feature: f64,
+    pub accepted: bool,
+    pub cap: f64,
+}
+
+#[derive(Clone)]
+struct CalibrationModel {
     slope: f64,
     bias: [f64; 7],
-    labels: std::collections::VecDeque<(usize, f64, f64)>,
+    labels: std::collections::VecDeque<VerifyBudgetLabel>,
+}
+
+#[derive(Clone)]
+struct Calibration {
+    models: [CalibrationModel; 2],
     cycles: usize,
 }
 
-impl Calibration {
-    const PRIOR: [f64; 7] = [0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45];
+impl CalibrationModel {
+    const PRIOR_SLOPE: f64 = 0.7;
+    const PRIOR_BIAS: [f64; 7] = [0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45];
+    const PRIOR_PREC_SLOPE: f64 = 50.0;
+    const PRIOR_PREC_BIAS: f64 = 4.0;
+    const MAX_LABELS: usize = 4096;
 
     fn new() -> Self {
-        Self { slope: 0.7, bias: Self::PRIOR, labels: Default::default(), cycles: 0 }
+        Self {
+            slope: Self::PRIOR_SLOPE,
+            bias: Self::PRIOR_BIAS,
+            labels: Default::default(),
+        }
     }
 
-    fn feature(p: f32) -> f64 {
-        let q = (p as f64).clamp(1e-6, 1.0 - 1e-6);
+    fn prior_prec(i: usize) -> f64 {
+        if i == 0 { Self::PRIOR_PREC_SLOPE } else { Self::PRIOR_PREC_BIAS }
+    }
+
+    fn prior_val(i: usize) -> f64 {
+        if i == 0 { Self::PRIOR_SLOPE } else { Self::PRIOR_BIAS[i - 1] }
+    }
+
+    fn logit(p: f64) -> f64 {
+        let q = p.clamp(1e-6, 1.0 - 1e-6);
         (q / (1.0 - q)).ln()
     }
 
@@ -95,36 +123,187 @@ impl Calibration {
         1.0 / (1.0 + (-self.slope * x - self.bias[i.min(6)]).exp())
     }
 
+    fn capped(label: &VerifyBudgetLabel, z: f64) -> bool {
+        label.cap < 1.0 && z > Self::logit(label.cap)
+    }
+
+    fn objective(&self, theta: &[f64; 8]) -> f64 {
+        let mut val = 0.0;
+        for label in &self.labels {
+            let z = theta[0] * label.feature + theta[1 + label.position];
+            if Self::capped(label, z) {
+                let cap = label.cap.clamp(1e-6, 1.0 - 1e-6);
+                val -= if label.accepted { cap.ln() } else { (1.0 - cap).ln() };
+                continue;
+            }
+            let margin = if label.accepted { z } else { -z };
+            val += if margin > 0.0 {
+                (-margin).exp().ln_1p()
+            } else {
+                -margin + margin.exp().ln_1p()
+            };
+        }
+        for (i, &t) in theta.iter().enumerate() {
+            let d = t - Self::prior_val(i);
+            val += 0.5 * Self::prior_prec(i) * d * d;
+        }
+        val
+    }
+
+    fn solve_8x8(mut h: [[f64; 8]; 8], mut g: [f64; 8]) -> [f64; 8] {
+        for col in 0..8 {
+            let mut pivot = col;
+            for row in (col + 1)..8 {
+                if h[row][col].abs() > h[pivot][col].abs() {
+                    pivot = row;
+                }
+            }
+            h.swap(col, pivot);
+            g.swap(col, pivot);
+            let piv = h[col][col];
+            if piv.abs() < 1e-18 {
+                continue;
+            }
+            for row in (col + 1)..8 {
+                let factor = h[row][col] / piv;
+                for k in col..8 {
+                    h[row][k] -= factor * h[col][k];
+                }
+                g[row] -= factor * g[col];
+            }
+        }
+        let mut x = [0.0; 8];
+        for row in (0..8).rev() {
+            let mut sum = g[row];
+            for k in (row + 1)..8 {
+                sum -= h[row][k] * x[k];
+            }
+            x[row] = if h[row][row].abs() > 1e-18 { sum / h[row][row] } else { 0.0 };
+        }
+        x
+    }
+
     fn fit(&mut self) {
+        if self.labels.is_empty() {
+            return;
+        }
+        let mut theta = [
+            self.slope,
+            self.bias[0], self.bias[1], self.bias[2], self.bias[3],
+            self.bias[4], self.bias[5], self.bias[6],
+        ];
+        let mut current = self.objective(&theta);
         for _ in 0..16 {
-            let mut g = 50.0 * (0.7 - self.slope);
-            let mut h = 50.0;
-            let mut grad = std::array::from_fn::<_, 7, _>(|i| 4.0 * (Self::PRIOR[i] - self.bias[i]));
-            let mut diag = [4.0; 7];
-            let mut cross = [0.0; 7];
-            for &(i, x, y) in &self.labels {
-                let p = self.predict(i, x);
+            let mut grad = [0.0; 8];
+            let mut hess = [[0.0; 8]; 8];
+            for label in &self.labels {
+                let b = 1 + label.position;
+                let z = theta[0] * label.feature + theta[b];
+                if Self::capped(label, z) {
+                    continue;
+                }
+                let p = 1.0 / (1.0 + (-z).exp());
+                let res = p - if label.accepted { 1.0 } else { 0.0 };
                 let w = p * (1.0 - p);
-                g += x * (y - p);
-                h += w * x * x;
-                grad[i] += y - p;
-                diag[i] += w;
-                cross[i] += w * x;
+                grad[0] += res * label.feature;
+                grad[b] += res;
+                hess[0][0] += w * label.feature * label.feature;
+                hess[0][b] += w * label.feature;
+                hess[b][0] += w * label.feature;
+                hess[b][b] += w;
             }
-            for i in 0..7 {
-                g -= cross[i] * grad[i] / diag[i];
-                h -= cross[i] * cross[i] / diag[i];
+            for i in 0..8 {
+                grad[i] += Self::prior_prec(i) * (theta[i] - Self::prior_val(i));
+                hess[i][i] += Self::prior_prec(i);
             }
-            let ds = g / h;
-            let db: [f64; 7] = std::array::from_fn(|i| (grad[i] - cross[i] * ds) / diag[i]);
-            // Bound the change in any logit, including near-certain drafts.
-            let step = 14.0 * ds.abs() + db.iter().map(|x| x.abs()).fold(0.0, f64::max);
-            let damping = 1.0 / step.max(1.0);
-            self.slope += damping * ds;
-            for (b, d) in self.bias.iter_mut().zip(db) { *b += damping * d; }
-            if step < 1e-6 { break; }
+            let step = Self::solve_8x8(hess, grad);
+            let mut next = theta;
+            let mut value = current;
+            let mut scale = 1.0;
+            let mut moved = false;
+            for _ in 0..30 {
+                for i in 0..8 {
+                    next[i] = theta[i] - scale * step[i];
+                }
+                value = self.objective(&next);
+                if value <= current {
+                    moved = true;
+                    break;
+                }
+                scale *= 0.5;
+            }
+            if !moved {
+                break;
+            }
+            let largest = (0..8).map(|i| (next[i] - theta[i]).abs()).fold(0.0, f64::max);
+            theta = next;
+            current = value;
+            if largest < 1e-9 {
+                break;
+            }
+        }
+        self.slope = theta[0];
+        self.bias.copy_from_slice(&theta[1..]);
+    }
+}
+
+impl Calibration {
+    fn new() -> Self {
+        Self {
+            models: [CalibrationModel::new(), CalibrationModel::new()],
+            cycles: 0,
         }
     }
+
+    fn feature(p: f32) -> f64 {
+        CalibrationModel::logit(p as f64)
+    }
+
+    fn predict(&self, samples: bool, i: usize, x: f64) -> f64 {
+        self.models[usize::from(samples)].predict(i, x)
+    }
+
+    fn observe(&mut self, samples: bool, labels: impl IntoIterator<Item = VerifyBudgetLabel>) {
+        let m = &mut self.models[usize::from(samples)];
+        for label in labels {
+            if !label.feature.is_finite() || !(0.0..=1.0).contains(&label.cap) {
+                continue;
+            }
+            if m.labels.len() == CalibrationModel::MAX_LABELS {
+                m.labels.pop_front();
+            }
+            m.labels.push_back(label);
+        }
+        self.cycles += 1;
+        if self.cycles % 64 == 0 {
+            for model in &mut self.models {
+                model.fit();
+            }
+        }
+    }
+}
+
+/// Merge draft/tree and lookup chain survival chances in descending order, capped to `depth`.
+#[allow(dead_code)]
+pub fn merge_chances(tree: &[f32], chain: &[f32], depth: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(tree.len() + chain.len());
+    let (mut i, mut j) = (0, 0);
+    while out.len() < depth && (i < tree.len() || j < chain.len()) {
+        let take_tree = match (tree.get(i), chain.get(j)) {
+            (Some(&a), Some(&b)) => a >= b,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if take_tree {
+            out.push(tree[i]);
+            i += 1;
+        } else {
+            out.push(chain[j]);
+            j += 1;
+        }
+    }
+    out
 }
 
 /// Renewal-reward Dinkelbach controller for verify depth.
@@ -304,27 +483,40 @@ impl DepthModel {
         }
     }
 
-    fn acceptance(&self, i: usize, p: f32) -> f32 {
+    fn acceptance(&self, samples: bool, i: usize, p: f32) -> f32 {
         match &self.calibration {
-            Some(model) => model.predict(i, Calibration::feature(p)) as f32,
+            Some(model) => model.predict(samples, i, Calibration::feature(p)) as f32,
             None => p.clamp(1e-6, 1.0).powf(self.sharp),
         }
     }
 
     pub fn observe_chain(&mut self, probs: &[f32], matched: usize) {
+        self.observe_chain_mode(false, probs, matched);
+    }
+
+    pub fn observe_chain_mode(&mut self, samples: bool, probs: &[f32], matched: usize) {
         let Some(model) = &mut self.calibration else { return };
         // Rows after a rejection have the wrong prefix and supply no label.
-        for (i, &p) in probs.iter().take(matched + 1).enumerate() {
-            if !(0.0..=1.0).contains(&p) { continue; }
-            if model.labels.len() == 4096 { model.labels.pop_front(); }
-            model.labels.push_back((i.min(6), Calibration::feature(p), u8::from(i < matched) as f64));
-        }
-        model.cycles += 1;
-        if model.cycles % 64 == 0 { model.fit(); }
+        let labels = probs.iter().take(matched + 1).enumerate().filter_map(|(i, &p)| {
+            if !(0.0..=1.0).contains(&p) {
+                return None;
+            }
+            Some(VerifyBudgetLabel {
+                position: i.min(6),
+                feature: Calibration::feature(p),
+                accepted: i < matched,
+                cap: 1.0,
+            })
+        });
+        model.observe(samples, labels);
     }
 
     /// Pick the number of draft tokens to keep for verification (`1..=probs.len()`).
     pub fn choose_depth(&self, probs: &[f32], draft_ms: f32, ctx_len: usize, overhead_ms: f32) -> usize {
+        self.choose_depth_mode(false, probs, draft_ms, ctx_len, overhead_ms)
+    }
+
+    pub fn choose_depth_mode(&self, samples: bool, probs: &[f32], draft_ms: f32, ctx_len: usize, overhead_ms: f32) -> usize {
         let max_k = probs.len();
         if max_k == 0 { return 0; }
         let cost = |k: usize| -> f32 { draft_ms + self.verify_cost_ms(k + 1, ctx_len) + overhead_ms };
@@ -332,7 +524,7 @@ impl DepthModel {
             let mut exp = 1.0f32;
             let mut cum = 1.0f32;
             for (i, &p) in probs.iter().take(k).enumerate() {
-                cum *= self.acceptance(i, p);
+                cum *= self.acceptance(samples, i, p);
                 exp += cum;
             }
             exp
@@ -390,13 +582,16 @@ mod tests {
     fn calibration_stops_at_first_rejection() {
         let mut m = DepthModel::from_env();
         m.calibration = Some(Calibration::new());
-        let before = m.acceptance(0, 0.5);
+        let before = m.acceptance(false, 0, 0.5);
         for _ in 0..64 { m.observe_chain(&[0.5; 3], 1); }
-        assert!(m.acceptance(0, 0.5) > before);
-        assert!(m.acceptance(1, 0.5) < before);
+        assert!(m.acceptance(false, 0, 0.5) > before);
+        assert!(m.acceptance(false, 1, 0.5) < before);
+        // Sampled table stays independent from greedy observations.
+        assert!((m.acceptance(true, 0, 0.5) - before).abs() < 1e-6);
         let model = m.calibration.unwrap();
-        assert_eq!(model.labels.len(), 128);
-        assert_eq!(model.bias[2], Calibration::PRIOR[2]);
+        assert_eq!(model.models[0].labels.len(), 128);
+        assert_eq!(model.models[0].bias[2], CalibrationModel::PRIOR_BIAS[2]);
+        assert_eq!(model.models[1].labels.len(), 0);
     }
 
     #[test]
@@ -407,7 +602,25 @@ mod tests {
             m.observe_chain(&[0.95], 1);
             m.observe_chain(&[0.05], 0);
         }
-        assert!(m.calibration.unwrap().slope > 0.7);
+        assert!(m.calibration.unwrap().models[0].slope > 0.7);
+    }
+
+    #[test]
+    fn calibration_respects_cap_and_merge() {
+        let mut model = CalibrationModel::new();
+        for _ in 0..64 {
+            model.labels.push_back(VerifyBudgetLabel {
+                position: 0,
+                feature: Calibration::feature(0.99),
+                accepted: false,
+                cap: 0.5,
+            });
+        }
+        let before = model.predict(0, Calibration::feature(0.5));
+        model.fit();
+        // Capped labels above cap should not drag down the slope/intercept fit.
+        assert!((model.predict(0, Calibration::feature(0.5)) - before).abs() < 1e-6);
+        assert_eq!(merge_chances(&[0.9, 0.4], &[0.8, 0.7], 3), vec![0.9, 0.8, 0.7]);
     }
 
     #[test]

@@ -238,8 +238,11 @@ pub(crate) mod dev {
                 let scratch = scratch.unwrap();
                 be.htod(slice, scratch, 0).map_err(|e| { crate::weights::cold(slice); UploadErr::Fail(format!("htod chunk at expert {e0}: {e}")) })?;
                 if use_e2 {
-                    let ok = be.repack_soa_mxfp4_e2(rows, cnt, src_stride, dst_stride, scratch.addr(), dst.addr() + (e0 * dst_stride) as u64)
-                        .map_err(|e| { crate::weights::cold(slice); UploadErr::Fail(format!("repack_soa_mxfp4_e2 chunk at expert {e0}: {e}")) })?;
+                    let ok = if m.cols == crate::nemochonk::mxfp4_e2::NEMO_DN_COLS {
+                        be.repack_soa_mxfp4_e3_dn(rows, cnt, src_stride, dst_stride, scratch.addr(), dst.addr() + (e0 * dst_stride) as u64)
+                    } else {
+                        be.repack_soa_mxfp4_e2(rows, cnt, src_stride, dst_stride, scratch.addr(), dst.addr() + (e0 * dst_stride) as u64)
+                    }.map_err(|e| { crate::weights::cold(slice); UploadErr::Fail(format!("repack_soa_mxfp4_e2 chunk at expert {e0}: {e}")) })?;
                     if !ok {
                         crate::weights::cold(slice);
                         return Err(UploadErr::E2Fallback);
@@ -2497,12 +2500,20 @@ pub(crate) mod dev {
             let e2_shape = up.ty == GgmlType::MXFP4
                 && up.cols == crate::nemochonk::mxfp4_e2::NEMO_UP_COLS
                 && upr == 4096;
+            let e3_dn_shape = down.ty == GgmlType::MXFP4
+                && down.cols == crate::nemochonk::mxfp4_e2::NEMO_DN_COLS
+                && dnr == 768;
             let up_e2_want = e2_shape
                 && self.parts[d].be.supports_mxfp4_e2()
                 && (us & 15) == 0;
+            let dn_e3_want = e3_dn_shape
+                && self.parts[d].be.supports_mxfp4_e2()
+                && (ds & 15) == 0;
             let up_dst_stride = if up_e2_want { crate::nemochonk::mxfp4_e2::e2_stride(upr) } else { us };
+            let dn_dst_stride = if dn_e3_want { crate::nemochonk::mxfp4_e2::e3_dn_stride(dnr) } else { ds };
             let up_alloc_bytes = if up_e2_want { n_expert.saturating_mul(up_dst_stride) } else { up.data.len() };
-            let total = up_alloc_bytes.saturating_add(down.data.len());
+            let dn_alloc_bytes = if dn_e3_want { n_expert.saturating_mul(dn_dst_stride) } else { down.data.len() };
+            let total = up_alloc_bytes.saturating_add(dn_alloc_bytes);
             if self.parts[d].bytes.saturating_add(total) > self.parts[d].budget {
                 return zero(Some("layer bytes exceed device weight budget".into()));
             }
@@ -2530,7 +2541,7 @@ pub(crate) mod dev {
                 Ok(b) => b,
                 Err(e) => return zero(Some(format!("up expert buffer allocation failed: {e}"))),
             };
-            let downbuf = match p.be.alloc(down.data.len()) {
+            let mut downbuf = match p.be.alloc(dn_alloc_bytes) {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = p.be.sync();
@@ -2548,8 +2559,11 @@ pub(crate) mod dev {
             let up_want = can_soa(up, upbuf.addr(), us);
             let mut up_e2 = up_e2_want && up_want && (up_dst_stride & 15) == 0;
             let mut up_stride_used = if up_e2 { up_dst_stride } else { us };
-            let mut total_used = if up_e2 { up_alloc_bytes.saturating_add(down.data.len()) } else { up.data.len().saturating_add(down.data.len()) };
             let dn_want = can_soa(down, downbuf.addr(), ds);
+            let mut dn_e3 = dn_e3_want && dn_want && (dn_dst_stride & 15) == 0;
+            let mut dn_stride_used = if dn_e3 { dn_dst_stride } else { ds };
+            let mut total_used = (if up_e2 { up_alloc_bytes } else { up.data.len() })
+                .saturating_add(if dn_e3 { dn_alloc_bytes } else { down.data.len() });
             if (up_want || dn_want) && self.repack_tmp.as_ref().is_none_or(|b| b.len() < us.max(ds)) {
                 let need = (64 << 20).max(us.max(ds));
                 self.repack_tmp = self.parts[d].be.alloc(need).ok();
@@ -2571,7 +2585,7 @@ pub(crate) mod dev {
                     let _ = p.be.sync();
                     up_e2 = false;
                     up_stride_used = us;
-                    total_used = up.data.len().saturating_add(down.data.len());
+                    total_used = up.data.len().saturating_add(if dn_e3 { dn_alloc_bytes } else { down.data.len() });
                     if p.bytes.saturating_add(total_used) > p.budget {
                         return zero(Some("layer bytes exceed device weight budget after E2 fallback".into()));
                     }
@@ -2588,10 +2602,28 @@ pub(crate) mod dev {
                 }
                 Err(UploadErr::Fail(e)) => { let _ = p.be.sync(); return zero(Some(e)); }
             };
-            let dn_soa = match preload_upload_tensor(&*p.be, down, dnr, ds, ds, &downbuf, dn_want, false, tmp, n_expert, total_used, &mut admit, &mut chunk_limit, &mut inflight, PRELOAD_INFLIGHT_MAX) {
+            let dn_soa = match preload_upload_tensor(&*p.be, down, dnr, ds, dn_stride_used, &downbuf, dn_want, dn_e3, tmp, n_expert, total_used, &mut admit, &mut chunk_limit, &mut inflight, PRELOAD_INFLIGHT_MAX) {
                 Ok(v) => v,
+                Err(UploadErr::E2Fallback) => {
+                    let _ = p.be.sync();
+                    dn_e3 = false;
+                    dn_stride_used = ds;
+                    total_used = (if up_e2 { up_alloc_bytes } else { up.data.len() }).saturating_add(down.data.len());
+                    if p.bytes.saturating_add(total_used) > p.budget {
+                        return zero(Some("layer bytes exceed device weight budget after E3 fallback".into()));
+                    }
+                    downbuf = match p.be.alloc(down.data.len()) {
+                        Ok(b) => b,
+                        Err(e) => return zero(Some(format!("down expert buffer fallback allocation failed: {e}"))),
+                    };
+                    inflight = 0;
+                    match preload_upload_tensor(&*p.be, down, dnr, ds, ds, &downbuf, dn_want, false, tmp, n_expert, total_used, &mut admit, &mut chunk_limit, &mut inflight, PRELOAD_INFLIGHT_MAX) {
+                        Ok(v) => v,
+                        Err(UploadErr::Fail(e)) => { let _ = p.be.sync(); return zero(Some(e)); }
+                        Err(UploadErr::E2Fallback) => unreachable!(),
+                    }
+                }
                 Err(UploadErr::Fail(e)) => { let _ = p.be.sync(); return zero(Some(e)); }
-                Err(UploadErr::E2Fallback) => unreachable!(),
             };
             if let Err(e) = p.be.sync() {
                 return zero(Some(format!("preload layer sync: {e}")));
@@ -2600,7 +2632,7 @@ pub(crate) mod dev {
             // touched source pages are not left warm after a successful layer or a rollback.
             p.bytes += total_used;
             self.nemo_bulk.insert(up.data.as_ptr() as usize, (upbuf.clone(), upbuf.addr(), up_stride_used, up_soa, up_e2));
-            self.nemo_bulk.insert(down.data.as_ptr() as usize, (downbuf.clone(), downbuf.addr(), ds, dn_soa, false));
+            self.nemo_bulk.insert(down.data.as_ptr() as usize, (downbuf.clone(), downbuf.addr(), dn_stride_used, dn_soa, dn_e3));
             let mut ids = Vec::with_capacity(2 * n_expert);
             for e in 0..n_expert {
                 let up_id = p.ts.len() as u32;
@@ -2608,11 +2640,11 @@ pub(crate) mod dev {
                 p.ts.push(GpuTensor::new(up.ty, upr, up.cols, Buf::new(upbuf.addr() + (e * up_stride_used) as u64, up_stride_used, upbuf.clone())).with_soa(up_soa).with_e2(up_e2));
                 let down_id = p.ts.len() as u32;
                 if down_id >= (1 << SHIFT) { break; }
-                p.ts.push(GpuTensor::new(down.ty, dnr, down.cols, Buf::new(downbuf.addr() + (e * ds) as u64, ds, downbuf.clone())).with_soa(dn_soa));
+                p.ts.push(GpuTensor::new(down.ty, dnr, down.cols, Buf::new(downbuf.addr() + (e * dn_stride_used) as u64, dn_stride_used, downbuf.clone())).with_soa(dn_soa).with_e2(dn_e3));
                 ids.push((up_id, down_id, e));
             }
             let n = ids.len();
-            let registered_bytes = n.saturating_mul(up_stride_used.saturating_add(ds));
+            let registered_bytes = n.saturating_mul(up_stride_used.saturating_add(dn_stride_used));
             for (up_id, down_id, e) in ids {
                 self.now += 1;
                 let now = self.now;
@@ -4041,7 +4073,7 @@ pub(crate) mod dev {
             for (i, w) in words.iter().enumerate() { at[i] = base + 4 * off; off += *w as u64; }
             let [lg, latent, upact, shared, ids, wts, inv, combined, act_exp, down_exp, sched] = at;
             let defer_mode: u8 = if direct.is_some() && self.parts.len() == 1 && !route_diag_enabled()
-                && nt <= 2 && p.be.supports_soa()
+                && nt <= 4 && p.be.supports_soa()
                 && std::env::var_os("STRATA_NEMO_NO_DEFER_SHDOWN").is_none()
             {
                 if std::env::var_os("STRATA_NEMO_DEFER_SHUP").is_some() { 2 } else { 1 }

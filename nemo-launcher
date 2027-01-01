@@ -51,7 +51,7 @@ DEFAULT_CFG: dict[str, Any] = {
     "chunk": 2048,
     "threads": 8,
     "vram_margin": 0,
-    "gpu_fraction": "0.86",
+    "gpu_fraction": "0.82",
     "verify_tuning": True,
     "prose_tuning": True,
     "prose_stage_mb": 256,
@@ -65,6 +65,8 @@ DEFAULT_CFG: dict[str, Any] = {
     "dflash_mask_rms": 0.00003, # repair the Q3 mask embedding underflow (draft only)
     "dflash_q_mode": "minp",   # minp | softmax | argmax (sampled proposal q)
     "dflash_q_scale": 1.0,     # proposal q calibration scale
+    "dflash_lookup": True,     # Splash compressed-trie prompt lookup draft-skip (kSure=0.9)
+    "coupled": True,           # Splash coupled Gumbel-max sampling (kDraftNoise=0.5)
     "suffix": False,           # optional context suffix drafting
     "suffix_draft_max": 15,    # max adaptive suffix depth (controller truncates false matches)
     "fuse_verify": True,       # fused target verify path
@@ -92,7 +94,7 @@ PROFILES = {
 # These profiles explicitly own the context, chunk and fraction as well as residency.
 PROFILES.update({
     "m1-verify": {k: DEFAULT_CFG[k] for k in (
-        "verify_tuning", "dflash", "dflash_quant", "dflash_adapt", "suffix", "fuse_verify", "dflash_head_rows", "dflash_history",
+        "verify_tuning", "dflash", "dflash_quant", "dflash_adapt", "dflash_lookup", "coupled", "suffix", "fuse_verify", "dflash_head_rows", "dflash_history",
         "preload_layers", "adaptive_map", "zero_copy_mb", "hot_mb", "suffix_draft_max", "ctx", "chunk",
         "gpu_fraction", "prose_tuning", "prose_stage_mb", "dflash_block")},
     "m1-prose-27": dict(preload_layers=22, zero_copy_mb=7680, hot_mb=0, suffix_draft_max=15,
@@ -416,6 +418,12 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["STRATA_NEMO_PARK_SLOTS"] = str(cfg["park_slots"])
     env["STRATA_NEMO_PARK_MB"] = str(cfg["park_mb"])
     env["STRATA_NEMO_PARK_DISK_GB"] = str(cfg.get("park_disk_gb", 16))
+    env.setdefault("STRATA_VK_PRIORITY", "low")
+    env.setdefault("STRATA_NEMO_SAFETY_HEADROOM_MB", "3072")
+    env.setdefault("STRATA_NEMO_ADAPTIVE_MARGIN_MB", "512")
+    env.setdefault("STRATA_NEMO_PARK_HEADROOM_MB", "6144")
+    env.setdefault("STRATA_DFLASH_LOOKUP", "1" if cfg.get("dflash_lookup", True) else "0")
+    env.setdefault("STRATA_NEMO_COUPLED", "1" if cfg.get("coupled", True) else "0")
     env["STRATA_NEMO_SIDECACHE"] = "1" if cfg["sidecache"] else "0"
     if cfg.get("pressure_relaxed"):
         env["STRATA_NEMO_PRESSURE_SOME_MAX"] = "25"
@@ -946,6 +954,8 @@ def engine_toggles(env: dict[str, str]) -> str:
     if env.get("NEMO_VERIFY_TUNING") == "1":
         parts.append("verify2=" + ("off" if env.get("STRATA_VK_NEMO_VERIFY2") == "0" else "on"))
         parts.append("index_cm=" + env.get("STRATA_VK_NEMO_INDEX_CM", "1"))
+    if env.get("STRATA_DFLASH_LOOKUP") == "1":
+        parts.append("lookup=on")
     if env.get("STRATA_NEMO_COUPLED") == "1":
         parts.append("coupled=on")
     if env.get("STRATA_VK_NEMO_HEAD_SCREEN") == "1":
@@ -965,7 +975,9 @@ def print_status(cfg: dict[str, Any]) -> int:
     _, stats = http_get_json(base_url(cfg) + "/api/stats", timeout=0.8) if code in (200, 503) else (0, None)
     mem = read_mem_psi()
     tail = LogTailer(LOG_FILE)
-    cap = "HIGH (cap_sys_nice)" if has_cap_sys_nice() else "STD (no cap_sys_nice)"
+    env = build_env(cfg)
+    prio = env.get("STRATA_VK_PRIORITY", "low").upper()
+    cap = f"{prio} (cap_sys_nice)" if prio == "HIGH" and has_cap_sys_nice() else f"{prio} (desktop-safe)" if prio == "LOW" else prio
     if code == 200 and stats:
         st_lbl = f"RUNNING ({stats.get('state', 'idle').upper()})"
     elif code == 503:
@@ -986,7 +998,6 @@ def print_status(cfg: dict[str, Any]) -> int:
           f"mapping={'adaptive' if cfg['adaptive_map'] else 'fixed'}  layers={cfg['preload_layers']}p/{cfg['zero_copy_mb']}m/hot{cfg.get('hot_mb', 0)}  "
           f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']})  "
           f"suffix={suffix_lbl}  adapt={'on' if cfg['dflash_adapt'] else 'off'}  mask_rms={cfg['dflash_mask_rms']}  q={cfg['dflash_q_mode']}/{cfg['dflash_q_scale']}  prio={cap}")
-    env = build_env(cfg)
     print(f"Launch   : staging={env.get('STRATA_NEMO_STAGE_MB', '192')} MiB/slot  swap={env['NEMO_SWAP_POLICY']}  {engine_toggles(env)}")
     if tail.residency:
         print(f"{'Weights' if pid else 'Last run':9}: {tail.residency}")
@@ -1168,8 +1179,9 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
             up = fmt_uptime(stats.get("uptime_s", 0)) if stats else "-"
             hdr_info = f"  RustingStrata · {mon.cfg['alias']}  PID:{pid or '-'}  UP:{up}  {base_url(mon.cfg)}/v1"
             safe_add(stdscr, 0, len(badge_txt), hdr_info, c_hdr)
-            prio_lbl = " PRIO:HIGH " if cap_high else " PRIO:STD "
-            prio_attr = (curses.color_pair(8) if cap_high else curses.color_pair(9)) | curses.A_BOLD
+            prio = os.environ.get("STRATA_VK_PRIORITY", "low").upper()
+            prio_lbl = f" PRIO:{prio} "
+            prio_attr = (curses.color_pair(8) if prio == "HIGH" and cap_high else curses.color_pair(9)) | curses.A_BOLD
             if w > len(badge_txt) + len(hdr_info) + len(prio_lbl) + 2:
                 safe_add(stdscr, 0, w - len(prio_lbl) - 1, prio_lbl, prio_attr)
 

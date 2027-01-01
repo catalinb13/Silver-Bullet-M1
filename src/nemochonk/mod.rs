@@ -11,6 +11,7 @@ pub mod coupled;
 pub mod mxfp4_e2;
 mod parking;
 mod dev;
+pub mod lookup;
 pub mod dflash;
 pub mod forward;
 pub mod memory;
