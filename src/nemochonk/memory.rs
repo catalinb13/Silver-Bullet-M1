@@ -1070,8 +1070,10 @@ impl PinAccounting {
         let drop = pre.saturating_sub(post);
         // Ignore tiny samples, unrelated increases, and drops far below the pin size (cold
         // compressed-file faults can under-report slightly; only observed drop is credited, so
-        // a smaller credit stays conservative). A drop over the pin size is uncorrelated noise.
-        if bytes < 64 * MIB || drop < bytes / 2 || drop > bytes + bytes / 8 {
+        // a smaller credit stays conservative). Allow up to 25% overshoot for kernel/UAT/btrfs
+        // overhead during a large MAP_POPULATE pin without wiping prior proven credit; larger
+        // drops indicate uncorrelated noise and revoke credit.
+        if bytes < 64 * MIB || drop < bytes / 2 || drop > bytes + bytes / 4 {
             *evidence = PinEvidence::default();
             return;
         }
@@ -1318,6 +1320,15 @@ mod tests {
         trial.observe(true, 5 * GIB, 3 * GIB, GIB);
         trial.observe(true, 3 * GIB, 2 * GIB, GIB);
         assert_eq!(trial.charge(6 * GIB), 6 * GIB);
+        // Moderate overshoot (e.g. 1610 MiB drop on a 1404 MiB MAP_POPULATE pin from UAT/btrfs
+        // overhead) keeps credit bounded to `bytes` instead of wiping prior proven observations.
+        let mut overshoot = PinAccounting::default();
+        overshoot.observe(true, 20 * GIB, 20 * GIB - 1404 * MIB, 1404 * MIB);
+        overshoot.observe(true, 18 * GIB, 18 * GIB - 1610 * MIB, 1404 * MIB);
+        assert_eq!(overshoot.charge(2808 * MIB), 0);
+        // Drops above 1.25x still revoke credit.
+        overshoot.observe(true, 16 * GIB, 16 * GIB - 1800 * MIB, 1404 * MIB);
+        assert_eq!(overshoot.charge(4212 * MIB), 4212 * MIB);
     }
 
     #[test]

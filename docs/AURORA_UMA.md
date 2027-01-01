@@ -96,38 +96,58 @@ Preview with `nemo-launcher start --profile m1-adaptive --dry-run`. Use
 `nemo-launcher start --profile m1-adaptive` when stopped or `restart` when
 running. Return to the standard profile with `nemo-launcher restart --profile m1-prose`.
 
-The profile preloads up to 18 layers and then imports read-only file-backed
-expert pairs up to a cumulative 15,360 MiB. Live headroom already accounts for
-previous imports. Only the cumulative cap needs to subtract them again.
-The loader keeps an additional 1 GiB in reserve, checks host and Vulkan
-headroom, and requires memory pressure and swap I/O telemetry. It retries
-transient pressure for up to one second per admission phase. Remaining layers
-use staging. This decision happens at startup and stays fixed during inference.
+The profile sets `preload_layers=28` and `zero_copy_mb=15360` with
+`STRATA_NEMO_ADAPTIVE_MAP=1`:
 
-Reproduce the short M1 Max Q3 benchmark with
+1. GPU preload runs **MXFP4-first, largest-first** (`preload_sort_key`), so all
+   15 full MXFP4 layers and the largest remaining layers get GPU-resident
+   SoA-repacked up to the live weight budget / `MemAvailable` reserve.
+2. Post-preload adaptive import maps the remaining layers read-only
+   (`MAP_SHARED PROT_READ` via `hk_host_memory_read_only`), sorted **non-MXFP4
+   smallest-first** (`ro_import_sort_key`: `IQ3_XXS` 1,404 MiB before `IQ3_S`
+   1,476 MiB before `MXFP4` 1,632 MiB) so a fixed RAM/pin budget covers the
+   most layers with the lowest `user_unreclaimable` footprint.
+3. The extra adaptive reserve margin is configurable via
+   `STRATA_NEMO_ADAPTIVE_MARGIN_MB` (default `256` MiB, clamped `0..=4096`),
+   single-counted on `reserve` (instead of double-taxing `+1024` MiB on both
+   `reserve` and Vulkan `needed`).
+4. In adaptive mode, a `Headroom` refusal skips the oversized layer and
+   continues to smaller remaining layers instead of stopping early.
+5. `PinAccounting::observe()` tolerates up to 25% overshoot (down from 12.5%)
+   for UAT/btrfs page-table overhead during large `MAP_POPULATE` pins while
+   still revoking credit on larger noise.
+
+Note on `drm_aurora`: `drivers/gpu/drm/aurora/shim/mem.rs` calls
+`si_mem_account_pinned_file_pages(file)` inside `pin_user_pages_fast`, so
+`MemAvailable` already accounts for pinned RO file-LRU pages on Aurora Linux.
+
+### Measured M1 Max results (`7.4.0-aurora29` + `agx_vote_hold`, 180k ctx, DFlash q4/B4)
+
+Reproduce with:
 
 ```sh
-NEMO_CAP_WRAPPER=/dev/null STRATA_NEMO_PRELOAD_LAYERS=18 \
-STRATA_NEMO_ADAPTIVE_MAP=1 STRATA_NEMO_ZERO_COPY_MB=15360 \
-STRATA_VK_PRIORITY=medium bash run-nemochonk-q3.sh bench \
-  --gpu --backend vulkan --ctx 2048 --pp 32 --tg 48 --reps 3
+NEMO_SWAP_POLICY=required python3 -B tools/nemo_speed.py --prose --profile m1-adaptive
+NEMO_SWAP_POLICY=required python3 -B tools/nemo_speed.py --probe --profile m1-adaptive
 ```
 
-| 18 preloaded layers | Mapped | Staged | Prefill tokens/s | Decode tokens/s |
-| --- | ---: | ---: | ---: | ---: |
-| 3,072 MiB fixed cap | 2 | 8 | 115.6 | 24.2 |
-| 15,360 MiB fixed cap | 10 | 0 | 136.6 | 35.5 |
-| 15,360 MiB adaptive | 10 | 0 | 139.1 | 36.1 |
+| Profile | Split (GPU / RO / staged) | `ram_avail` | `unreclaimable` | `private_held` | `--prose` pooled (min) | `code` | `prose` | `repeat` | `stream` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `m1-prose` (`23p/3072m`) | 23 / 2 / 3 (25/28) | 12.7–13.5 GiB | 3,219–3,334 MiB | 38.0–42.6 GiB | 40.98 (37.82) | 38.19 | 35.92 | 49.26 | 46.57 |
+| Old `m1-adaptive` (`18p/15360m`) | 18 / 5 / 5 (23/28) | — | — | — | 35.76–36.16 | — | — | — | — |
+| `m1-prose` (`23p/9216m`, RO-first) | 22 / 6 / 0 (28/28) | 8.79 GiB | 9,238 MiB | 40.7 GiB | 45.67 (42.32) | — | — | — | — |
+| `m1-adaptive` (`23p/10240m`, pre-fix) | 23 / 5 / 0 (28/28) | 9.07–9.37 GiB | 7,630–7,659 MiB | 42.3 GiB | 46.47 / 46.19 (43.30) | — | — | — | — |
+| **New `m1-adaptive` (`28p/15360m`)** | **26 / 2 / 0 (28/28)** | **9.60–9.67 GiB** | **3,219 MiB** | **46.6 GiB** | **47.10 / 46.77 (43.11 / 42.42)** | **48.32** | **44.40** | **59.37** | **55.05** |
 
-The main gain came from eliminating staging. Adaptive mapping used 14,785 MiB
-and left 10,303 MiB available at the end of mapping. The two larger-budget
-decode ranges overlap. A separate launcher run with a 180,000-token context
-limit and DFlash enabled reached 35.3 tokens/s on prose and 36.3 on code
-with short prompts. Full-context throughput and coverage remain unverified.
+Compared to `m1-prose` (`23+2+3 = 25/28`), the expanded `m1-adaptive` reaches
+full `28/28` coverage (0 staged) with **+14.9% pooled prose**, **+26.5% code**,
+**+23.6% probe prose**, **+20.5% repeat**, and **+18.2% stream**, while keeping
+the same **`3,219 MiB` `user_unreclaimable`** footprint and **9.6+ GiB free
+`MemAvailable`** at readiness. Keep `m1-adaptive` opt-in until validated with
+sustained full-context prompts and desktop concurrency.
 
-The [matched launcher comparison](../AUDIT.md#open-m1-max-prose-throughput-regression)
-found a throughput regression even with adaptive mapping disabled. Keep the
-profile experimental until the historical 25-layer baseline is reproducible.
+Historical `18p` short-context bench (`ctx 2048`, `pp 32`, `tg 48`, pre-fix):
+3,072 MiB fixed (2/8): 115.6 / 24.2 tok/s; 15,360 MiB fixed (10/0): 136.6 / 35.5;
+15,360 MiB adaptive (10/0): 139.1 / 36.1.
 
 ## Full-stack symbiosis findings (Borealis + `drm_aurora` + Linux MM)
 

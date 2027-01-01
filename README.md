@@ -141,7 +141,7 @@ prefills. Restore the original context and memory settings with
 | Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap | Context | Chunk | GPU fraction |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | m1-prose | 23 | 3072 | 0 | 15 | 180000 | 2048 | 0.82 |
-| m1-adaptive | 18 | 15360 | 0 | 15 | 180000 | 2048 | 0.82 |
+| m1-adaptive | 28 | 15360 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-prose-27 | 22 | 7680 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-32k | 28 | 6144 | 0 | 15 | 32768 | 512 | 0.90 |
 | m1-180k | 28 | 6144 | 0 | 15 | 180000 | 512 | 0.81 |

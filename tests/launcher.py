@@ -127,7 +127,7 @@ class Launcher(unittest.TestCase):
             self.assertEqual((env["STRATA_NEMO_STAGE_MB"], cfg["dflash_block"]), ("256", 4))
             adaptive = preview("m1-adaptive")
             self.assertEqual(self.ns["build_env"](adaptive)["STRATA_NEMO_ADAPTIVE_MAP"], "1")
-            self.assertEqual((adaptive["preload_layers"], adaptive["zero_copy_mb"]), (18, 15360))
+            self.assertEqual((adaptive["preload_layers"], adaptive["zero_copy_mb"]), (28, 15360))
             self.ns["save_cfg"](adaptive)
             self.assertTrue(self.ns["load_cfg"]()["adaptive_map"])
             self.assertEqual(self.ns["build_env"](preview("m1-prose"))["STRATA_NEMO_ADAPTIVE_MAP"], "0")

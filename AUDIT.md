@@ -370,3 +370,24 @@ only built in `/lib/modules/7.4.0-aurora27/extra/agx_vote_hold.ko` and was
 - Bonus finding at full bandwidth on `aurora27`: `Q0 CONCURRENT` copy is
   **18.1% slower** than `Q0 EXCLUSIVE` (`271.3` vs `331.2 GB/s`), making
   `STRATA_VK_NO_TQ` worth A/B testing on real NemoChonk runs.
+
+### Adaptive mapping expansion (2027-01-01, `7.4.0-aurora29` + `agx_vote_hold`)
+
+With `agx_vote_hold` restored and `m1-adaptive` expanded (`preload_layers=28`,
+MXFP4-first preload, smallest-first non-MXFP4 RO import, `Headroom` skip,
+single-counted `STRATA_NEMO_ADAPTIVE_MARGIN_MB=256`, `PinAccounting` 1.25×
+overshoot tolerance):
+
+- **`m1-adaptive` (`26 + 2 + 0 = 28/28`):** **`47.10` / `46.77` tok/s** pooled
+  prose (`prose` 43.11 / 42.42, `climate` 47.52 / 46.89, `libraries` 51.39 / 51.99,
+  `sample_prose` 50.28 / 49.04); `--probe`: `code` **48.32**, `prose` **44.40**,
+  `repeat` **59.37**, `stream` **55.05**, `sample` **47.32**, `tool_auto` **47.52**,
+  `tool_none` **48.51**. `ram_avail` 9.60–9.67 GiB, `user_unreclaimable` 3,219 MiB,
+  `private_held` 46.6 GiB.
+- **Matched `m1-prose` (`23 + 2 + 3 = 25/28`):** `40.98` tok/s pooled prose;
+  `--probe`: `code` 38.19, `prose` 35.92, `repeat` 49.26, `stream` 46.57,
+  `sample` 38.03, `tool_auto` 41.02, `tool_none` 41.15.
+- See [docs/AURORA_UMA.md](docs/AURORA_UMA.md#adaptive-expert-mapping) for the
+  full comparison table including `23p/4608m`, `23p/6144m`, `22p/7680m`,
+  `23p/9216m` (RO-first), and `23p/10240m`. Keep `m1-adaptive` opt-in until
+  validated on sustained full-context prompts.

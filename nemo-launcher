@@ -100,7 +100,7 @@ PROFILES.update({
     "m1-desktop": dict(PROFILES["tuned"], ctx=180000, chunk=2048, gpu_fraction="0.78"),
 })
 
-PROFILES["m1-adaptive"] = dict(PROFILES["m1-prose"], adaptive_map=True, preload_layers=18, zero_copy_mb=15360)
+PROFILES["m1-adaptive"] = dict(PROFILES["m1-prose"], adaptive_map=True, preload_layers=28, zero_copy_mb=15360)
 
 # Keep legacy presets independent of the fresh-install prose defaults in both CLI and benchmarks.
 for preset in PROFILES.values():

@@ -851,6 +851,28 @@ fn adaptive_imports() -> bool {
     std::env::var("STRATA_NEMO_ADAPTIVE_MAP").as_deref() == Ok("1")
 }
 
+/// Extra reserve margin (above the full model reserve, which already includes 3 GiB desktop
+/// `SAFETY_HEADROOM`) kept free during post-preload adaptive read-only growth. Configurable via
+/// `STRATA_NEMO_ADAPTIVE_MARGIN_MB` (default 256 MiB, clamped to 0..=4096).
+fn adaptive_margin_bytes() -> usize {
+    std::env::var("STRATA_NEMO_ADAPTIVE_MARGIN_MB").ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256).min(4096).saturating_mul(memory::MIB)
+}
+
+/// Sort key for read-only expert imports: non-MXFP4 layers first (smallest-first so a fixed
+/// RAM/pin budget covers more layers with lower `user_unreclaimable` footprint), then MXFP4.
+fn ro_import_sort_key(down_ty: crate::quant::GgmlType, layer_bytes: usize, il: usize) -> (usize, usize, usize) {
+    (usize::from(down_ty == crate::quant::GgmlType::MXFP4), layer_bytes, il)
+}
+
+/// Sort key for adaptive GPU expert preload: MXFP4 layers first (largest-first so every full
+/// MXFP4 pair gets GPU-resident SoA-repacked), leaving smaller IQ3_S/IQ3_XXS pairs for clean
+/// read-only file-backed imports.
+fn preload_sort_key(down_ty: crate::quant::GgmlType, layer_bytes: usize, il: usize) -> (usize, std::cmp::Reverse<usize>, usize) {
+    (usize::from(down_ty != crate::quant::GgmlType::MXFP4), std::cmp::Reverse(layer_bytes), il)
+}
+
 fn import_total_budget(existing: usize, incremental: usize, cap: Option<usize>) -> usize {
     existing.saturating_add(incremental).min(cap.unwrap_or(usize::MAX))
 }
@@ -891,7 +913,8 @@ fn import_spilled_experts(
     let ro_enabled = std::env::var("STRATA_NEMO_RO_ZERO_COPY").as_deref() != Ok("0");
     if mode != ImportMode::Any && !ro_enabled { return; }
     let grow = mode == ImportMode::Adaptive;
-    let reserve = if grow { reserve.saturating_add(1024 * memory::MIB) } else { reserve };
+    let grow_margin = if grow { adaptive_margin_bytes() } else { 0 };
+    let reserve = reserve.saturating_add(grow_margin);
     let cfg = &model.cfg;
     let mut shown = *breakdown;
     let consumed = shown.total.saturating_sub(reserve);
@@ -967,14 +990,15 @@ fn import_spilled_experts(
     let mut layers = existing_layers;
     let mut new_layers = 0usize;
     let mut ro_layers = existing_ro;
-    // In RO-first hybrid mode, map non-MXFP4 down layers (IQ3_S/IQ3_XXS) first: they do not use
-    // SoA repack in `nemo_bulk`, leaving the limited userptr cap and GPU preload budget for MXFP4
-    // layers which gain ~2x bandwidth from SoA repacking.
+    // In RO-first/adaptive modes, map non-MXFP4 down layers (IQ3_XXS before IQ3_S) smallest-first
+    // so a fixed RAM/pin budget covers the most layers with the lowest `user_unreclaimable`
+    // footprint and leaves GPU preload capacity for larger MXFP4 layers.
     let mut layer_order: Vec<usize> = (0..model.layers.len()).collect();
     if mode != ImportMode::Any {
         layer_order.sort_by_key(|&il| match &model.layers[il].ffn {
-            Some((_, _, Ffn::Moe { down_exps, .. })) if down_exps.ty == crate::quant::GgmlType::MXFP4 => (1usize, il),
-            _ => (0usize, il),
+            Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) =>
+                ro_import_sort_key(down_exps.ty, up_exps.data.len().saturating_add(down_exps.data.len()), il),
+            _ => (2usize, usize::MAX, il),
         });
     }
     for il in layer_order {
@@ -1021,6 +1045,7 @@ fn import_spilled_experts(
         let try_ro_first = mode != ImportMode::Any || !ro_dead;
         let mut admitted = None;
         let mut last_err = None;
+        let mut last_headroom = false;
         let mut pre = None;
         for attempt in 0..=(ro_retry_ms / 100) as u32 {
             let snap = crate::memory::linux_memory_pressure();
@@ -1034,6 +1059,7 @@ fn import_spilled_experts(
             match r {
                 Ok(s) => { admitted = Some(s); pre = snap; break; }
                 Err(e) => {
+                    last_headroom = matches!(e, memory::AdmissionFailure::Headroom { .. });
                     last_err = Some(e.to_string());
                     if attempt as u64 * 100 >= ro_retry_ms { pre = snap; break; }
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1042,7 +1068,14 @@ fn import_spilled_experts(
         }
         match admitted {
             Some(s) => last_available = s.available,
-            None => { stopped = Some(format!("before layer {il}: {}", last_err.unwrap_or_default())); break; }
+            None => {
+                stopped = Some(format!("before layer {il}: {}", last_err.unwrap_or_default()));
+                if grow && last_headroom {
+                    skipped += 1;
+                    continue;
+                }
+                break;
+            }
         }
         // Host telemetry alone cannot see a smaller Vulkan budget. Check the
         // incremental pair against current headroom, which already excludes
@@ -1061,7 +1094,9 @@ fn import_spilled_experts(
             if let Some(gm) = crate::vulkan::aurora_gpu_memory() {
                 free = free.min(gm.unreclaimable_free() as usize);
             }
-            let needed = if grow { layer_mapped.saturating_add(memory::MIB * 1024) } else { layer_mapped };
+            // Do not double-tax `grow_margin` here: host `reserve` already includes it above, and
+            // `unreclaimable_free()` is an independent kernel pin cap.
+            let needed = layer_mapped;
             if needed > free {
                 crate::detail!("nemochonk: skipping zero-copy layer {il}, needs {} MiB, Vulkan has {} MiB free", needed >> 20, free >> 20);
                 skipped += 1;
@@ -1499,7 +1534,17 @@ impl<'a> NemoModel<'a> {
                 .and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
             if !preload_experts_on { preload_stop = Some("disabled by STRATA_NEMO_PRELOAD_EXPERTS=0".into()); }
             let mut preloaded_layers = 0usize;
-            for il in 0..model.layers.len() {
+            // In adaptive mode, preload MXFP4 (largest) layers first so every full MXFP4 pair gets
+            // GPU-resident SoA-repacked, leaving smaller IQ3_S/IQ3_XXS pairs for read-only maps.
+            let mut preload_order: Vec<usize> = (0..model.layers.len()).collect();
+            if adaptive_imports() {
+                preload_order.sort_by_key(|&il| match &model.layers[il].ffn {
+                    Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) =>
+                        preload_sort_key(down_exps.ty, up_exps.data.len().saturating_add(down_exps.data.len()), il),
+                    _ => (2usize, std::cmp::Reverse(0usize), il),
+                });
+            }
+            for il in preload_order {
                 if !preload_experts_on || preloaded_layers >= preload_layer_cap { break; }
                 let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &model.layers[il].ffn else { continue };
                 // Layers already imported read-only are registered in `nemo_bulk`; skip upload.
@@ -4695,6 +4740,25 @@ mod tests {
         assert_eq!(import_total_budget(3000, 6000, Some(0)), 0);
         assert_eq!(import_total_budget(3000, 0, None), 3000);
         assert_eq!(import_total_budget(3000, usize::MAX, Some(7680)), 7680);
+    }
+
+    #[test]
+    fn adaptive_layer_order_prefers_mxfp4_preload_and_smallest_ro_import() {
+        use crate::quant::GgmlType::{IQ3S, IQ3XXS, MXFP4};
+        let mib = 1usize << 20;
+        let sample = [
+            (3usize, IQ3S, 1476 * mib),
+            (9, MXFP4, 1632 * mib),
+            (32, IQ3XXS, 1404 * mib),
+            (36, MXFP4, 1632 * mib),
+            (37, IQ3XXS, 1404 * mib),
+        ];
+        let mut ro = sample;
+        ro.sort_by_key(|&(il, ty, sz)| ro_import_sort_key(ty, sz, il));
+        assert_eq!(ro.iter().map(|x| x.0).collect::<Vec<_>>(), vec![32, 37, 3, 9, 36]);
+        let mut pre = sample;
+        pre.sort_by_key(|&(il, ty, sz)| preload_sort_key(ty, sz, il));
+        assert_eq!(pre.iter().map(|x| x.0).collect::<Vec<_>>(), vec![9, 36, 3, 32, 37]);
     }
 
     #[test]
