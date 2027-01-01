@@ -41,6 +41,7 @@ In `chip.rs:2869-2884`, all G13 and G14 chips (M1/M1 Pro/M1 Max/M1 Ultra/M2/M2 P
 
 - **Why this matters:** Without live `achieved_frequency_hz`, `pstate`, `util_device_percent`, and `power_mw` on G13, we cannot separate DRAM controller/clock throttling from AGX cache/shader policy when investigating the **233–260 GB/s DRAM vs 351 GB/s SLC vs ~350–370 GB/s Metal** gap.
 - **Upstream target:** Wire Tier-3 G13/G14 firmware power/utilization counters into `AgxStats` (separate from Tier-1/2 classic and M3+ SKSM).
+- **Upstream status:** Tracked by open PR `aurora-silicon/linux#8905` (*drm/aurora: report GPU load, clock and power on M1 and M2*).
 
 ## 3. Completion Workqueue & Doorbell Latency
 
@@ -53,6 +54,7 @@ Aurora's `/usr/share/doc/aurora-gamemode/GAMEMODE.md` already documents that pin
 ## 4. Linux MM: Missing MGLRU
 
 `/sys/kernel/mm/lru_gen/` is absent on `7.4.0-aurora29`. Enabling `CONFIG_LRU_GEN=y` + `CONFIG_LRU_GEN_ENABLED=y` (matching SteamOS) should be evaluated in the next Aurora kernel build to prevent page-reclaim thrashing when desktop apps compete with large unified-memory GPU working sets.
+- **Upstream status:** Tracked by open PR `aurora-silicon/linux#8753` (*arm64: configs: aurora-dist: enable MGLRU*).
 
 ## 5. Missing T6001 PMP AGX Bandwidth Vote Hook (**+49% to +73% Bandwidth!**)
 
@@ -69,4 +71,5 @@ callers**. Without asserting T6001 AGX PS-REQ bit 9, M1 Max drops from
   scales dynamically with GPU activity and drops after `agx_vote_idle_ms`.
 - **Temporary workaround:** `tools/agx-vote-hold/` rebuilds `agx_vote_hold.ko`
   for each new Aurora kernel release until `drm_aurora` wires the hook directly.
+- **Upstream status:** Open PR `aurora-silicon/linux#9080` (*drm/aurora: report GPU activity to the PMP AGX vote*, `MERGEABLE`, review passed).
 

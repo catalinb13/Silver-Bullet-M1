@@ -234,5 +234,5 @@ Using a real 1-word compute write (preventing empty-dispatch elision):
 - `tools/aurora-symbiosis-bench.sh` — reproducible SLC/DRAM, copy, `ZERO_ALLOC`, and submit-latency suite.
 - `tools/aurora-drirc-borealis.conf` (installed to `~/.drirc`) — sets `hk_host_memory_read_only=true` for `rustingstrata`.
 - `tools/aurora-sysctl-uma.conf` — ready-to-install sysctl tuning (`vm.page-cluster=0` fixes 128 KiB swap-in read-ahead on 16 KiB pages + zram, dirty writeback bounds, `watermark_scale_factor=30`).
-- `tools/patches/mesa-borealis-zram-budget.patch` — excludes in-RAM `/dev/zram*` swap from Borealis `hk_get_free_memory()` swap credit (applied cleanly against `aurora-silicon/mesa` HEAD and unit-tested).
+- `tools/patches/mesa-borealis-zram-budget.patch` — local reference patch excluding in-RAM `/dev/zram*` swap from Borealis `hk_get_free_memory()` swap credit (applied cleanly against `aurora-silicon/mesa` HEAD and unit-tested; **not submitted upstream** because `aurora-silicon/mesa#4605` and `#5104` intentionally credit zram for compressible workloads on 8 GiB Macs).
 - `tools/patches/drm-aurora-g13-symbiosis.md` — source-backed notes on `gem.rs` dual-ledger caps, `fw/boot.rs:340` Tier-3 G13 `agx_stats` gating, completion workqueue affinity, and MGLRU.
