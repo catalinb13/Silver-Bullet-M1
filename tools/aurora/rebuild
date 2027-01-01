@@ -1,0 +1,27 @@
+#!/usr/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin LC_ALL=C
+base=$(dirname "$(realpath "$0")")
+k=${1:-$(uname -r)}
+[[ $k =~ ^[0-9]+\.[0-9]+\.[0-9]+-aurora[0-9]+$ ]] || exit 0
+exec 9>/run/aurora-high-memory.lock
+flock -w 1800 9
+lib=/lib/modules/$k
+stock=$lib/kernel/drivers/gpu/drm/aurora/drm_aurora.ko
+[[ ! -e $lib/updates/drm_aurora.ko ]] || exit 0
+[[ -s $stock && -s /boot/initramfs-$k.img && -s $lib/build/Module.symvers ]]
+grep -q '^CONFIG_RUSTC_VERSION_TEXT="rustc 1\.97\.1 ' "$lib/config"
+grep -qx 'CONFIG_BINDGEN_VERSION_TEXT="bindgen 0.73.2"' "$lib/config"
+grep -qx '# CONFIG_MODULE_SIG_FORCE is not set' "$lib/config"
+cmp "$lib/config" "$lib/build/.config"
+# Trust only a source pin in the matching installed Fedora Aurora RPM.
+pin=$(rpm -qf --qf '[%{CHANGELOGTEXT}\n]' "$stock" | sed -n '1p')
+[[ $pin == *"dist-release-$k "* && $pin =~ \(([a-f0-9]{12,40})\) ]]
+rev=${BASH_REMATCH[1]}
+echo "Building Aurora $k at $rev"
+work=$(mktemp -d /var/tmp/aurora-install.XXXXXXXX)
+trap 'find "$work" -depth -delete' EXIT
+systemd-run --quiet --collect --wait --pipe -p DynamicUser=yes -p PrivateTmp=yes \
+    -p ProtectHome=yes -p Nice=15 -p CPUQuota=200% -p MemoryMax=8G \
+    -p RuntimeMaxSec=40min "$base/build" "$k" "$rev" > "$work/drm_aurora.ko"
+"$base/install" "$k" "$work/drm_aurora.ko"

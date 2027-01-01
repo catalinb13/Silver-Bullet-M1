@@ -1,0 +1,11 @@
+#!/usr/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin LC_ALL=C
+k=$1
+module=$2
+stock=/lib/modules/$k/kernel/drivers/gpu/drm/aurora/drm_aurora.ko
+[[ -s $stock && -s $module ]]
+[[ $(modinfo -F name "$module") == drm_aurora ]]
+[[ $(modinfo -F vermagic "$module") == "$(modinfo -F vermagic "$stock")" ]]
+modinfo -p "$module" | grep '^high_memory:.*default 1'
+diff -u <(nm -u "$stock" | sort) <(nm -u "$module" | sort)

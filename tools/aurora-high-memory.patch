@@ -1,0 +1,89 @@
+diff --git a/drivers/gpu/drm/aurora/aurora_core.rs b/drivers/gpu/drm/aurora/aurora_core.rs
+index 734f083..508e4e4 100644
+--- a/drivers/gpu/drm/aurora/aurora_core.rs
++++ b/drivers/gpu/drm/aurora/aurora_core.rs
+@@ -54,6 +54,10 @@ kernel::module_platform_driver! {
+     description: "Aurora DRM GPU driver for Apple Silicon AGX",
+     license: "GPL v2",
+     params: {
++        high_memory: u8 {
++            default: 1,
++            description: "Reduce private GEM reserves for large workloads (default 1, 0=stock reserves)",
++        },
+         soft_faults: u8 {
+             default: 2,
+             description: "Soft fault mode (0=disabled, 1=enabled, 2=auto: enabled on G16+)",
+@@ -4251,6 +4255,14 @@ mod tests {
+         free_pt(&mut pt);
+     }
+ 
++    #[test] fn test_private_memory_limits() {
++        let gib = 1u64 << 30;
++        let stock = gem::Ledger::new(42 * gib, 32 * gib).with_private_heap(64 * gib);
++        let high = gem::Ledger::new(42 * gib, 32 * gib).with_high_memory_heap(64 * gib);
++        eqs!(stock.capacity => 56 * gib, stock.client_capacity() => 54 * gib,
++            high.capacity => 62 * gib, high.client_capacity() => 62 * gib - gib / 2);
++    }
++
+     #[test] fn test_private_memory_headroom() {
+         let gib = 1u64 << 30;
+         let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
+diff --git a/drivers/gpu/drm/aurora/chip.rs b/drivers/gpu/drm/aurora/chip.rs
+index 0a0b1dc..b6b30a1 100644
+--- a/drivers/gpu/drm/aurora/chip.rs
++++ b/drivers/gpu/drm/aurora/chip.rs
+@@ -3305,7 +3305,11 @@ impl Topology {
+     pub(crate) fn memory_ledger(&self, spec: &ChipSpec) -> crate::gem::Ledger {
+         let limits = crate::gem::Ledger::new(self.memory_limit, self.client_memory_limit);
+         if spec.private_heap() {
+-            limits.with_private_heap(self.total_system_ram)
++            if crate::module_parameters::high_memory.value() == 1 {
++                limits.with_high_memory_heap(self.total_system_ram)
++            } else {
++                limits.with_private_heap(self.total_system_ram)
++            }
+         } else {
+             limits
+         }
+diff --git a/drivers/gpu/drm/aurora/gem.rs b/drivers/gpu/drm/aurora/gem.rs
+index 98d7c53..c971597 100644
+--- a/drivers/gpu/drm/aurora/gem.rs
++++ b/drivers/gpu/drm/aurora/gem.rs
+@@ -174,9 +174,10 @@ fn sub(counter: &AtomicU64, bytes: u64) {
+ 
+ /// Keep the fixed pin limits separate from private shmem. The latter can shed its
+ /// DMA backing when its VM goes idle. Even after eviction its contents still need
+-/// storage, so bound aggregate commitments too, leaving 1/8 of RAM outside GEM.
++/// storage, so bound aggregate commitments too, reserving RAM for the OS.
+ pub(crate) struct Ledger {
+     pub(crate) capacity: u64,
++    client_reserve: u64,
+     committed: AtomicU64,
+     held: AtomicU64,
+     pub(crate) reclaimed: AtomicU64,
+@@ -198,6 +199,7 @@ impl Ledger {
+     pub(crate) const fn new(device_limit: u64, client_limit: u64) -> Self {
+         Self {
+             capacity: 0,
++            client_reserve: client_limit / CLIENT_RESERVE_DIVISOR,
+             committed: AtomicU64::new(0),
+             held: AtomicU64::new(0),
+             reclaimed: AtomicU64::new(0),
+@@ -236,8 +238,16 @@ impl Ledger {
+         self
+     }
+ 
++    /// Reserve 1/32 of RAM for the OS and 1/64 of the fixed client
++    /// allowance for other clients. Fixed pins retain their original limits.
++    pub(crate) fn with_high_memory_heap(mut self, ram: u64) -> Self {
++        self.capacity = ram - ram / 32;
++        self.client_reserve = self.client_limit / 64;
++        self
++    }
++
+     fn reserve(&self) -> u64 {
+-        self.client_limit / CLIENT_RESERVE_DIVISOR
++        self.client_reserve
+     }
+ 
+     pub(crate) fn client_capacity(&self) -> u64 {

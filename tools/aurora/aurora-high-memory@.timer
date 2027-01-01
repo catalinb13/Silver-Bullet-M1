@@ -1,0 +1,7 @@
+[Unit]
+Description=Queue Aurora high-memory driver build for %i
+
+[Timer]
+OnActiveSec=90s
+AccuracySec=15s
+RemainAfterElapse=no

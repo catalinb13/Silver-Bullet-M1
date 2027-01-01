@@ -1,0 +1,30 @@
+#!/usr/bin/bash
+# Runs as a systemd dynamic user. Only the finished module goes to stdout.
+set -euo pipefail
+export PATH=/usr/bin LC_ALL=C
+base=$(dirname "$(realpath "$0")")
+k=$1
+rev=$2
+[[ $EUID != 0 && $rev =~ ^[a-f0-9]{12,40}$ ]]
+work=$(mktemp -d /var/tmp/aurora.XXXXXXXX)
+trap 'find "$work" -depth -delete' EXIT
+cd "$work"
+export HOME=$work
+fetch() { curl --fail --silent --show-error --location --proto '=https' --retry 2 --max-time 600 "$1"; }
+{
+    mkdir linux
+    fetch "https://codeload.github.com/aurora-silicon/linux/tar.gz/$rev" |
+        tar xz -C linux --strip-components=1
+    (cd linux && sha256sum -c "$base/bindgen.sha256" && git apply "$base/aurora-high-memory.patch") || exit 1
+    while read -r hash file; do
+        fetch "https://static.rust-lang.org/dist/$file" > "$file"
+        echo "$hash  $file" | sha256sum -c -
+        tar xf "$file"
+        pkg=${file%.tar.xz}
+        "$pkg/install.sh" --prefix="$work/tc" --disable-ldconfig
+        find "$pkg" "$file" -depth -delete
+    done < "$base/rust.sha256"
+    "$base/compile" "$k" "$base/bindgen"
+    "$base/verify" "$k" "$work/drm_aurora.ko"
+} >&2
+cat drm_aurora.ko

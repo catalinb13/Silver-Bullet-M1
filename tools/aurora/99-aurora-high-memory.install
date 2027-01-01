@@ -1,0 +1,14 @@
+#!/usr/bin/bash
+# Keep the RPM transaction independent of network and build failures.
+k=$2
+[[ $k =~ ^[0-9]+\.[0-9]+\.[0-9]+-aurora[0-9]+$ ]] || exit 0
+if [[ $1 == add ]] && systemd-analyze compare-versions "$k" lt 7.4.0-aurora29; then exit 0; fi
+case $1 in
+    add) systemctl --no-block start "aurora-high-memory@$k.timer" ;;
+    remove)
+        systemctl stop "aurora-high-memory@$k.timer" "aurora-high-memory@$k.service"
+        dst=/lib/modules/$k/updates/drm_aurora.ko
+        if [[ -f $dst ]] && modinfo -p "$dst" | grep -q '^high_memory:'; then unlink "$dst"; fi
+        ;;
+esac
+exit 0

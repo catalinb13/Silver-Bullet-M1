@@ -1,0 +1,10 @@
+[Unit]
+Description=Queue missed high-memory driver build on Aurora boot
+ConditionPathExists=!/lib/modules/%v/updates/drm_aurora.ko
+
+[Service]
+Type=oneshot
+ExecStart=/etc/kernel/install.d/99-aurora-high-memory.install add %v
+
+[Install]
+WantedBy=multi-user.target

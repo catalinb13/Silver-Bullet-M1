@@ -1,0 +1,44 @@
+#!/usr/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin LC_ALL=C
+k=$1
+[[ $EUID == 0 && $k =~ ^[0-9]+\.[0-9]+\.[0-9]+-aurora[0-9]+$ ]]
+dir=/lib/modules/$k/updates
+dst=$dir/drm_aurora.ko
+image=/boot/initramfs-$k.img
+[[ -s $image && ! -e $dst && ! -L $dst ]]
+if [[ -r /sys/kernel/security/lockdown ]]; then grep -Fq '[none]' /sys/kernel/security/lockdown; fi
+# Require another bootable kernel with a stock driver.
+fallback=
+for boot in /boot/vmlinuz-*-aurora[0-9]*; do
+    other=${boot#/boot/vmlinuz-}
+    [[ $other != "$k" && -s /boot/initramfs-$other.img && -s $boot ]] || continue
+    [[ $(modinfo -k "$other" -n drm_aurora) == */kernel/* ]] || continue
+    if grubby --info="$boot" | grep '^kernel='; then fallback=$other; break; fi
+done
+[[ -n $fallback ]]
+work=$(mktemp -d /boot/.aurora.XXXXXXXX)
+cleanup() {
+    if [[ -e $work/rollback ]]; then
+        unlink "$dst" || true
+        depmod -a "$k"
+    fi
+    find "$work" -depth -delete
+}
+trap cleanup EXIT
+install -m 0644 "$2" "$work/drm_aurora.ko"
+if [[ -n ${3:-} ]]; then echo "$3  $work/drm_aurora.ko" | sha256sum -c -; fi
+"$(dirname "$0")/verify" "$k" "$work/drm_aurora.ko"
+mkdir -p "$dir"
+touch "$work/rollback"
+install -m 0644 "$work/drm_aurora.ko" "$dst"
+restorecon "$dst"
+depmod -a "$k"
+[[ $(modinfo -k "$k" -n drm_aurora) -ef $dst ]]
+dracut --add-drivers drm_aurora "$work/image" "$k"
+lsinitrd "$work/image" | grep '/updates/drm_aurora.ko'
+chmod 600 "$work/image"
+chcon --reference="$image" "$work/image"
+mv -T "$work/image" "$image"
+unlink "$work/rollback"
+echo "Installed for $k. Reboot to load the driver. Recovery kernel: $fallback"

@@ -1,0 +1,26 @@
+#!/usr/bin/bash
+# Called only in the disposable source directory after applying the patch.
+set -euo pipefail
+k=$1
+export PATH="$PWD/tc/bin:/usr/bin"
+export LLVM=1 LOCALVERSION="-${k#*-}"
+bindgen=$2
+headers=/lib/modules/$k/build
+cd linux
+cp "$headers/.config" .config
+# Reuse Fedora's prebuilt host tools. No signing key is generated here.
+cp "$headers/tools/bpf/resolve_btfids/resolve_btfids" tools/bpf/resolve_btfids/
+cp "$headers/scripts/sign-file" scripts/
+sed -i '/^prepare: tools\/bpf\/resolve_btfids$/d' Makefile
+sed -i '/^hostprogs.*sign-file/d' scripts/Makefile
+build() { make -j2 BINDGEN="$bindgen" "$@" >&2; }
+build olddefconfig
+grep -qx CONFIG_RUST=y .config
+grep -qx CONFIG_DRM_AURORA=m .config
+build modules_prepare
+[[ $(cat include/config/kernel.release) == "$k" ]]
+cp "$headers/Module.symvers" .
+ln -s "$headers/vmlinux" vmlinux
+build rust/kernel.o
+build M=drivers/gpu/drm/aurora modules
+llvm-strip --strip-debug drivers/gpu/drm/aurora/drm_aurora.ko -o ../drm_aurora.ko

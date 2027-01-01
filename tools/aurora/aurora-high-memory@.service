@@ -1,0 +1,15 @@
+[Unit]
+Description=Build Aurora high-memory driver for %i
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/lib/modules/%i/updates/drm_aurora.ko
+StartLimitIntervalSec=3h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/aurora-high-memory/rebuild %i
+TimeoutStartSec=75min
+Restart=on-failure
+RestartSec=15min
+Nice=15
