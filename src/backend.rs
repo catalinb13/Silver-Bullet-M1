@@ -752,14 +752,15 @@ pub trait Backend: Send {
     fn nemo_conv_verify4(&self, _buffers: [u64; 6], _ch: usize, _nn: usize) -> anyhow::Result<bool> {
         Ok(false)
     }
-    /// Restore the last three rows of [previous conv, accepted QKV] and
-    /// the accepted delta state. All destinations are disjoint within a batch.
-    /// Restore the pre-block conv and delta-net state (used by tree verification branch rollback).
+    /// Restore a caller-supplied pre-block state. NemoChonk's anchored
+    /// verification only needs nemo_restore_prefix.
     fn nemo_restore_zero(&self, prev_conv: &Buf, prev_state: &Buf, conv: &Buf, state: &Buf, ch: usize, state_len: usize) -> anyhow::Result<()> {
         self.dtod(prev_conv, 0, conv, 0, 4 * 3 * ch)?;
         self.dtod(prev_state, 0, state, 0, 4 * state_len)?;
         Ok(())
     }
+    /// Restore the last three rows of [previous conv, accepted QKV] and
+    /// the accepted delta state. All destinations are disjoint within a batch.
     fn nemo_restore_prefix(&self, src: [&Buf; 3], dst: [&Buf; 2], ch: usize, state_len: usize, accepted: usize) -> anyhow::Result<()> {
         anyhow::ensure!(accepted > 0, "empty verification prefix");
         let [prev, qkv, snapshots] = src;
@@ -892,6 +893,8 @@ pub trait Backend: Send {
     fn nemo_kv_batch_f16(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _nt: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_kv_batch_f16 not implemented", self.name())
     }
+    /// Preferred query alignment for full sparse F16 scoring tiles.
+    fn nemo_index_query_rows(&self) -> usize { 1 }
     #[allow(clippy::too_many_arguments)]
     fn nemo_select_f16(&self, _q: u64, _w: u64, _k: u64, _scratch: u64, _ids: u64, _nt: usize, _nk: usize, _scale: f32) -> anyhow::Result<()> {
         anyhow::bail!("{}: nemo_select_f16 unavailable", self.name())
@@ -1222,7 +1225,7 @@ pub trait Backend: Send {
     #[allow(clippy::too_many_arguments)]
     fn dflash_attn_sv_ex(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _o16: u64, _nh: usize, _nkv: usize, _hd: usize,
                          _start: usize, _b_len: usize, _win: usize, _swa: bool, _scale: f32,
-                         _f16_kv: bool) -> anyhow::Result<bool> {
+                         _f16_kv: bool, _causal: bool) -> anyhow::Result<bool> {
         Ok(false)
     }
     /// DFlash2 bidirectional GQA sliding-window attention over `[lo..start+b_len)`.

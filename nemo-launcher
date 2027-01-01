@@ -51,25 +51,26 @@ DEFAULT_CFG: dict[str, Any] = {
     "chunk": 2048,
     "threads": 8,
     "vram_margin": 0,
-    "gpu_fraction": "0.82",
+    "gpu_fraction": "0.86",
+    "verify_tuning": True,
     "prose_tuning": True,
     "prose_stage_mb": 256,
     "swap_policy": "auto",
     "dflash": True,
     "dflash_quant": "q4",      # q4 | q5 | q6 | q8
-    "dflash_block": 4,         # 2..16; adaptive controller sizes actual depth
+    "dflash_block": 2,         # anchor plus one draft
     "dflash_head_rows": 131072, # 65536 | 131072
     "dflash_history": 4096,    # draft KV window matching the trained SWA window
-    "dflash_adapt": True,      # probe/fallback to plain when speculation is slower
+    "dflash_adapt": False,      # probe/fallback to plain when speculation is slower
     "dflash_mask_rms": 0.00003, # repair the Q3 mask embedding underflow (draft only)
     "dflash_q_mode": "minp",   # minp | softmax | argmax (sampled proposal q)
     "dflash_q_scale": 1.0,     # proposal q calibration scale
-    "suffix": True,            # context suffix drafting alongside DFlash2 (optimal)
+    "suffix": False,           # optional context suffix drafting
     "suffix_draft_max": 15,    # max adaptive suffix depth (controller truncates false matches)
     "fuse_verify": True,       # fused target verify path
-    "preload_layers": 26,      # maximum resident layers, subject to the live memory budget
+    "preload_layers": 25,      # maximum resident layers, subject to the live memory budget
     "adaptive_map": True,      # MXFP4-first preload; zero-copy RO maps fill any zero_copy_mb cap
-    "zero_copy_mb": 0,         # no pinned expert pages by default (reclaimable PageCache for staged layers)
+    "zero_copy_mb": 15360,     # upper bound only, subject to live memory admission
     "hot_mb": 0,               # hot-expert cache off (3072 regressed combined DFlash2+suffix verify)
     "read_lines": 256,         # default read_file page size
     "cache_slots": 4,
@@ -90,7 +91,8 @@ PROFILES = {
 
 # These profiles explicitly own the context, chunk and fraction as well as residency.
 PROFILES.update({
-    "m1-prose": {k: DEFAULT_CFG[k] for k in (
+    "m1-verify": {k: DEFAULT_CFG[k] for k in (
+        "verify_tuning", "dflash", "dflash_quant", "dflash_adapt", "suffix", "fuse_verify", "dflash_head_rows", "dflash_history",
         "preload_layers", "adaptive_map", "zero_copy_mb", "hot_mb", "suffix_draft_max", "ctx", "chunk",
         "gpu_fraction", "prose_tuning", "prose_stage_mb", "dflash_block")},
     "m1-prose-27": dict(preload_layers=22, zero_copy_mb=7680, hot_mb=0, suffix_draft_max=15,
@@ -100,10 +102,15 @@ PROFILES.update({
     "m1-desktop": dict(PROFILES["tuned"], ctx=180000, chunk=2048, gpu_fraction="0.78"),
 })
 
+PROFILES["m1-prose"] = dict(PROFILES["m1-verify"], verify_tuning=False, preload_layers=26,
+                            zero_copy_mb=0, gpu_fraction="0.82", dflash_block=4, suffix=True, dflash_adapt=True)
 PROFILES["m1-adaptive"] = dict(PROFILES["m1-prose"], adaptive_map=True, preload_layers=28, zero_copy_mb=15360)
 
-# Keep legacy presets independent of the fresh-install prose defaults in both CLI and benchmarks.
+# Keep legacy presets independent of the fresh-install verification defaults in both CLI and benchmarks.
 for preset in PROFILES.values():
+    preset.setdefault("verify_tuning", False)
+    preset.setdefault("suffix", True)
+    preset.setdefault("dflash_adapt", True)
     preset.setdefault("adaptive_map", False)
     preset.setdefault("prose_tuning", False)
     preset.setdefault("dflash_block", 8)
@@ -161,7 +168,7 @@ def validate_cfg(cfg: dict[str, Any]) -> str | None:
         v = cfg[key]
         if not is_int(v) or not lo <= v <= hi:
             return f"{key} must be an integer in {lo}..{hi}"
-    for key in ("adaptive_map", "prose_tuning", "dflash", "dflash_adapt", "suffix", "fuse_verify", "sidecache", "pressure_relaxed", "verbose"):
+    for key in ("verify_tuning", "adaptive_map", "prose_tuning", "dflash", "dflash_adapt", "suffix", "fuse_verify", "sidecache", "pressure_relaxed", "verbose"):
         if not isinstance(cfg.get(key), bool):
             return f"{key} must be true or false"
     if cfg.get("dflash_quant") not in ("q4", "q5", "q6", "q8"):
@@ -203,6 +210,10 @@ def load_cfg(warn: bool = True, strict: bool = False, sources: dict | None = Non
             saved = json.loads(CFG_FILE.read_text())
             if not isinstance(saved, dict):
                 raise ValueError("not a JSON object")
+            # Configs saved before m1-verify used the TensorFold/controller path.
+            if "verify_tuning" not in saved and "dflash_block" in saved:
+                cfg["verify_tuning"] = False
+                if sources is not None: sources["verify_tuning"] = "legacy"
             for k, v in saved.items():
                 if k in DEFAULT_CFG:
                     cfg[k] = v
@@ -373,6 +384,17 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["STRATA_NEMO_ZERO_COPY_MB"] = str(cfg["zero_copy_mb"])
     env["STRATA_NEMO_HOT_MB"] = str(cfg.get("hot_mb", 0))
     env["NEMO_PROSE_TUNING"] = "1" if cfg["prose_tuning"] else "0"
+    env["NEMO_VERIFY_TUNING"] = "1" if cfg["verify_tuning"] else "0"
+    if cfg["verify_tuning"]:
+        models = Path(env.get("STRATA_MODELS_DIR") or
+                      Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "rusting_strata/models")
+        tlwu = models / "nemochonk/dflash2-tlwu/model-dflash-q8_0.gguf"
+        if cfg["dflash"] and not env.get("NEMO_DRAFT_MODEL") and tlwu.is_file() and os.access(tlwu, os.R_OK):
+            env["NEMO_DRAFT_MODEL"] = str(tlwu)
+        env.setdefault("STRATA_DFLASH_CONTROLLER", "0")
+        env.setdefault("STRATA_DFLASH_AUTO_VOCAB", "1")
+        env.setdefault("STRATA_VK_NEMO_INDEX_CM", "1")
+        env.setdefault("STRATA_DFLASH_SCORER", "")
     if cfg["prose_tuning"]:
         env.setdefault("STRATA_DFLASH_SCORER", str(ROOT / "tools" / "df_scorer.json"))
         env.setdefault("STRATA_NEMO_STAGE_MB", str(cfg["prose_stage_mb"]))
@@ -921,6 +943,9 @@ def engine_toggles(env: dict[str, str]) -> str:
     tq = "on" if env.get("STRATA_VK_TQ") == "1" and "STRATA_VK_NO_TQ" not in env else "excl"
     forced = "off" if env.get("STRATA_NEMO_GUIDED_FORCED") == "0" else "on"
     parts = [f"e2={e2}", f"vk={tq}", f"forced={forced}"]
+    if env.get("NEMO_VERIFY_TUNING") == "1":
+        parts.append("verify2=" + ("off" if env.get("STRATA_VK_NEMO_VERIFY2") == "0" else "on"))
+        parts.append("index_cm=" + env.get("STRATA_VK_NEMO_INDEX_CM", "1"))
     if env.get("STRATA_NEMO_COUPLED") == "1":
         parts.append("coupled=on")
     if env.get("STRATA_VK_NEMO_HEAD_SCREEN") == "1":

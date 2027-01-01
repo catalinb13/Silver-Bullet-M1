@@ -533,3 +533,289 @@ is 501. Requests are serialized by the single slot; prefix/anchor caching, RAM/N
 disconnect cancellation at prefill chunk boundaries, and 32k+ prompt progress were verified. A 32k cold prompt
 prefilled at ~407 tok/s and replayed from cache in ~0.13 s; the 180k context boundary rejects over-limit prompts with
 the clear `prompt is too long` 400.
+
+## Experimental long-context prefill and DFlash calibration
+
+Both switches default off. Rebuild with `forge build --release --bin rustingstrata`.
+For a controlled comparison, keep the same launcher profile, prompt, context,
+sampling settings and chunk ceiling. Enable one switch per run.
+
+- `STRATA_NEMO_AUTO_CHUNK=1` uses the configured 2048 or 4096 chunk as the
+  workspace ceiling. Once the cached position reaches 2048, each prefill
+  segment times full, half, half and full chunks in each 32,768-token band.
+  Half wins if its measured time per token is over 5% lower. Other ceilings
+  stay fixed. Short segments may end before a decision. A cache restore
+  starts probing at the restored position. Different batch shapes may
+  change floating-point rounding.
+- `STRATA_DFLASH_CALIBRATE=1` with `STRATA_DFLASH_CONTROLLER=1` adjusts the
+  estimated acceptance odds using a shared slope and seven position offsets.
+  Every 64 chain rounds it refits on up to 4096 labels from this request. Only
+  matched tokens and the first rejection train the estimate. Suffix, copied
+  and tree paths are excluded. Target verification and sampling stay intact.
+
+Measure prefill using differences between prompt progress timestamps and
+processed counts after 150,000 uncached tokens. Exclude cache hits and compare
+against fixed 1024 and 2048. In `Dev::nemo_attn_chunk_dev`, 16,777,216 score
+elements fit only 110 queries at an end position of 152,048. A 2048-row
+chunk therefore needs 19 selection tiles per sparse layer. Outer chunk
+tuning cannot remove the growing index scan. For decoding compare committed
+tokens per second, draft and verify time with `STRATA_DFLASH_PROF=1`, including
+a plain decoding baseline.
+
+[Splash M1](https://paperniuk.com/splash-m1/) benchmarks Qwen on Metal.
+Its [verification budget](https://github.com/paperniuk/splash/blob/f34f610b267bd6a275e04fabdf6841d0f7193b66/runtime/model/VerifyBudget.hpp)
+fits a shared slope and position intercepts for tree candidates. Strata
+fits chain probabilities with the same prior and a damped Newton update.
+The first experiment below used a simpler intercept-only update.
+[Splash's drafter](https://github.com/paperniuk/splash/blob/f34f610b267bd6a275e04fabdf6841d0f7193b66/runtime/model/DFlashDraft.cpp)
+also chooses vocabulary subsets from recent tokens and the anchor.
+
+### M1 Max verification and upstream comparison
+
+Release build on Aurora Linux, M1 Max Borealis Mesa 27.0.0-devel, 180,000
+context, 2048 ceiling, 8 threads, Q3_K_XL. Each configuration ran in its
+own local HTTP server with parking disabled and a 32-token warmup. One
+greedy 256-token response per prompt, using server decode timings. Both
+speculative configurations used the launcher defaults including suffix
+drafting. Short prompts fit a single chunk, isolating calibration.
+
+| Prompt | Plain tok/s | Stock DFlash + suffix | Calibrated + suffix |
+| --- | ---: | ---: | ---: |
+| Explain the physical processes behind ocean currents in 500 words. | 34.65 | 42.86 | 42.86 |
+| Write a complete Python implementation of a weighted LRU cache with TTL and unit tests. | 33.44 | 42.92 | 42.73 |
+
+The streamed reasoning and content concatenated to the same text across
+both speculative runs. Plain matched prose but differed on code. Stock
+accepted 95/176 drafts on prose and 93/180 on code. Calibration yielded
+95/176 and 94/178. Stock target verification took 31.9 and 31.6 ms per
+round versus 5.1 and 4.9 ms drafting. On code the stock path proposed
+180 tokens over 162 rounds including suffix. The controller requests only
+one proposal until two full accepts, leaving little width for calibration
+to change. Keep calibration off for now.
+
+[Splash 1.9.3](https://github.com/incoai/splash/blob/1.9.3/docs/release-notes/1.9.3.md#mistral-5-nano)
+reports single-request greedy HTTP results for Mistral 5 Nano (NemoChonk).
+These use different GPUs, quants and prompts. They provide no M1 or 150k
+baseline.
+
+| Hardware and file | 8k–30k prefill tok/s | Prose tok/s | Code tok/s |
+| --- | ---: | ---: | ---: |
+| M5 Pro 16 GPU cores, 48 GB, IQ3_XXS, 28G limit | 1950–2100 | 80 | 105–115 |
+| M5 Max 32 GPU cores, 36 GB, UD-IQ2_XXS, language only | 4100–4150 | 145–155 | 200–205 |
+
+Two upstream details matter for a port.
+
+1. [tlwu's checkpoint](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2)
+   uses causal draft attention, five sliding-window layers and normalized
+   mixer inputs 5, 21, 39, 57 plus final readout 72. The installed TensorFold
+   GGUF lists 0, 10, 19, 29, 39. The converter now marks causal readouts.
+   The loader maps them to fused block ends 2, 11, 21, 31, 39. The next
+   normalized mixer input or final normalized head supplies the tap. This
+   path uses Vulkan split attention, a 2048-token window, 16 query heads,
+   two KV heads and no FP8 simulation. Full checkpoint activation parity
+   with the training implementation remains unverified.
+2. Splash's [indexer](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/ops/TokenIndexer.cpp)
+   samples scores and bounds candidate counts beyond 6144 tokens. Its
+   [selection kernel](https://github.com/incoai/splash/blob/0f6074d4fb75d46f692ba410fe993916ae7b6cec/runtime/metal/kernels/shared/token_indexer.metal#L410-L420)
+   handles missed bounds on device per row. The new Vulkan selector samples
+   every 16th score, then counts and compacts a conservative shortlist.
+   For fewer than 2048 or more than 3072 survivors it uses dense radix on
+   that row. Both paths break ties by earliest ID and emit ascending IDs.
+   No overflow flag crosses to the CPU. The earlier opt-in index filter
+   remains separate and takes precedence when enabled.
+
+### Cold prefill through 172,819 tokens
+
+Initial run with dynamic chunks and intercept-only calibration. The prompt repeated ` The rain fell softly on the roof.`
+21,600 times followed by ` Describe the weather.` This synthetic input
+measures context scaling and has unusually repetitive expert routing.
+No cached tokens. Prefill took 459.60 s (376.0 tok/s). HTTP progress
+timestamps give 425.4 tok/s through 32,768 and 329.8 tok/s from 151,552
+to completion. The subsequent 64 tokens decoded at 34.1 tok/s.
+
+| Context band start | 2048 probe tok/s | 1024 probe tok/s |
+| ---: | ---: | ---: |
+| 0 (after dense prefix) | 447.0 | 423.8 |
+| 32768 | 419.4 | 397.0 |
+| 65536 | 392.2 | 373.7 |
+| 98304 | 370.2 | 353.3 |
+| 131072 | 350.2 | 333.5 |
+| 163840 | 330.1 | 317.7 |
+
+These are interleaved probe timings in one run. The controller stayed at
+2048 after every comparison. Keep fixed 2048 as the default.
+
+### DFlash2 checkpoint and depth sweep
+
+The alternative draft comes from tlwu revision
+`9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6`. Point `NEMO_DRAFT_MODEL`
+at the converted `model-dflash-q8_0.gguf` file. Older conversions without
+`dflash.causal_readout` need reconversion from the original safetensors
+and config. The Q3 launcher repacks to Q4 in memory by default.
+
+Use `STRATA_DFLASH_SCORER=''` to disable the TensorFold scorer for tlwu.
+`STRATA_DFLASH_AUTO_VOCAB=1` limits the draft head to a power-of-two
+prefix covering the anchor and 63 preceding IDs, subject to a 32768 floor
+and the configured head ceiling. The target still uses its full head.
+With `STRATA_DFLASH_TREE=3`, a greedy rejection at the first proposal can
+reuse the anchor's recurrent state and taps and verify one reachable
+alternative. This avoids replaying the anchor or running impossible
+siblings. It does not evaluate a parallel multi-level tree.
+
+Before enabling fused argmax for requests with a banned token. Same short
+prompts as above, one run each, block 4, controller on, adaptive
+plain fallback off, automatic vocabulary on, suffix cap 15.
+
+| Draft | Prose tok/s | Code tok/s | Accepted drafts, prose and code |
+| --- | ---: | ---: | --- |
+| tlwu Q4 | 42.99 | 42.09 | 104/170 and 101/176 |
+| tlwu Q8 | 42.45 | 41.82 | 106/169 and 106/174 |
+| TensorFold Q4 with launcher scorer | 40.11 | 40.02 | 97/178 and 94/178 |
+
+The prose outputs matched across these runs. Code outputs differed, so
+these are throughput comparisons on the same prompts, not identical
+token streams. The stock launcher in the earlier run was competitive.
+Keep TensorFold and the fixed vocabulary default.
+
+The full calibration fit produced 43.19 and 42.78 tok/s in a separate
+run at a 4096 ceiling before the fused head change. A cold 18419-token
+probe at that ceiling timed 4096 at 415.6 and 2048 at 411.5 tok/s.
+This small early-context difference does not establish a long-context
+advantage for 4096.
+
+Ordinary chat disables the tool-call token without a tools list. Greedy
+verification now uses fused argmax for these requests too. If the banned
+token wins, recompute the output projection from the saved normalized
+rows and take the best allowed token from the top two. The older path
+always computed the full logits. Use `STRATA_VK_NO_HEAD_ARGMAX=1` to
+disable the fused Q5_K path.
+
+With tlwu Q4 and the adaptive controller, fused argmax ran in 318/320
+traced rounds including warmup. Prose reached 43.43 tok/s and code
+45.54 tok/s. Turning on tree width 3 at adaptive depth produced zero
+alternate branches on these prompts. Forcing block 4 with the controller
+off produced 16 alternate branches over 106 rounds on two 128-token
+runs. All 16 matched the recorded target prefix and correction. The
+fixed-width runs delivered only 35.49 and 36.75 tok/s. Leave the tree off.
+
+### Sparse index measurements on M1 Max
+
+`STRATA_VK_NEMO_BOUND` defaults to the GPU shortlist for Apple Vulkan
+F16 KV with 65536 or more keys and up to eight queries, when the device
+supports the wide selector, subgroup ballots and enough shared memory.
+Use 0 for dense selection and 1 to try the shortlist on wider batches.
+The 150013-key, three-query sweep compared every returned ID with CPU
+selection over the same score bits.
+
+| Input | Wide radix µs | Shortlist µs |
+| --- | ---: | ---: |
+| Random | 288.2 | 138.6 |
+| 2500 tied winners | 365.3 | 158.0 |
+| All equal | 595.5 | 664.1 |
+| Mixed ties | 510.6 | 594.6 |
+| Biased sample, underfilled | 584.2 | 661.4 |
+
+At 160000 keys and 96 queries the exact selector took 952.4 versus
+1039.4 µs. The smaller gain and fallback cost favor the old wide path
+for prefill. The separate cooperative matrix scan took 4634.8 versus
+8239.0 µs on synthetic random half keys. It preserved 196544/196608
+top IDs. **It can change target output** because the matrix instruction
+rounds queries to half. Enable with `STRATA_VK_NEMO_INDEX_CM=1` on
+Apple Vulkan with 8×8 cooperative matrices, for at least 16 queries.
+
+Reproduce with the Vulkan example on this device.
+
+```sh
+forge build --release --example vk_sweep
+STRATA_SWEEP_INDEX_CM=1 target/release/examples/vk_sweep nemo-sparse 160000 96
+STRATA_SWEEP_SELECT=nemo_select_bound target/release/examples/vk_sweep nemo-sparse 150013 3
+# Add STRATA_SWEEP_TIES=equal, mixed, compact or under to exercise tie and fallback cases.
+```
+
+With fixed 2048 chunks, tlwu Q4, automatic vocabulary, the new selector
+and matrix scan, the same cold 172819-token prompt took 439.14 seconds
+(393.5 tok/s). The final 21267 tokens took 59.531 seconds (357.2 tok/s).
+The 64-token continuation ran at 37.37 tok/s, accepting 26 of 38 drafts.
+This comparison changes several settings together. It predates rounding
+full matrix tile heights down to a multiple of 16 for scratch reuse.
+
+### Reproducing the final release run
+
+On this M1 Max, with the converted tlwu file already installed, the
+following launches the measured experimental profile. The matrix scan
+is optional and affects target numerics. Set `STRATA_VK_NEMO_INDEX_CM=0`
+to keep the original score calculation. Parking and automatic fallback
+were disabled for benchmarking.
+
+```sh
+NEMO_DRAFT_MODEL="${STRATA_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/rusting_strata/models}/nemochonk/dflash2-tlwu/model-dflash-q8_0.gguf" \
+NEMO_SWAP_POLICY=inherit STRATA_NEMO_PARK_MB=0 STRATA_NEMO_PARK_DISK_GB=0 \
+STRATA_DFLASH_SCORER='' STRATA_DFLASH_AUTO_VOCAB=1 STRATA_DFLASH_ADAPT=0 \
+STRATA_DFLASH_CONTROLLER=1 STRATA_DFLASH_BLOCK=4 STRATA_DFLASH_PROF=1 STRATA_NEMO_SUFFIX=1 \
+STRATA_DS_GPU_FRACTION=0.82 STRATA_NEMO_PRELOAD_LAYERS=26 STRATA_NEMO_ZERO_COPY_MB=0 \
+STRATA_VK_NEMO_INDEX_CM=1 STRATA_VERBOSE=1 \
+./run-nemochonk-q3.sh serve --addr 127.0.0.1:19847 --ctx 180000 \
+  --chunk 2048 --gpu --backend vulkan --threads 8
+```
+
+Send separate streaming chat requests with temperature zero and
+`return_progress=true`. Warm up with 32 tokens on “Write a poem about
+sand.” Then run the two short prompts above for 256 tokens each and the
+repeated weather prompt for 64. Use prompt progress timestamps for prefill
+and the server's predicted tokens per second for decode.
+
+Final release with aligned matrix tiles and fused greedy verification,
+zero prompt cache hits. Prose and code reached 44.91 and 45.54 tok/s
+(104/170 and 106/170 drafts accepted). The cold prompt took 428.561 s
+for 172819 tokens, averaging 403.3 tok/s. From 151552 at 371.106 s to
+completion, the average was 370.2 tok/s, 12.2% above the original 329.8.
+The 64-token continuation ran at 36.06 tok/s with 27/40 drafts accepted.
+It matched the earlier matrix run's streamed text hash. The verifier
+averaged 41.82 ms per round at this depth versus 6.64 ms drafting.
+These results cover one repetitive prompt on this machine.
+
+### Target verification on the M1 Max
+
+The Apple Vulkan backend specializes two-row recurrent verification for
+the committed anchor plus one draft. Set `STRATA_VK_NEMO_VERIFY2=0` to
+compare with the generic scan. Longer blocks retain the tiled scan.
+On the 24-head test the warm median across seven batches of 512 calls
+was 18.70 µs per layer versus 20.48 µs with the generic scan. The
+first-token snapshot, final recurrent state and normalized outputs
+matched exactly. Combining RMS normalization with the scan did not
+improve warm timings.
+
+Verification keeps the anchor even on a tree retry. Only intermediate
+prefixes need recurrent snapshots. For a block capacity of at least two,
+this frees two 24 MiB states across the 32 recurrent layers and removes
+the pre-block copy when tree verification is configured.
+
+The larger end-to-end gain came from the existing adaptive expert mapping
+option. For the short prompts and command above, add
+`STRATA_NEMO_PRELOAD_LAYERS=28 STRATA_NEMO_ZERO_COPY_MB=15360`
+before the script. These are the residency settings of `m1-adaptive`.
+The admission checks still decide how many layers can be mapped.
+
+| Before scan specialization, 180k capacity | Prose ms/round | Code ms/round | Prose tok/s | Code tok/s |
+|---|---:|---:|---:|---:|
+| 25 resident, 3 staged | 33.46 | 33.68 | 42.07 | 44.23 |
+| 25 resident, 3 mapped (4212 MiB) | 28.02 | 28.79 | 51.74 | 51.74 |
+
+These runs used short prompts. The depth controller can change the number
+of verified rows and accepted drafts across runs. Memory headroom also
+varies, so check the startup coverage line. The optional m1-prose profile
+keeps expert pages reclaimable.
+
+For a fixed-width comparison set `STRATA_DFLASH_BLOCK=2`,
+`STRATA_DFLASH_CONTROLLER=0` and `STRATA_NEMO_SUFFIX=0`. Both scan paths
+produced identical streamed text hashes and accepted 103/153 prose drafts
+and 97/159 code drafts. A separate tree run exercised 16 alternate branches
+in 106 traced rounds. The verification reserve for the block-4 configuration
+with suffix cap 15 fell from 468 to 420 MiB.
+
+With the preload cap fixed at 25, GPU fraction 0.86 and three mapped
+layers, the fixed-width comparison measured 27.03 → 27.07 ms per prose
+round and 27.38 → 27.09 ms per code round. Streamed throughput was
+53.92 → 53.89 and 51.10 → 51.80 tok/s respectively. The overall difference
+is small. Other runs with partial coverage were slower and are excluded
+from this matched comparison.

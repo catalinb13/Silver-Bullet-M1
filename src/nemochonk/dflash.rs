@@ -179,6 +179,8 @@ pub struct NemoDFlash<'a> {
     max_commit: usize,
     no_selector: bool,
     qdq: bool,
+    causal: bool,
+    vocab_limit: usize,
     f16_kv: bool,
     x_scratch: Vec<f32>,
     mask_scratch: Vec<f32>,
@@ -395,8 +397,25 @@ fn signed_zero_mask_direction() {
     assert!(mask_direction(&[0; 210], 256).is_none());
 }
 
+/// Mixer inputs are the normalized readouts produced at the end of the
+/// preceding GGUF block. Count FFNs separately in the training layout.
+fn readout_blocks(ids: &[usize], has_ffn: impl Iterator<Item = bool>) -> Result<Vec<usize>> {
+    let mut end = 0;
+    let boundaries: Vec<_> = has_ffn.map(|ffn| { end += 1 + usize::from(ffn); end }).collect();
+    ids.iter().map(|id| boundaries.binary_search(id)
+        .map_err(|_| anyhow::anyhow!("unsupported intra-block draft readout {id}"))).collect()
+}
+
+#[test]
+fn tlwu_readouts() {
+    let layout = || (0..40).map(|i| !matches!(i, 2 | 6 | 11 | 16 | 21 | 26 | 31 | 35));
+    assert_eq!(readout_blocks(&[5, 21, 39, 57, 72], layout()).unwrap(), [2, 11, 21, 31, 39]);
+    assert!(readout_blocks(&[1], layout()).is_err());
+}
+
 impl<'a> NemoDFlash<'a> {
-    pub fn load(g: &'a Gguf, target_n_embd: usize, target_n_vocab: usize, kv_cap: usize) -> Result<Self> {
+    pub fn load(g: &'a Gguf, target: &super::NemoConfig, kv_cap: usize) -> Result<Self> {
+        let (target_n_embd, target_n_vocab) = (target.n_embd, target.n_vocab);
         let u = |k: &str, def: usize| g.get(k).ok().and_then(|v| v.as_u64()).map_or(def, |v| v as usize);
         let f = |k: &str, def: f32| g.get(k).ok().and_then(|v| v.as_f32()).unwrap_or(def);
 
@@ -417,7 +436,9 @@ impl<'a> NemoDFlash<'a> {
         let selector_top_k = u("dflash.selector_top_k", 32);
 
         ensure!(n_embd == target_n_embd, "dflash embedding_length {n_embd} != target {target_n_embd}");
-        ensure!(n_head % n_head_kv == 0 && n_head * head_dim == n_embd, "bad dflash attention shape");
+        let causal = u("dflash.causal_readout", 0) == 1;
+        ensure!(n_head_kv > 0 && n_head % n_head_kv == 0 && (n_head * head_dim == n_embd
+            || (causal && (n_head, n_head_kv, head_dim, n_embd) == (16, 2, 128, 3072))), "bad dflash attention shape");
 
         let target_layers: Vec<usize> = g.get("dflash.target_layers")
             .context("dflash: missing dflash.target_layers")?
@@ -426,6 +447,11 @@ impl<'a> NemoDFlash<'a> {
             .iter()
             .map(|v| v.as_u64().context("bad target layer id").map(|x| x as usize))
             .collect::<Result<_>>()?;
+
+        let target_layers = if causal {
+            readout_blocks(&target_layers, target.n_ff.iter().zip(&target.n_ff_exp).map(|(&a, &b)| a > 0 || b > 0))?
+        } else { target_layers };
+        ensure!(target_layers.iter().all(|&l| l < target.n_layer), "invalid draft taps");
 
         let swa_pat: Vec<bool> = g.get("dflash.attention.sliding_window_pattern").ok()
             .and_then(|v| v.as_arr())
@@ -463,9 +489,16 @@ impl<'a> NemoDFlash<'a> {
         let history = std::env::var("STRATA_DFLASH_HISTORY").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(default_history)
             .clamp(1, kv_cap.max(1));
+        let history = if causal {
+            ensure!(swa_window > 0 && swa_pat.len() == n_layer && swa_pat.iter().all(|&x| x),
+                "causal readout requires sliding attention throughout");
+            history.min(swa_window)
+        } else { history };
         let ring = history + block_size;
         let f16_kv = head_dim == 128 && std::env::var_os("STRATA_DFLASH_NO_F16_KV").is_none()
             && std::env::var_os("STRATA_VK_NO_DFLASH_ATTN_SV").is_none();
+        ensure!(!causal || (f16_kv && d.parts[0].be.name() == "vulkan"),
+            "causal DFlash readouts require Vulkan split attention and f16 KV");
         let kv_elem = if f16_kv { 2 } else { 4 };
         let mut layers = Vec::with_capacity(n_layer);
         for il in 0..n_layer {
@@ -477,6 +510,8 @@ impl<'a> NemoDFlash<'a> {
             let wk = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.attn_k.weight"))?;
             let wv = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.attn_v.weight"))?;
             let wo = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.attn_output.weight"))?;
+            ensure!((wq.rows, wq.cols, wo.rows, wo.cols) == (n_head * head_dim, n_embd, n_embd, n_head * head_dim)
+                && [wk, wv].iter().all(|w| (w.rows, w.cols) == (kv_dim, n_embd)), "bad draft projection shape at {il}");
             let gate = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.ffn_gate.weight"))?;
             let up = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.ffn_up.weight"))?;
             let down = load_dev_draft_q4(g, &mut d, &format!("dflash.blk.{il}.ffn_down.weight"))?;
@@ -562,7 +597,8 @@ impl<'a> NemoDFlash<'a> {
             x, h, h2, q, k, v, att, tmp, ge, ue, conv_dyn, th, logits, h_proj, h_proj_host, tq, f16a, f16b, head_ids, head_short: Vec::new(),
             head_cache: None, head_cached: Vec::new(), max_commit,
             no_selector: std::env::var_os("STRATA_DFLASH_NO_SELECTOR").is_some(),
-            qdq: std::env::var_os("STRATA_DFLASH_NO_FP8_QDQ").is_none(),
+            causal, vocab_limit: usize::MAX,
+            qdq: !causal && std::env::var_os("STRATA_DFLASH_NO_FP8_QDQ").is_none(),
             f16_kv,
             x_scratch: vec![0f32; max_b * n_embd],
             mask_scratch: vec![0f32; n_embd],
@@ -576,6 +612,14 @@ impl<'a> NemoDFlash<'a> {
                 _ => None,
             },
         })
+    }
+
+    /// Size the draft vocabulary from recent IDs, subject to the configured head limit.
+    pub fn plan_vocab(&mut self, tokens: &[u32], anchor: u32) {
+        self.vocab_limit = if std::env::var("STRATA_DFLASH_AUTO_VOCAB").as_deref() == Ok("1") {
+            let max_id = tokens.iter().rev().take(63).copied().fold(anchor, u32::max);
+            (max_id as usize + 1).max(32768).next_power_of_two()
+        } else { usize::MAX };
     }
 
     pub fn set_head_shortlist(&mut self, ids: &[u32]) {
@@ -816,7 +860,7 @@ impl<'a> NemoDFlash<'a> {
         b.put(&self.x_scratch[..x_len], &self.x, 0)?;
 
         let head_rows = std::env::var("STRATA_DFLASH_HEAD_ROWS").ok()
-            .and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=out_w.rows).contains(n)).unwrap_or(out_w.rows.min(131072));
+            .and_then(|v| v.parse::<usize>().ok()).filter(|n| (1..=out_w.rows).contains(n)).unwrap_or(out_w.rows.min(131072)).min(self.vocab_limit);
         let use_sel = self.selector.as_ref().filter(|_| !self.no_selector);
         let short_ok = use_sel.is_some() && k_eff == 1 && smp.temp > 0.0 && !self.head_short.is_empty()
             && std::env::var_os("STRATA_DFLASH_NO_SHORTLIST").is_none();
@@ -854,7 +898,7 @@ impl<'a> NemoDFlash<'a> {
                 let att16 = if self.f16_kv {
                     b.dflash_attn_sv_ex(
                         self.q.addr(), dl.kc.addr() + offset, dl.vc.addr() + offset, self.att.addr(), self.f16a.addr(),
-                        nh, nkv, hd, history, pad_b, self.swa_window, dl.swa, scale, true,
+                        nh, nkv, hd, history, pad_b, self.swa_window, dl.swa, scale, true, self.causal,
                     )?
                 } else {
                     b.dflash_attn_f16(
@@ -862,6 +906,7 @@ impl<'a> NemoDFlash<'a> {
                         nh, nkv, hd, history, pad_b, self.swa_window, dl.swa, scale,
                     )?
                 };
+                ensure!(!self.causal || att16, "causal draft attention unavailable");
                 Self::proj_use(d, &dl.wo, self.att.addr(), if att16 { self.f16a.addr() } else { 0 }, self.tmp.addr(), pad_b)?;
                 if let Some(cv) = &dl.attn_conv {
                     b.dflash2_conv_add(self.tmp.addr(), self.conv_dyn.addr(), cv.base.addr(), self.x.addr(), self.x.addr(), ne, self.conv_gs, self.conv_k, pad_b)?;

@@ -67,6 +67,66 @@ impl DfScorer {
     }
 }
 
+/// Splash VerifyBudget priors and rolling window, for one request's chain.
+/// Positions past seven share the last estimate. Each observation touches
+/// just the common slope and its own position, so we can eliminate the
+/// diagonal intercept block and solve a scalar equation for the slope.
+#[derive(Clone)]
+struct Calibration {
+    slope: f64,
+    bias: [f64; 7],
+    labels: std::collections::VecDeque<(usize, f64, f64)>,
+    cycles: usize,
+}
+
+impl Calibration {
+    const PRIOR: [f64; 7] = [0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45];
+
+    fn new() -> Self {
+        Self { slope: 0.7, bias: Self::PRIOR, labels: Default::default(), cycles: 0 }
+    }
+
+    fn feature(p: f32) -> f64 {
+        let q = (p as f64).clamp(1e-6, 1.0 - 1e-6);
+        (q / (1.0 - q)).ln()
+    }
+
+    fn predict(&self, i: usize, x: f64) -> f64 {
+        1.0 / (1.0 + (-self.slope * x - self.bias[i.min(6)]).exp())
+    }
+
+    fn fit(&mut self) {
+        for _ in 0..16 {
+            let mut g = 50.0 * (0.7 - self.slope);
+            let mut h = 50.0;
+            let mut grad = std::array::from_fn::<_, 7, _>(|i| 4.0 * (Self::PRIOR[i] - self.bias[i]));
+            let mut diag = [4.0; 7];
+            let mut cross = [0.0; 7];
+            for &(i, x, y) in &self.labels {
+                let p = self.predict(i, x);
+                let w = p * (1.0 - p);
+                g += x * (y - p);
+                h += w * x * x;
+                grad[i] += y - p;
+                diag[i] += w;
+                cross[i] += w * x;
+            }
+            for i in 0..7 {
+                g -= cross[i] * grad[i] / diag[i];
+                h -= cross[i] * cross[i] / diag[i];
+            }
+            let ds = g / h;
+            let db: [f64; 7] = std::array::from_fn(|i| (grad[i] - cross[i] * ds) / diag[i]);
+            // Bound the change in any logit, including near-certain drafts.
+            let step = 14.0 * ds.abs() + db.iter().map(|x| x.abs()).fold(0.0, f64::max);
+            let damping = 1.0 / step.max(1.0);
+            self.slope += damping * ds;
+            for (b, d) in self.bias.iter_mut().zip(db) { *b += damping * d; }
+            if step < 1e-6 { break; }
+        }
+    }
+}
+
 /// Renewal-reward Dinkelbach controller for verify depth.
 #[derive(Clone)]
 pub struct DepthModel {
@@ -77,6 +137,7 @@ pub struct DepthModel {
     ctx_ms_per_tok: f32,
     /// Confidence calibration exponent applied to slot proposal probabilities.
     sharp: f32,
+    calibration: Option<Calibration>,
     /// Per-row verify latency EMA; 0 means unsampled.
     verify_ema: [f32; 17],
     /// Running committed-token rate (tokens per ms).
@@ -111,6 +172,7 @@ impl DepthModel {
             ctx_ms_per_tok: std::env::var("STRATA_DFLASH_CTRL_CTX_MS")
                 .ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v >= 0.0).unwrap_or(0.0),
             sharp: f("STRATA_DFLASH_CTRL_SHARP", 1.40),
+            calibration: (std::env::var("STRATA_DFLASH_CALIBRATE").as_deref() == Ok("1")).then(Calibration::new),
             verify_ema: [0.0; 17],
             rate: 1.0 / 35.0,
             rounds: 0,
@@ -242,6 +304,25 @@ impl DepthModel {
         }
     }
 
+    fn acceptance(&self, i: usize, p: f32) -> f32 {
+        match &self.calibration {
+            Some(model) => model.predict(i, Calibration::feature(p)) as f32,
+            None => p.clamp(1e-6, 1.0).powf(self.sharp),
+        }
+    }
+
+    pub fn observe_chain(&mut self, probs: &[f32], matched: usize) {
+        let Some(model) = &mut self.calibration else { return };
+        // Rows after a rejection have the wrong prefix and supply no label.
+        for (i, &p) in probs.iter().take(matched + 1).enumerate() {
+            if !(0.0..=1.0).contains(&p) { continue; }
+            if model.labels.len() == 4096 { model.labels.pop_front(); }
+            model.labels.push_back((i.min(6), Calibration::feature(p), u8::from(i < matched) as f64));
+        }
+        model.cycles += 1;
+        if model.cycles % 64 == 0 { model.fit(); }
+    }
+
     /// Pick the number of draft tokens to keep for verification (`1..=probs.len()`).
     pub fn choose_depth(&self, probs: &[f32], draft_ms: f32, ctx_len: usize, overhead_ms: f32) -> usize {
         let max_k = probs.len();
@@ -250,8 +331,8 @@ impl DepthModel {
         let expected = |k: usize| -> f32 {
             let mut exp = 1.0f32;
             let mut cum = 1.0f32;
-            for p in probs.iter().take(k) {
-                cum *= p.clamp(1e-6, 1.0).powf(self.sharp);
+            for (i, &p) in probs.iter().take(k).enumerate() {
+                cum *= self.acceptance(i, p);
                 exp += cum;
             }
             exp
@@ -304,6 +385,30 @@ impl DepthModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_stops_at_first_rejection() {
+        let mut m = DepthModel::from_env();
+        m.calibration = Some(Calibration::new());
+        let before = m.acceptance(0, 0.5);
+        for _ in 0..64 { m.observe_chain(&[0.5; 3], 1); }
+        assert!(m.acceptance(0, 0.5) > before);
+        assert!(m.acceptance(1, 0.5) < before);
+        let model = m.calibration.unwrap();
+        assert_eq!(model.labels.len(), 128);
+        assert_eq!(model.bias[2], Calibration::PRIOR[2]);
+    }
+
+    #[test]
+    fn calibration_learns_confidence_across_slots() {
+        let mut m = DepthModel::from_env();
+        m.calibration = Some(Calibration::new());
+        for _ in 0..32 {
+            m.observe_chain(&[0.95], 1);
+            m.observe_chain(&[0.05], 0);
+        }
+        assert!(m.calibration.unwrap().slope > 0.7);
+    }
 
     #[test]
     fn context_cost_is_counted_once() {

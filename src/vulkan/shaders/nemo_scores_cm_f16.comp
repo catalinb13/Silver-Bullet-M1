@@ -1,0 +1,59 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+// 16 queries x 4 index heads x 64 keys. Both matrix inputs are half,
+// accumulation and the weighted ReLU reduction are float.
+layout(local_size_x = 512) in;
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer K2 { uvec2 v[]; };
+layout(push_constant) uniform P { V4 q; F32 w; K2 k; U32 scores; uint nt; uint nk; float scale; } p;
+#define ACC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+shared uint qs[64*36], ks[64*36];
+shared float dots[16*128];
+void main() {
+    uint tid = gl_LocalInvocationID.x, warp = WARP, lane = LANE;
+    uint t0 = gl_WorkGroupID.y * 16, j0 = gl_WorkGroupID.x * 64;
+    uint m = (warp/4)*16, n = (warp%4)*16;
+    ACC acc[2][2];
+    [[unroll]] for (uint i=0;i<2;i++)
+        [[unroll]] for (uint j=0;j<2;j++) acc[i][j] = ACC(0.0);
+    for (uint part=0;part<2;part++) {
+        barrier();
+        [[unroll]] for (uint r=tid/16;r<64;r+=32) {
+            uint src = part*16 + tid%16, dst = r*36 + (tid%16)*2;
+            vec4 q = p.q.v[min(t0*4+r,p.nt*4-1)*32+src];
+            uvec2 k = p.k.v[min(j0+r,p.nk-1)*32+src];
+            qs[dst] = packHalf2x16(q.xy); qs[dst+1] = packHalf2x16(q.zw);
+            ks[dst] = k.x; ks[dst+1] = k.y;
+        }
+        barrier();
+        [[unroll]] for (uint d=0;d<32;d+=4) {
+            MA a[2]; MB b[2];
+            [[unroll]] for (uint i=0;i<2;i++) {
+                coopMatLoad(a[i], qs, (m+i*8)*36+d, 36, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b[i], ks, (n+i*8)*36+d, 36, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i=0;i<2;i++)
+                [[unroll]] for (uint j=0;j<2;j++) acc[i][j] = coopMatMulAdd(a[i],b[j],acc[i][j]);
+        }
+    }
+    [[unroll]] for (uint i=0;i<2;i++) {
+        subgroupMemoryBarrierShared(); subgroupBarrier();
+        [[unroll]] for (uint j=0;j<2;j++)
+            coopMatStore(acc[i][j], dots, warp*128+j*8, 16, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared(); subgroupBarrier();
+        uint t = t0 + m/4 + 2*i + lane/16, key = j0 + n + lane%16;
+        if (t<p.nt && key<=p.nk-p.nt+t) {
+            float sum = 0;
+            [[unroll]] for (uint h=0;h<4;h++)
+                sum += max(0.0,dots[warp*128+(lane/16)*64+h*16+lane%16])*p.w.v[t*4+h]*p.scale;
+            uint u = floatBitsToUint(sum);
+            p.scores.v[t*p.nk+key] = u ^ (u >> 31 != 0 ? 0xffffffffu : 0x80000000u);
+        }
+    }
+}

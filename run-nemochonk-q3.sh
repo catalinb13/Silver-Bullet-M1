@@ -16,16 +16,15 @@ export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
 # Serving startup should not wait on a GitHub update check; set STRATA_NO_UPDATE_CHECK=0 to opt in.
 export STRATA_NO_UPDATE_CHECK="${STRATA_NO_UPDATE_CHECK:-1}"
-# M1 Max Q3 default (`m1-prose`): 26 MXFP4-first resident layers, zero pinned expert pages,
-# stage=256 MiB/slot, DFlash2 q4/B4 (HR=131072, H=4096), adaptive suffix cap 15.
+# m1-verify caps preload at 25 layers. Mapping remaining experts depends
+# on live admission. Set STRATA_NEMO_ZERO_COPY_MB=0 for reclaimable staging.
 # Engine defaults on Apple Borealis AGX (v1.8.12): lossless MXFP4 2-bit E8M0 packing
 # (STRATA_VK_MXFP4_E2=0 disables), EXCLUSIVE buffers (STRATA_VK_TQ=1 re-enables transfer queue),
 # nt==1 split-KV GQA-16 attention (STRATA_VK_NEMO_ATTEND_SPLIT=0 disables), lock-free min_p pack
 # (STRATA_VK_OLD_MINP=1 disables), and GuidedForced literal drafting (STRATA_NEMO_GUIDED_FORCED=0 disables).
-# Set STRATA_NEMO_ZERO_COPY_MB=15360 with STRATA_NEMO_PRELOAD_LAYERS=28 for max-speed 28/28 (`m1-adaptive`).
-export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-26}"
+export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-25}"
 export STRATA_NEMO_ADAPTIVE_MAP="${STRATA_NEMO_ADAPTIVE_MAP:-1}"
-export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-0}"
+export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-15360}"
 export STRATA_NEMO_HOT_MB="${STRATA_NEMO_HOT_MB:-0}"
 # The one-time preload decompression can briefly raise PSI or swap a page out;
 # keep all MoE layers resident instead of stranding layers on CPU/staging.
@@ -59,24 +58,29 @@ done
 if [[ $ctx =~ ^[1-9][0-9]*$ ]] && (( ctx <= 32768 )); then
     export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.90}"
 else
-    export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.82}"
+    export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.86}"
 fi
 # Default sampling comes from the GGUF (temp=1, top_p=1, min_p=0.005); pass --temp 0 for greedy.
-# Tuned verified DFlash2 + adaptive suffix setup: Q4_0 draft + non-causal attention + block 4
-# (controller grows depth after a full-accept streak) + 131,072-row draft head + 4096-token KV
-# window + mask-RMS repair + adaptive plain fallback, plus context suffix drafting whose depth is
-# chosen by the Dinkelbach controller/probe (max 15, direct GPU MoE verify for rows 5..16).
-#   Greedy code/list repeat prompts: wide suffix raises throughput ~15-20% over suffix cap 3;
-#   ordinary prompts neutral/within noise; false suffix matches are truncated by the probe/controller.
-# Overrides:
-#   STRATA_DFLASH=0 disables the DFlash2 drafter (and the default suffix attachment).
-#   --spec-type none, STRATA_NEMO_SUFFIX=0, or --spec-draft-n-max N override suffix drafting
-#   (STRATA_NEMO_SUFFIX_MAX=N sets the auto-attached cap; default 15).
-#   STRATA_DFLASH_CONTROLLER=0 disables adaptive depth and suffix truncation (fixed width/block).
+# Fixed-width DFlash2 verifies the anchor plus one draft. Explicit suffix
+# options still enable suffix drafting. The launcher selects legacy behavior
+# for profiles such as m1-prose.
+suffix_default=1
+if [[ ${NEMO_VERIFY_TUNING:-1} == 1 ]]; then
+    suffix_default=0
+    if [[ -n ${STRATA_NEMO_SUFFIX_MAX:-} ]]; then suffix_default=1; fi
+fi
 #   STRATA_DFLASH_Q6=1 (or Q5=1) for higher-precision draft weights, or STRATA_DFLASH_Q4=0 for raw Q8_0.
 #   STRATA_DFLASH_Q_MODE=softmax STRATA_DFLASH_Q_SCALE=1.5 for the opt-in sampled proposal calibration.
 #   STRATA_VK_PRIORITY=medium|low to override the auto-enabled high priority (requires cap_sys_nice+ep).
 if [[ ${1:-} == generate || ${1:-} == serve ]]; then
+    if [[ ${NEMO_VERIFY_TUNING:-1} == 1 ]]; then
+        export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-2}"
+        export STRATA_DFLASH_CONTROLLER="${STRATA_DFLASH_CONTROLLER:-0}"
+        export STRATA_DFLASH_ADAPT="${STRATA_DFLASH_ADAPT:-0}"
+        export STRATA_DFLASH_AUTO_VOCAB="${STRATA_DFLASH_AUTO_VOCAB:-1}"
+        export STRATA_DFLASH_SCORER="${STRATA_DFLASH_SCORER-}"
+        export STRATA_VK_NEMO_INDEX_CM="${STRATA_VK_NEMO_INDEX_CM:-1}"
+    fi
     export STRATA_NEMO_FUSE_VERIFY="${STRATA_NEMO_FUSE_VERIFY:-1}"
     # A .safetensors DFlash2 checkpoint is converted natively on first use. Keep Q8_0 as the
     # on-disk conversion (the in-memory Q4/Q5/Q6 repack is controlled by STRATA_DFLASH_Q4/Q5/Q6).
@@ -103,9 +107,6 @@ if [[ ${1:-} == generate || ${1:-} == serve ]]; then
     export STRATA_DFLASH_HISTORY="${STRATA_DFLASH_HISTORY:-4096}"
     export STRATA_DFLASH_Q_MODE="${STRATA_DFLASH_Q_MODE:-minp}"
     export STRATA_DFLASH_Q_SCALE="${STRATA_DFLASH_Q_SCALE:-1.0}"
-    # Adaptive speculative depth (Dinkelbach controller + suffix depth pricing) is on by default for
-    # NemoChonk Q3. Wide verify blocks (rows 5..16) use the direct GPU MoE path, which is faster
-    # than grouped verify on this model.
     export STRATA_DFLASH_CONTROLLER="${STRATA_DFLASH_CONTROLLER:-1}"
     export STRATA_NEMO_DIRECT_WIDE="${STRATA_NEMO_DIRECT_WIDE:-1}"
     export STRATA_NEMO_SUFFIX_MAX="${STRATA_NEMO_SUFFIX_MAX:-15}"
@@ -123,8 +124,13 @@ if [[ ${1:-} == generate || ${1:-} == serve ]]; then
     export STRATA_DFLASH_MASK_RMS="${STRATA_DFLASH_MASK_RMS:-0.00003}"
 fi
 # In generate/serve mode, auto-attach DFlash2 unless the caller passed a draft/MTP model
-# or set STRATA_DFLASH=0; also auto-attach adaptive suffix (cap 15) when no --spec-type was given.
-DRAFT_MODEL="${NEMO_DRAFT_MODEL:-$MODELS_DIR/dflash2-nemochonk}"
+# or set STRATA_DFLASH=0. The regular fetch-models.sh installation remains usable.
+DRAFT_MODEL="$MODELS_DIR/dflash2-nemochonk"
+tlwu="$MODELS_DIR/dflash2-tlwu/model-dflash-q8_0.gguf"
+if [[ ${NEMO_VERIFY_TUNING:-1} == 1 && -f $tlwu && -r $tlwu ]]; then
+    DRAFT_MODEL="$tlwu"
+fi
+DRAFT_MODEL="${NEMO_DRAFT_MODEL:-$DRAFT_MODEL}"
 extra_args=()
 has_draft=0
 has_mtp=0
@@ -135,7 +141,7 @@ for a in "$@"; do
         --draft-model|--draft-model=*) has_draft=1;;
         --mtp|--mtp=*|--mtp-model|--mtp-model=*) has_mtp=1;;
         --spec-type|--spec-type=*) has_spec=1;;
-        --spec-draft-n-max|--spec-draft-n-max=*) has_spec_max=1;;
+        --spec-draft-n-max|--spec-draft-n-max=*) has_spec_max=1; suffix_default=1;;
     esac
 done
 if [[ ${1:-} == generate || ${1:-} == serve ]] && [[ ${STRATA_DFLASH:-1} != 0 ]]; then
@@ -151,7 +157,7 @@ if [[ ${1:-} == generate || ${1:-} == serve ]] && [[ ${STRATA_DFLASH:-1} != 0 ]]
         extra_args+=(--draft-model "$DRAFT_MODEL")
         has_draft=1
     fi
-    if (( has_draft )) && [[ ${STRATA_NEMO_SUFFIX:-1} != 0 ]] && (( ! has_spec )); then
+    if (( has_draft )) && [[ ${STRATA_NEMO_SUFFIX:-$suffix_default} != 0 ]] && (( ! has_spec )); then
         extra_args+=(--spec-type suffix)
         if (( ! has_spec_max )); then
             extra_args+=(--spec-draft-n-max "${STRATA_NEMO_SUFFIX_MAX:-15}")

@@ -119,7 +119,9 @@ class Launcher(unittest.TestCase):
 
         with patch.dict(os.environ, {}, clear=True):
             cfg = preview("m1-prose")
-            self.assertEqual(cfg, self.ns["load_cfg"]())
+            self.assertEqual(preview("m1-verify"), self.ns["load_cfg"]())
+            self.assertTrue(cfg["suffix"] and cfg["dflash_adapt"])
+            self.assertFalse(cfg["verify_tuning"])
             self.assertEqual((cfg["preload_layers"], cfg["zero_copy_mb"]), (26, 0))
             self.assertTrue(cfg["adaptive_map"])
             self.assertEqual((cfg["ctx"], cfg["chunk"]), (180000, 2048))
@@ -232,11 +234,10 @@ class Launcher(unittest.TestCase):
                 ["bash", "-c", 'taskset() { shift 2; "$@"; }; export -f taskset; exec "$@"',
                  "wrapper", str(self.ns["RUN_SCRIPT"]), *args], env=env, text=True).split()
 
-    def test_script_defaults_generate_and_serve_to_dflash_suffix(self):
+    def test_script_defaults_generate_and_serve_to_fixed_dflash(self):
         for sub in ("serve", "generate"):
             self.assertEqual(self.run_script([sub, "--model", "custom.gguf"]),
-                    [sub, "--draft-model", "/dev/null", "--spec-type", "suffix",
-                     "--spec-draft-n-max", "15", "--model", "custom.gguf"])
+                    [sub, "--draft-model", "/dev/null", "--model", "custom.gguf"])
 
     def test_script_uses_portable_draft_dir_and_q8_conversion(self):
         with tempfile.TemporaryDirectory() as models:
@@ -253,6 +254,15 @@ class Launcher(unittest.TestCase):
             i = got.index("--draft-model")
             self.assertEqual(got[i + 1], str(draft_dir))
             self.assertIn("Q8=1", got)
+            tlwu = draft_dir.parent / "dflash2-tlwu/model-dflash-q8_0.gguf"
+            tlwu.parent.mkdir()
+            tlwu.touch()
+            with patch.dict(os.environ, STRATA_MODELS_DIR=models, NEMO_DRAFT_MODEL=""):
+                env = self.ns["build_env"](self.ns["DEFAULT_CFG"])
+                self.assertEqual(env["NEMO_DRAFT_MODEL"], str(tlwu))
+                self.assertIn(str(tlwu), self.run_script(["serve"], {"NEMO_DRAFT_MODEL": ""}))
+                self.assertIn(str(draft_dir), self.run_script(["serve"], {"NEMO_DRAFT_MODEL": "", "NEMO_VERIFY_TUNING": "0"}))
+                self.assertIn("/dev/null", self.run_script(["serve"]))
 
     def test_script_suffix_overrides_and_disable(self):
         self.assertEqual(self.run_script(["serve", "--model", "custom.gguf"], {"STRATA_NEMO_SUFFIX": "0"}),
@@ -269,7 +279,7 @@ class Launcher(unittest.TestCase):
         probe = self.ns["STATE_DIR"] / "probe-bin"
         probe.write_text("#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$STRATA_NEMO_PRELOAD_LAYERS\" \"$STRATA_NEMO_ZERO_COPY_MB\" \"$STRATA_NEMO_HOT_MB\"\n")
         probe.chmod(0o755)
-        self.assertEqual(self.run_script(["serve"], {"NEMO_BIN": str(probe)}), ["26", "0", "0"])
+        self.assertEqual(self.run_script(["serve"], {"NEMO_BIN": str(probe)}), ["25", "15360", "0"])
         overrides = {"NEMO_BIN": str(probe), "STRATA_NEMO_PRELOAD_LAYERS": "999",
                      "STRATA_NEMO_ZERO_COPY_MB": "999999", "STRATA_NEMO_HOT_MB": "512"}
         self.assertEqual(self.run_script(["serve"], overrides), ["999", "999999", "512"])
@@ -288,9 +298,9 @@ class Launcher(unittest.TestCase):
         env = {"NEMO_BIN": str(probe), "NEMO_SWAP_POLICY": "inherit"}
         with patch.dict(os.environ, {"HOME": str(self.ns["STATE_DIR"]), "PATH": os.environ["PATH"], "NEMO_CAP_WRAPPER": "/nonexistent"}, clear=True):
             self.assertEqual(self.run_script(["serve"], env),
-                             ["0.82", "4", "256", "0", str(self.ns["ROOT"] / "tools/df_scorer.json")])
+                             ["0.86", "2", "256", "0"])
             self.assertEqual(self.run_script(["serve"], dict(env, NEMO_PROSE_TUNING="0", STRATA_DFLASH_BLOCK="8")),
-                             ["0.82", "8"])
+                             ["0.86", "8"])
 
     def test_restart_requires_shutdown(self):
         self.ns.update(BIN_PATH=Path("/bin/true"), read_pid=lambda: 123, stop_server=lambda **kw: (False, "occupied"),
@@ -304,19 +314,23 @@ class Launcher(unittest.TestCase):
     def test_optimal_defaults_forwarded(self):
         env = self.ns["build_env"](self.ns["DEFAULT_CFG"])
         want = {
-            "STRATA_DS_GPU_FRACTION": "0.82",
-            "STRATA_DFLASH_BLOCK": "4",
+            "STRATA_DS_GPU_FRACTION": "0.86",
+            "STRATA_DFLASH_BLOCK": "2",
+            "STRATA_DFLASH_CONTROLLER": "0",
+            "STRATA_DFLASH_AUTO_VOCAB": "1",
+            "STRATA_DFLASH_SCORER": "",
+            "STRATA_VK_NEMO_INDEX_CM": "1",
             "STRATA_DFLASH_HEAD_ROWS": "131072",
             "STRATA_DFLASH_HISTORY": "4096",
-            "STRATA_DFLASH_ADAPT": "1",
+            "STRATA_DFLASH_ADAPT": "0",
             "STRATA_DFLASH_MASK_RMS": "3e-05",
             "STRATA_DFLASH_Q_MODE": "minp",
             "STRATA_DFLASH_Q_SCALE": "1.0",
             "STRATA_DFLASH_Q4": "1",
             "STRATA_NEMO_FUSE_VERIFY": "1",
-            "STRATA_NEMO_PRELOAD_LAYERS": "26",
+            "STRATA_NEMO_PRELOAD_LAYERS": "25",
             "STRATA_NEMO_ADAPTIVE_MAP": "1",
-            "STRATA_NEMO_ZERO_COPY_MB": "0",
+            "STRATA_NEMO_ZERO_COPY_MB": "15360",
             "STRATA_NEMO_HOT_MB": "0",
             "STRATA_NEMO_READ_LINES": "256",
             "STRATA_NEMO_CACHE_SLOTS": "4",
@@ -333,9 +347,9 @@ class Launcher(unittest.TestCase):
         off = self.ns["build_env"](dict(self.ns["DEFAULT_CFG"], dflash_adapt=False))
         self.assertEqual(off["STRATA_DFLASH_ADAPT"], "0")
         cmd = self.ns["build_cmd"](self.ns["DEFAULT_CFG"])
-        self.assertEqual(cmd[cmd.index("--spec-type") + 1], "suffix")
-        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "15")
-        custom = self.ns["build_cmd"](dict(self.ns["DEFAULT_CFG"], suffix_draft_max=1))
+        self.assertEqual(cmd[cmd.index("--spec-type") + 1], "none")
+        self.assertNotIn("--spec-draft-n-max", cmd)
+        custom = self.ns["build_cmd"](dict(self.ns["DEFAULT_CFG"], suffix=True, suffix_draft_max=1))
         self.assertEqual(custom[custom.index("--spec-draft-n-max") + 1], "1")
         disabled = self.ns["build_cmd"](dict(self.ns["DEFAULT_CFG"], suffix=False))
         self.assertEqual(disabled[disabled.index("--spec-type") + 1], "none")

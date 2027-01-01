@@ -1,0 +1,129 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_shader_subgroup_ballot : require
+// Long rows on Apple GPUs. Each 32-lane subgroup owns a contiguous range
+// during compaction. The two counts preserve ascending IDs and earliest ties.
+#define WG 1024
+#define BANKS 6
+layout(local_size_x = WG) in;
+#include "common.glsl"
+layout(push_constant) uniform P { U32 scores; U32 ids; uint nt; uint nk; } p;
+shared uint hist[BANKS*256], threshold, rank;
+shared uvec2 counts[32];
+// A sampled radix bound only controls work. Revert to full radix when
+// the sampled cutoff misses the rank or would exhaust shared memory.
+const uint CAP = 3072;
+shared uvec2 shortlist[CAP];
+shared uint passed;
+void radix(uint t, uint i, uint warp, uint lane, uint countKeys, uint stride,
+           uint wanted, int bottom, bool compact) {
+    if (i == 0) { threshold = 0; rank = wanted; }
+    uint mask = 0;
+    for (int shift = 24; shift >= bottom; shift -= 8) {
+        for (uint j = i; j < BANKS*256; j += WG) hist[j] = 0;
+        barrier();
+        for (uint j = i; j < countKeys; j += WG) {
+            uint v = compact ? shortlist[j].x : p.scores.v[t*p.nk+j*stride];
+            if ((v & mask) == threshold)
+                atomicAdd(hist[(warp % BANKS)*256 + ((v >> shift) & 255)], 1u);
+        }
+        barrier();
+        if (i < 256) {
+            uint count = 0;
+            [[unroll]] for (uint j = 0; j < BANKS; ++j) count += hist[j*256+i];
+            hist[i] = count;
+        }
+        barrier();
+        // A lane owns eight consecutive bins in descending order.
+        // Only the lane containing the rank updates the shared prefix.
+        if (warp == 0) {
+            uint total = 0, high = 255 - 8*lane;
+            [[unroll]] for (uint b = 0; b < 8; ++b) total += hist[high-b];
+            uint before = subgroupExclusiveAdd(total);
+            uint r = subgroupShuffle(rank, 0) - before;
+            if (r > 0 && r <= total) {
+                for (uint b = 0; b < 8; ++b) {
+                    uint count = hist[high-b];
+                    if (r <= count) {
+                        threshold |= (high-b) << shift;
+                        rank = r;
+                        break;
+                    }
+                    r -= count;
+                }
+            }
+        }
+        mask |= 255u << shift;
+        barrier();
+    }
+}
+void main() {
+    uint t = gl_WorkGroupID.x, i = gl_LocalInvocationID.x, n = p.nk-p.nt+t+1;
+    uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    if (n <= 2048) {
+        for (uint j = i; j < n; j += WG) p.ids.v[t*2048+j] = j;
+        return;
+    }
+    radix(t,i,warp,lane,(n+15)/16,16,154,16,false);
+    uint bound = threshold;
+    uint lo = n*warp/32, hi = n*(warp+1)/32;
+    uint hit = 0;
+    for (uint j=lo+lane;j<hi;j+=32)
+        hit += uint(p.scores.v[t*p.nk+j] >= bound);
+    hit = subgroupAdd(hit);
+    if (lane==0) counts[warp].x = hit;
+    barrier();
+    if (warp==0) {
+        uint own = counts[lane].x;
+        uint before = subgroupExclusiveAdd(own);
+        counts[lane].x = before;
+        if (lane==31) passed = before+own;
+    }
+    barrier();
+    bool compact = passed >= 2048 && passed <= CAP;
+    if (compact) {
+        uint base = counts[warp].x;
+        for (uint j=lo;j<hi;j+=32) {
+            uint at = j+lane;
+            uint v = at<hi ? p.scores.v[t*p.nk+at] : 0;
+            uint keep = uint(at<hi && v>=bound);
+            uint mask = subgroupBallot(keep != 0).x;
+            uint before = bitCount(mask & gl_SubgroupLtMask.x);
+            if (keep!=0) shortlist[base+before] = uvec2(v,at);
+            base += bitCount(mask);
+        }
+        n = passed;
+    }
+    barrier();
+    radix(t,i,warp,lane,n,1,2048,0,compact);
+    // Count winners and ties in coalesced tiles. Only one subgroup scans
+    // the range totals, then all subgroups scatter their winners in parallel.
+    uint start = n*warp/(WG/32), end = n*(warp+1)/(WG/32);
+    uvec2 c = uvec2(0);
+    for (uint j = start+lane; j < end; j += 32) {
+        uint v = compact ? shortlist[j].x : p.scores.v[t*p.nk+j];
+        c += uvec2(v > threshold, v == threshold);
+    }
+    c = subgroupAdd(c);
+    if (lane == 0) counts[warp] = c;
+    barrier();
+    if (warp == 0) {
+        uvec2 own = counts[lane];
+        uvec2 before = subgroupExclusiveAdd(own);
+        counts[lane] = uvec2(before.x + min(before.y,rank), rank - min(before.y,rank));
+    }
+    barrier();
+    uvec2 state = counts[warp];
+    for (uint base = start; base < end; base += 32) {
+        uint j = base + lane;
+        uint v = j < end ? (compact ? shortlist[j].x : p.scores.v[t*p.nk+j]) : 0;
+        uvec2 flags = uvec2(j < end && v > threshold, j < end && v == threshold);
+        uvec2 masks = uvec2(subgroupBallot(flags.x != 0).x, subgroupBallot(flags.y != 0).x);
+        uvec2 prev = uvec2(bitCount(masks & gl_SubgroupLtMask.xx));
+        if (flags.x != 0 || (flags.y != 0 && prev.y < state.y))
+            p.ids.v[t*2048 + state.x + prev.x + min(prev.y,state.y)] = compact ? shortlist[j].y : j;
+        uvec2 total = uvec2(bitCount(masks));
+        uint take = min(total.y,state.y);
+        state += uvec2(total.x + take, -take);
+    }
+}

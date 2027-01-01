@@ -3,18 +3,22 @@
 #extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 128) in;
 #include "common.glsl"
-// NemoChonk recurrent layer, a chunk of nt tokens, step 2: per token the decay, the 3 Householder updates of the
-// delta-net state, the read and the output gate, as nemo_gdp does for one token (the per-head RMS norm is
-// nemo_gdp_norm's). Each workgroup (8 warps, 256 invocations) owns 32 value rows of one head (grid [h, ceil(dv/32), 1]
-// -> 48 WGs for h=24, dv=64, filling all 32 M1 Max cores). Preloads TILE_T=4 tokens of q/k/v/alpha/beta into shared
-// memory with coalesced loads so there is only 1 barrier per 4 tokens and zero q/k register arrays (low GPRs).
+// Each group scans 16 value rows of one head, with eight lanes per row.
+// VERIFY2 handles exactly the anchor and one draft. Fixing both loop bounds
+// lets the compiler keep state across the two steps without a tile boundary.
+// Both paths leave per-head RMS normalization to nemo_gdp_norm.
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(push_constant) uniform P { F32 mixed; F32 al; F32 be; F32 gt; F32 dtb; F32 a; V4 state; F32 o;
 #ifdef SNAP_STATE
                                   V4 snap_st;
 #endif
                                   uint h; uint dv; uint nt; uint ch; float scale; float dmin; uint has_min; } p;
-const uint DK = 128u, DK4 = 32u, EPL4 = 4u, TILE_T = 4u, ROWS_WG = 16u;
+const uint DK = 128u, DK4 = 32u, EPL4 = 4u, ROWS_WG = 16u;
+#ifdef VERIFY2
+const uint TILE_T = 2u;
+#else
+const uint TILE_T = 4u;
+#endif
 shared float sq[TILE_T][DK];
 shared float sk0[TILE_T][DK];
 shared float sk1[TILE_T][DK];
@@ -35,8 +39,13 @@ void main() {
     vec4 st[EPL4];
     [[unroll]] for (uint m = 0u; m < EPL4; m++) st[m] = live ? p.state.v[row * DK4 + sub + 8u * m] : vec4(0.0);
 
+#ifdef VERIFY2
+    {
+        const uint t0 = 0u, tlim = 2u;
+#else
     for (uint t0 = 0u; t0 < p.nt; t0 += TILE_T) {
         uint tlim = min(TILE_T, p.nt - t0);
+#endif
         // Coalesced preload of q, k0, k1, k2 for TILE_T tokens (128 threads = 1 token per pass).
         for (uint tt = 0u; tt < tlim; tt++) {
             uint tb = (t0 + tt) * ch + hd * DK + tid;
@@ -118,7 +127,9 @@ void main() {
 #endif
             }
         }
+#ifndef VERIFY2
         if (t0 + TILE_T < p.nt) barrier();
+#endif
     }
     if (live) [[unroll]] for (uint m = 0u; m < EPL4; m++) p.state.v[row * DK4 + sub + 8u * m] = st[m];
 }

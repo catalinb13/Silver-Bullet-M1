@@ -129,8 +129,6 @@ pub struct VerifySnap {
     prev_conv: Vec<Option<crate::backend::Buf>>,
     snap_qkv: Vec<Option<crate::backend::Buf>>,
     snap_st: Vec<Option<crate::backend::Buf>>,
-    /// Pre-block delta-net state per recurrent layer (tree branch rollback to accepted=0).
-    prev_state: Vec<Option<crate::backend::Buf>>,
     cur_buf: crate::backend::Buf,
     logits_buf: crate::backend::Buf,
     taps_dev: crate::backend::Buf,
@@ -2315,18 +2313,16 @@ impl<'a> NemoModel<'a> {
         let mut prev_conv = Vec::with_capacity(cfg.n_layer);
         let mut snap_qkv = Vec::with_capacity(cfg.n_layer);
         let mut snap_st = Vec::with_capacity(cfg.n_layer);
-        let mut prev_state = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             if cfg.recurrent(il) {
                 prev_conv.push(Some(b.alloc(4 * 3 * ch)?));
                 snap_qkv.push(Some(b.alloc(4 * max_nt * ch)?));
-                snap_st.push(Some(b.alloc(4 * max_nt * state_len)?));
-                prev_state.push(Some(b.alloc(4 * state_len)?));
+                // The anchor stays committed and the final state is already live.
+                snap_st.push(Some(b.alloc(4 * max_nt.saturating_sub(1).max(1) * state_len)?));
             } else {
                 prev_conv.push(None);
                 snap_qkv.push(None);
                 snap_st.push(None);
-                prev_state.push(None);
             }
         }
         let cur_buf = b.alloc(4 * max_nt * cfg.n_embd)?;
@@ -2347,7 +2343,7 @@ impl<'a> NemoModel<'a> {
         let tile_pairs = b.alloc(4 * 2 * max_nt * tiles)?;
         let argmax_pairs = b.alloc(4 * 2 * max_nt)?;
         Ok(VerifySnap {
-            graph_tag, cap: max_nt, ch, state_len, prev_conv, snap_qkv, snap_st, prev_state, cur_buf, logits_buf,
+            graph_tag, cap: max_nt, ch, state_len, prev_conv, snap_qkv, snap_st, cur_buf, logits_buf,
             taps_dev, tap_tmp, ones, xs_dev, curs_dev, routed_dev, upd_dev, tile_pairs, argmax_pairs,
             argmax_used: std::sync::atomic::AtomicBool::new(false),
         })
@@ -2399,6 +2395,7 @@ impl<'a> NemoModel<'a> {
             b.put(&vec![1.0f32; n], &ones, 0)?;
             (b.alloc(4 * chunk * n_taps * n)?, b.alloc(4 * chunk * n)?, ones)
         };
+        let mut pace = PrefillPace::enabled();
         let mut done = 0usize;
         let mut out = vec![];
         while done < toks.len() {
@@ -2406,7 +2403,9 @@ impl<'a> NemoModel<'a> {
                 self.hold_experts();
                 return Ok(None);
             }
-            let nt = (toks.len() - done).min(chunk);
+            let width = pace.as_mut().map_or(chunk, |p| p.next(self.toks.len(), chunk));
+            let started = pace.as_ref().map(|_| std::time::Instant::now());
+            let nt = (toks.len() - done).min(width.max(1));
             let last = done + nt == toks.len();
             let p0 = self.toks.len();
             self.toks.extend_from_slice(&toks[done..done + nt]);
@@ -2423,6 +2422,9 @@ impl<'a> NemoModel<'a> {
             {
                 let d = dev::get().unwrap().lock().unwrap();
                 on_taps(&d, taps_dev.addr(), nt)?;
+            }
+            if let (Some(p), Some(t)) = (&mut pace, started) {
+                p.record(nt, chunk, t.elapsed().as_secs_f64());
             }
             done += nt;
             if !last { crate::term::prefilled(nt); }
@@ -2493,9 +2495,11 @@ impl<'a> NemoModel<'a> {
         Ok((p0, snap.argmax_used.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
+    /// Keep a nonempty prefix of the last verified block. The first token
+    /// is already target-confirmed, including after switching tree branches.
     pub fn rollback_verify(&mut self, snap: &VerifySnap, p0: usize, accepted: usize) {
         use crate::deepseek::mat::dev;
-        assert!(p0 + accepted <= self.toks.len());
+        assert!(accepted > 0 && p0 + accepted <= self.toks.len(), "verification must retain the anchor");
         // Both recurrent kernels leave their live buffers at the end of the
         // verified block. Only a rejected suffix requires restoring snapshots.
         if p0 + accepted < self.toks.len() {
@@ -2504,14 +2508,7 @@ impl<'a> NemoModel<'a> {
             let b = &*d.parts[0].be;
             b.batch(&mut || {
                 for il in 0..self.cfg.n_layer {
-                    if accepted == 0 {
-                        if let (Some(g), Some(pc), Some(ps)) = (
-                            self.gdev.get(il).and_then(|x| x.as_ref()),
-                            snap.prev_conv[il].as_ref(), snap.prev_state[il].as_ref(),
-                        ) {
-                            b.nemo_restore_zero(pc, ps, g.conv_buf(), g.state_buf(), snap.ch, snap.state_len)?;
-                        }
-                    } else if let (Some(g), Some(pc), Some(sq), Some(ss)) = (
+                    if let (Some(g), Some(pc), Some(sq), Some(ss)) = (
                         self.gdev.get(il).and_then(|x| x.as_ref()),
                         snap.prev_conv[il].as_ref(), snap.snap_qkv[il].as_ref(), snap.snap_st[il].as_ref(),
                     ) {
@@ -2559,6 +2556,28 @@ impl<'a> NemoModel<'a> {
         d.parts[0].be.get::<f32>(&snap.logits_buf, 0, nt * self.cfg.n_vocab)
     }
 
+    /// Reuse the normalized rows when the fused winner is the banned
+    /// tool-call token. Only the output projection needs a second pass.
+    pub fn read_verify_greedy(&self, snap: &VerifySnap, nt: usize, fused: bool, ban: Option<u32>) -> anyhow::Result<Vec<(u32, f32)>> {
+        if fused {
+            let winners = self.read_verify_argmax(snap, nt)?
+                .ok_or_else(|| anyhow::anyhow!("invalid fused verification result"))?;
+            if !winners.iter().any(|w| Some(w.0) == ban) { return Ok(winners); }
+            let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
+            let part = &d.parts[0];
+            let (_owned, weights) = d.tensors(part, &[&[self.out_w][..]])
+                .ok_or_else(|| anyhow::anyhow!("missing verification head"))?;
+            part.be.gemvn(&weights[0], snap.cur_buf.addr(), self.out_w.cols, snap.logits_buf.addr(), self.out_w.rows, nt)?;
+        }
+        let stride = if ban.is_some() { 2 } else { 1 };
+        let mut top = self.read_verify_logits_topk(snap, nt, stride)?
+            .ok_or_else(|| anyhow::anyhow!("missing verification logits"))?;
+        if let Some(banned) = ban {
+            top = top.chunks_exact(2).map(|pair| if pair[0].0 == banned { pair[1] } else { pair[0] }).collect();
+        }
+        Ok(top)
+    }
+
     /// Read the fused four-row head argmax pairs as `(token, logit)` top-1 rows.
     pub fn read_verify_argmax(&self, snap: &VerifySnap, nt: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         let d = crate::deepseek::mat::dev::get().unwrap().lock().unwrap();
@@ -2592,16 +2611,22 @@ impl<'a> NemoModel<'a> {
             // supporting chunks up to 4096 tokens without overflowing the 72 MiB `sparse_work` buffer.
             chunk = chunk.min(4096);
         }
+        let mut pace = PrefillPace::enabled().filter(|_| !self.dumping());
         let mut done = 0;
         while done < toks.len() {
             if cancelled() {
                 self.hold_experts();
                 return None;
             }
-            let n = (toks.len() - done).min(chunk.max(1));
+            let width = pace.as_mut().map_or(chunk, |p| p.next(self.toks.len(), chunk));
+            let started = pace.as_ref().map(|_| std::time::Instant::now());
+            let n = (toks.len() - done).min(width.max(1));
             let last = done + n == toks.len();
             let out = self.forward(&toks[done..done + n], last);
             self.head_catch_up();
+            if let (Some(p), Some(t)) = (&mut pace, started) {
+                p.record(n, chunk, t.elapsed().as_secs_f64());
+            }
             done += n;
             if last {
                 self.reseed_experts();
@@ -3102,8 +3127,7 @@ impl<'a> NemoModel<'a> {
                         let Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } = &self.layers[il].mixer else { unreachable!() };
                         if let Some(vs) = snap {
                             d.nemo_gdp_chunk_snap_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min,
-                                vs.prev_conv[il].as_ref().unwrap(), vs.snap_qkv[il].as_ref().unwrap(), vs.snap_st[il].as_ref().unwrap(),
-                                vs.prev_state[il].as_ref().unwrap())
+                                vs.prev_conv[il].as_ref().unwrap(), vs.snap_qkv[il].as_ref().unwrap(), vs.snap_st[il].as_ref().unwrap())
                                 .expect("nemochonk: verify recurrent chunk");
                         } else {
                             d.nemo_gdp_chunk_dev(self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, curs_dev.addr(), upd_dev.addr(), nt, h, dk, dv, r, eps, cfg.decay_min)
@@ -4588,9 +4612,64 @@ impl<'a> NemoModel<'a> {
     }
 }
 
+/// Compare full and half chunks within each sparse context band. The configured
+/// maximum still determines workspace admission. Never time a partial tail.
+#[derive(Default)]
+struct PrefillPace {
+    band: Option<usize>,
+    samples: usize,
+    full: f64,
+    half: f64,
+}
+
+impl PrefillPace {
+    fn enabled() -> Option<Self> {
+        (std::env::var("STRATA_NEMO_AUTO_CHUNK").as_deref() == Ok("1")).then(Self::default)
+    }
+
+    fn next(&mut self, pos: usize, cap: usize) -> usize {
+        if pos < super::dev::CTX || !matches!(cap, 2048 | 4096) { return cap; }
+        let band = pos / 32768;
+        if self.band != Some(band) {
+            *self = Self { band: Some(band), ..Self::default() };
+        }
+        // Full, half, half, full brackets the smaller probes to limit drift.
+        match self.samples {
+            1 | 2 => cap / 2,
+            4 if self.half < self.full * 0.95 => cap / 2,
+            _ => cap,
+        }
+    }
+
+    fn record(&mut self, rows: usize, cap: usize, seconds: f64) {
+        if self.band.is_none() || self.samples >= 4 { return; }
+        let expected = if matches!(self.samples, 1 | 2) { cap / 2 } else { cap };
+        if rows != expected { return; }
+        if rows == cap { self.full += seconds / rows as f64; }
+        else { self.half += seconds / rows as f64; }
+        self.samples += 1;
+        if self.samples == 4 {
+            crate::detail!("nemochonk prefill band {}: {} rows {:.1} tok/s, {} rows {:.1} tok/s",
+                self.band.unwrap(), cap, 2.0 / self.full, cap / 2, 2.0 / self.half);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_pace_reprobes_and_respects_cap() {
+        let mut p = PrefillPace::default();
+        for (rows, seconds) in [(2048, 2.0), (1024, 0.8), (1024, 0.8), (2048, 2.0)] {
+            assert_eq!(p.next(150_000, 2048), rows);
+            p.record(rows, 2048, seconds);
+        }
+        assert_eq!(p.next(156_144, 2048), 1024);
+        assert_eq!(p.next(164_000, 2048), 2048);
+        assert_eq!(p.next(164_000, 512), 512);
+    }
 
     #[test]
     fn recurrent_prompt_groups_match_single_rows() {

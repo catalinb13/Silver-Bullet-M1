@@ -34,13 +34,12 @@ void main() {
     uint stride4 = p.nkv * 32u;
     uint base4 = (h / (p.nh / p.nkv)) * 32u;
     uint qa4 = (t * p.nh + h) * 32u;
-    // DFlash2 is non-causal (config.is_causal=false): every query in the
-    // block attends every proposal row. Sliding layers retain the last
-    // (win - 1) context keys and then all block keys, matching the
-    // reference RotatingKVCache (sliding_window - 1) + block concat.
-    uint end = p.start + p.nt;
+    // TensorFold sees the complete proposal. Causal readouts slide with each query.
+    bool causal = (p.swa & 2u) != 0u;
+    uint end = p.start + (causal ? t + 1u : p.nt);
     uint keep = p.win > 0u ? p.win - 1u : 0u;
-    uint first = p.swa != 0u && p.start > keep ? p.start - keep : 0u;
+    uint anchor = p.start + (causal ? t : 0u);
+    uint first = (p.swa & 1u) != 0u && anchor > keep ? anchor - keep : 0u;
 
     V4 qv = V4(uint64_t(p.q));
 #ifdef F16_KV

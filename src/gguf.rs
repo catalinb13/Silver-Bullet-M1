@@ -1063,6 +1063,11 @@ pub fn convert_safetensors_dflash_to_gguf(
     push_u(&mut kvs, &mut nkv, "dflash.mask_token_id", mask_token_id);
     push_u(&mut kvs, &mut nkv, "dflash.embedding_length", n_embd);
     push_u(&mut kvs, &mut nkv, "dflash.feed_forward_length", n_ff);
+    if df_cfg.get("tap_mode").and_then(|v| v.as_str()) == Some("readout") {
+        anyhow::ensure!(cfg.get("is_causal").and_then(|v| v.as_bool()) == Some(true),
+            "DFlash readout checkpoint needs causal attention");
+        push_u(&mut kvs, &mut nkv, "dflash.causal_readout", 1);
+    }
     push_u(&mut kvs, &mut nkv, "dflash.attention.head_count", n_head);
     push_u(&mut kvs, &mut nkv, "dflash.attention.head_count_kv", n_head_kv);
     push_u(&mut kvs, &mut nkv, "dflash.attention.key_length", head_dim);

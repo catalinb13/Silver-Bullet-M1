@@ -4623,12 +4623,12 @@ pub(crate) mod dev {
         /// Same as `nemo_gdp_chunk_dev`, also saving pre-step conv state, raw `qkv`, and per-token delta-net state for rollback.
         #[allow(clippy::too_many_arguments)]
         pub fn nemo_gdp_chunk_snap_dev(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>,
-                                       prev_conv: &Buf, snap_qkv: &Buf, snap_st: &Buf, prev_state: &Buf) -> Option<()> {
-            self.nemo_gdp_chunk_dev_ex(g, ms, o, x, y, nt, h, dk, dv, r, eps, dmin, Some((prev_conv, snap_qkv, snap_st, prev_state)))
+                                       prev_conv: &Buf, snap_qkv: &Buf, snap_st: &Buf) -> Option<()> {
+            self.nemo_gdp_chunk_dev_ex(g, ms, o, x, y, nt, h, dk, dv, r, eps, dmin, Some((prev_conv, snap_qkv, snap_st)))
         }
         #[allow(clippy::too_many_arguments)]
         fn nemo_gdp_chunk_dev_ex(&self, g: &NemoGdp, ms: [&Mat; 6], o: &Mat, x: u64, y: u64, nt: usize, h: usize, dk: usize, dv: usize, r: usize, eps: f32, dmin: Option<f32>,
-                                 snap: Option<(&Buf, &Buf, &Buf, &Buf)>) -> Option<()> {
+                                 snap: Option<(&Buf, &Buf, &Buf)>) -> Option<()> {
             let p = self.parts.first()?;
             let all: Vec<Mat> = ms.iter().map(|m| **m).chain([*o]).collect();
             if nt == 0 || all.iter().any(|m| self.part_of(m) != Some(0) || m.gpu == Some(STAGED)) { return None; }
@@ -4665,12 +4665,7 @@ pub(crate) mod dev {
             let stages = snap.is_some() && crate::backend::profile_stages();
             if stages { p.be.profile_mark("gdn_inputs").ok()?; }
             let mut scan_fused = false;
-            if let Some((_prev_conv_ps, _sq_ps, _ss_ps, prev_state)) = snap
-                && std::env::var_os("STRATA_DFLASH_TREE").is_some()
-            {
-                p.be.dtod(g.state_buf(), 0, prev_state, 0, 4 * h * dv * dk).ok()?;
-            }
-            if let Some((prev_conv, snap_qkv, snap_st, _prev_state)) = snap
+            if let Some((prev_conv, snap_qkv, snap_st)) = snap
                 && std::env::var_os("STRATA_NEMO_GDN_FUSE").is_some()
             {
                 scan_fused = p.be.nemo_gdp_conv_scan_norm(qkv, g.conv.addr(), g.conv_w.addr(), g.norm.addr(),
@@ -4681,10 +4676,10 @@ pub(crate) mod dev {
             if !scan_fused {
                 let mut conv_done = false;
                 if nt <= 2 && std::env::var_os("STRATA_NEMO_NO_CONV_FUSE").is_none() {
-                    let (prev, saved) = snap.map_or((0u64, 0u64), |(p, s, _, _)| (p.addr(), s.addr()));
+                    let (prev, saved) = snap.map_or((0u64, 0u64), |(p, s, _)| (p.addr(), s.addr()));
                     conv_done = p.be.nemo_conv_chunk_state(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r), prev, saved).ok()?;
                 }
-                let fused = !conv_done && if nt == 4 && let Some((prev, saved, _, _)) = snap
+                let fused = !conv_done && if nt == 4 && let Some((prev, saved, _)) = snap
                     && REPLAY_CONV.get().unwrap_or_else(|| std::env::var_os("STRATA_NEMO_CONV4").is_some())
                 {
                     p.be.nemo_conv_verify4([qkv, g.conv.addr(), g.conv_w.addr(), mixed, prev.addr(), saved.addr()],
@@ -4696,7 +4691,7 @@ pub(crate) mod dev {
                     // full pre-copy barrier. The scan pair stays out of batches: its norm reads the scan's output.
                     p.be.batch(&mut || {
                         p.be.nemo_conv_chunk(qkv, g.conv.addr(), g.conv_w.addr(), mixed, ch, nt, h * (1 + r))?;
-                        if let Some((prev_conv, snap_qkv, _, _)) = snap {
+                        if let Some((prev_conv, snap_qkv, _)) = snap {
                             p.be.dtod(&g.conv, 0, prev_conv, 0, 4 * 3 * ch)?;
                             p.be.dtod(sc_buf, 0, snap_qkv, 0, 4 * nt * ch)?;
                         }
@@ -4704,7 +4699,7 @@ pub(crate) mod dev {
                     }).ok()?;
                     p.be.nemo_conv_state(qkv, g.conv.addr(), ch, nt).ok()?;
                 }
-                if let Some((_, _, snap_st, _)) = snap {
+                if let Some((_, _, snap_st)) = snap {
                     p.be.nemo_gdp_scan_snap(mixed, al, be, gt, g.dtb.addr(), g.a.addr(), g.norm.addr(), g.state.addr(), rd, snap_st.addr(),
                                             h, dk, dv, r, nt, ch, 1.0 / (dk as f32).sqrt(), eps, dmin).ok()?;
                 } else {
@@ -4781,6 +4776,9 @@ pub(crate) mod dev {
                 // recycled after attend, independently of total context size.
                 // Cap tile at 1024 rows so `ids` stays within the 8 MiB tail of the 72 MiB `sparse_work` buffer.
                 let tile = ((16 << 20) / (p0 + nt)).min(1024).max(1);
+                // Avoid paying for a partly occupied matrix tile on every slice.
+                let rows = if f16_kv { be.nemo_index_query_rows() } else { 1 };
+                let tile = if nt > tile && tile >= rows { tile / rows * rows } else { tile };
                 for lo in (0..nt).step_by(tile) {
                     let len = tile.min(nt - lo);
                     let row = |width: usize| (4 * lo * width) as u64;

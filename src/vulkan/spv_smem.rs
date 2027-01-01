@@ -340,6 +340,8 @@ mod tests {
         assert_eq!(shared_bytes("nemo_attn_rows", &[], 0).unwrap(), 512);
         assert_eq!(shared_bytes("nemo_select", &[], 0).unwrap(), 2056);
         assert_eq!(shared_bytes("nemo_select_wide", &[], 0).unwrap(), 16648);
+        assert_eq!(shared_bytes("nemo_select_bound", &[], 0).unwrap(), 30988);
+        assert_eq!(shared_bytes("nemo_scores_cm_f16", &[], 0).unwrap(), 26624);
     }
 
     #[test]

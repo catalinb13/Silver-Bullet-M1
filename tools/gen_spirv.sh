@@ -221,6 +221,7 @@ done
 "$glslc" --target-env=vulkan1.3 -O -DF16_KV=1 -o "$out/dflash_attn_sv_f16kv.spv" dflash_attn_sv.comp
 # NemoChonk GDN scan with per-token state snapshots for speculative verify rollback.
 "$glslc" --target-env=vulkan1.3 -O -DSNAP_STATE=1 -o "$out/nemo_gdp_scan_snap.spv" nemo_gdp_scan.comp
+"$glslc" --target-env=vulkan1.3 -O -DVERIFY2=1 -DSNAP_STATE=1 -o "$out/nemo_gdp_verify2.spv" nemo_gdp_scan.comp
 "$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_gdp_scan_fused.spv" nemo_gdp_scan_fused.comp
 # Cooperative-matrix Chunkwise WY GatedDeltaNet (C=8, M=24, 1.8-2.1x faster for nt >= 32).
 "$glslc" --target-env=vulkan1.3 -O -o "$out/nemo_gdn_wy_prep.spv" nemo_gdn_wy_prep.comp

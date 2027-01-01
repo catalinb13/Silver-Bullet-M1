@@ -214,12 +214,14 @@ def main():
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        cfg = dict(ns["DEFAULT_CFG"], addr=f"127.0.0.1:{port}", park_slots=1, verbose=not args.prose,
-                   dflash=not args.plain, suffix=not args.plain, dflash_head_rows=args.head)
+        cfg = dict(ns["DEFAULT_CFG"], addr=f"127.0.0.1:{port}", park_slots=1, verbose=not args.prose)
         if args.profile:
             if args.profile not in ns["PROFILES"]:
                 parser.error(f"unknown launcher profile: {args.profile}")
             cfg.update(ns["PROFILES"][args.profile])
+        cfg["dflash_head_rows"] = args.head
+        if args.plain:
+            cfg.update(dflash=False, suffix=False)
         for key in ("zero_copy_mb", "hot_mb", "ctx", "chunk", "gpu_fraction", "preload_layers", "dflash_block"):
             if getattr(args, key) is not None:
                 cfg[key] = getattr(args, key)
@@ -233,7 +235,7 @@ def main():
                               binary=str(ns["BIN_PATH"]), settings=cfg, memory_env=memory_env,
                               icd=os.getenv("VK_DRIVER_FILES"), aurora_before=ns["aurora_memory"](),
                               model=os.getenv("NEMO_MODEL", "NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"),
-                              draft=os.getenv("NEMO_DRAFT_MODEL", "dflash2-nemochonk") if cfg["dflash"] else None)), flush=True)
+                              draft=env.get("NEMO_DRAFT_MODEL", "dflash2-nemochonk") if cfg["dflash"] else None)), flush=True)
         ok, msg = ns["start_server"](cfg)
         if not ok:
             raise RuntimeError(msg)

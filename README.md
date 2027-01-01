@@ -28,8 +28,9 @@ lifecycle launcher. It also includes a tested Vibe configuration.
 
 - **NemoChonk expert coverage** varies by memory profile. The engine can keep
   weights resident, map them read-only or stage experts on demand.
-- **DFlash2 + suffix speculation**: TensorFold DFlash2 drafter (Q8_0 checkpoint, Q4_0 in-memory
-  repack for Vulkan) plus context suffix decoding capped at 15 tokens, with adaptive plain fallback.
+- **DFlash2** uses a Q4 repack and fixed two-token verification. The wrapper prefers
+  `nemochonk/dflash2-tlwu/model-dflash-q8_0.gguf` when installed and otherwise uses
+  TensorFold. Override with `NEMO_DRAFT_MODEL`. Suffix speculation is optional.
 - **Long-context serving**: 180 000-token context configured; 32k cold prefill measured at
   ~407 tok/s, cached replay ~0.13 s; over-limit requests fail with a clear 400.
 - **Session features**: prefix/anchor cache, RAM + NVMe session parking, side cache, streaming,
@@ -44,18 +45,17 @@ lifecycle launcher. It also includes a tested Vibe configuration.
 
 ## Measured numbers (M1 Max, 62 GiB, Aurora Linux, Vulkan)
 
-On the 64 GB M1 Max (`7.4.0-aurora29` + `agx_vote_hold`, Borealis `2529224ca8`),
-`nemo-launcher start` defaults to **180,000 context, 2,048-token chunks, and
-26 MXFP4-first resident layers / 0 mapped / 2 staged (`stage_mb=256`)** — keeping
-**zero pinned expert pages** (`411 MiB` `user_unreclaimable`) and **11.6–11.75 GiB
-free `MemAvailable`**, with both remaining `IQ3_XXS` layers in reclaimable PageCache.
-Use `nemo-launcher restart --profile m1-adaptive` for max-speed **28/28** (`26/2/0`).
+The default `m1-verify` profile targets the 64 GB M1 Max. With 25 resident and
+three mapped layers, fixed Q4/B2 verification measured 53.89 tok/s on prose and
+51.80 tok/s on code with short greedy prompts and 180k context capacity.
+[Verification measurements](docs/SILVER_BULLET_M1.md#target-verification-on-the-m1-max)
+include the settings and limitations. The older B4 results below cover other profiles.
 See [docs/AURORA_UMA.md](docs/AURORA_UMA.md#free-ram-vs-40-toks-pareto-frontier-180k-ctx-mxfp4-first-preload)
 for the full Pareto table, kernel/Mesa notes, and reproduction commands.
 
 | Profile (180k ctx, DFlash q4/B4) | Split (GPU / RO / staged) | Free `MemAvailable` | `unreclaimable` | `--prose` pooled (min) | `code` | `prose` | `repeat` | `stream` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`m1-prose` (default, `stage=256`)** | **26 / 0 / 2** | **11.60–11.75 GiB** | **411 MiB** | **44.31 (42.03)** | **44.97** | **41.20** | **54.25** | **50.62** |
+| **`m1-prose` (`stage=256`)** | **26 / 0 / 2** | **11.60–11.75 GiB** | **411 MiB** | **44.31 (42.03)** | **44.97** | **41.20** | **54.25** | **50.62** |
 | `m1-adaptive` (opt-in `28p/15360m`) | 26 / 2 / 0 | 9.60–9.67 GiB | 3,219 MiB | 46.77–47.10 (42.42–43.11) | 48.32 | 44.40 | 59.37 | 55.05 |
 | Old `m1-prose` (`23p/3072m`) | 23 / 2 / 3 | 12.7–13.5 GiB | 3,219–3,334 MiB | 40.98 (37.82) | 38.19 | 35.92 | 49.26 | 46.57 |
 
@@ -121,11 +121,12 @@ nemo-launcher logs -f
 ```
 
 OpenAI-compatible endpoint: `http://127.0.0.1:8080/v1` (model alias `nemochonk-q3`; Vibe alias
-`nemochonk`). Fresh settings use a 180k context, 2048-token chunks, 8 threads, a 0.82 GPU
-fraction and adaptive Q4 DFlash2 with block size 4. Fresh installs use `m1-prose`.
-The launcher retains saved choices. To switch an existing installation, run
-`nemo-launcher restart --profile m1-prose`. Check the resolved settings first
-with `nemo-launcher restart --profile m1-prose --dry-run`.
+`nemochonk`). Fresh settings use a 180k context, 2048-token chunks, 8 threads, a 0.86 GPU
+fraction and fixed Q4 DFlash2 with block size 2. Use
+`nemo-launcher restart --profile m1-verify --dry-run` to preview the defaults
+on an existing installation, then omit `--dry-run` to apply them.
+`m1-prose` restores the previous block-4 preset with suffix drafting and no
+mapped experts. The suffix cap below only applies when suffix drafting is enabled.
 
 On Apple integrated GPUs (v1.8.12), Strata automatically selects `VK_SHARING_MODE_EXCLUSIVE`
 buffers (`STRATA_VK_TQ=1` opts back into a transfer queue), lossless MXFP4 2-bit E8M0 packing
@@ -153,6 +154,7 @@ prefills. Restore the original context and memory settings with
 
 | Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap | Context | Chunk | GPU fraction |
 |---|---:|---:|---:|---:|---:|---:|---:|
+| m1-verify | 25 | 15360 | 0 | 15 | 180000 | 2048 | 0.86 |
 | m1-prose | 26 | 0 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-adaptive | 28 | 15360 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-prose-27 | 22 | 7680 | 0 | 15 | 180000 | 2048 | 0.82 |
@@ -160,7 +162,10 @@ prefills. Restore the original context and memory settings with
 | m1-180k | 28 | 6144 | 0 | 15 | 180000 | 512 | 0.81 |
 | m1-desktop | 28 | 4096 | 0 | 15 | 180000 | 2048 | 0.78 |
 
-The default enables the greedy draft scorer, caps each of two staging slots at
+The default disables the draft scorer, adaptive depth, plain fallback and suffix
+drafting. It uses automatic draft vocabulary sizing and the Apple matrix sparse
+index scan, which can change target numerics. Set `STRATA_VK_NEMO_INDEX_CM=0`
+to use the original scoring path. The default caps each of two staging slots at
 256 MiB and disables prefetch. The direct Q3 wrapper applies these settings
 to `serve` and `generate`. With its default model, `serve` also supplies context
 and chunk sizes when omitted. Set `STRATA_NEMO_STAGE_MB` to override the slot cap. For more free memory, set `STRATA_NEMO_ZERO_COPY_MB=0`
@@ -176,8 +181,7 @@ Preview adaptive mapping with `nemo-launcher start --profile m1-adaptive --dry-r
 This profile sets `preload_layers=28` (MXFP4-first, auto-sizing to the live GPU
 weight budget), then imports remaining expert pairs read-only up to `15,360 MiB`
 total (default `STRATA_NEMO_ADAPTIVE_MARGIN_MB=256`). Layers that do not fit
-use staging. Mapping decisions happen at load time. Use `m1-prose` to restore
-the standard cap. See [adaptive mapping](docs/AURORA_UMA.md#adaptive-expert-mapping).
+use staging. Mapping decisions happen at load time. Use `m1-prose` to disable mapping. See [adaptive mapping](docs/AURORA_UMA.md#adaptive-expert-mapping).
 
 On a quiet machine, `nemo-launcher restart --profile m1-prose-27` targets 22
 resident plus five mapped layers. A short run reached 45.52 tokens/s pooled with

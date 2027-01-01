@@ -1032,6 +1032,7 @@ fn spec_decode(
             }
             _ => (Vec::new(), 0),
         };
+        df.plan_vocab(&m.toks, next);
         let suffix_used = !suffix.0.is_empty();
         let suffix_order = suffix.1;
         let suffix_probe_on = std::env::var_os("STRATA_DFLASH_SUFFIX_PROBE").is_some();
@@ -1088,6 +1089,7 @@ fn spec_decode(
         // STRATA_DFLASH_BLOCK) as the maximum, then price the candidate chain from its
         // per-slot proposal probabilities against the fitted verify cost curve and truncate
         // to the width maximizing E[committed] - R * E[round time].
+        let mut chain_probs = Vec::new();
         let mut ctrl_info: Option<(usize, usize)> = None;
         if let Some(ctrl) = depth_ctrl.as_ref() {
             if suffix_used && !draft.is_empty() {
@@ -1135,6 +1137,8 @@ fn spec_decode(
                     draft.truncate(k);
                     df.last_slots.truncate(k);
                 }
+                probs.truncate(k);
+                chain_probs = probs;
                 ctrl_info = Some((req, k));
             }
         }
@@ -1160,16 +1164,14 @@ fn spec_decode(
         vtoks.extend_from_slice(&draft);
         let tree_width = std::env::var("STRATA_DFLASH_TREE").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).clamp(0, 3);
-        let tree_on = tree_width >= 2 && pure_greedy && steer.ban.is_none()
+        let tree_on = tree_width >= 2 && pure_greedy
             && !suffix_used && copied.is_none() && smp.temp <= 0.0
             && !draft.is_empty() && df.last_slots.len() >= 1
             && df.last_slots[0].cands.iter().filter(|c| c.0 != draft[0]).count() >= 1;
         let t1 = std::time::Instant::now();
         *high_water = (*high_water).max(m.toks.len() + vtoks.len());
-        let use_argmax = pure_greedy && !tree_on && matches!(vtoks.len(), 2 | 3 | 4) && steer.ban.is_none();
-        let (p0, fused_argmax) = if tree_on {
-            (m.toks.len(), false)
-        } else if use_argmax {
+        let use_argmax = pure_greedy && matches!(vtoks.len(), 2 | 3 | 4);
+        let (p0, fused_argmax) = if use_argmax {
             m.verify_block_argmax(&vtoks, snap, &df.target_layers)?
         } else {
             (m.verify_block(&vtoks, snap, &df.target_layers)?, false)
@@ -1179,90 +1181,10 @@ fn spec_decode(
         let mut trace_top1: Option<Vec<u32>> = None;
         let mut verify_rows_eff = vtoks.len();
         let mut tree_used = false;
-        let (n_match, corr) = if pure_greedy && tree_on {
-            tree_used = true;
-            // Branch on the top `tree_width` slot-0 candidates; every branch continues with the
-            // remainder of the chain. Correctness is preserved by the target verifier: each full
-            // root-to-leaf path is verified from the committed prefix, rolling the GDN state back
-            // to accepted=0 between branches, then the winning path is verified once more so the
-            // snapshot buffers and target taps match the committed prefix.
-            let mut paths: Vec<Vec<u32>> = Vec::with_capacity(tree_width);
-            paths.push(vtoks.clone());
-            let mut alts: Vec<(u32, f32)> = df.last_slots[0].cands.iter()
-                .filter(|c| c.0 != draft[0])
-                .map(|c| (c.0, c.1)).collect();
-            alts.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for &(alt, _) in alts.iter().take(tree_width - 1) {
-                let mut p = vtoks.clone();
-                p[1] = alt;
-                paths.push(p);
-            }
-            let plat = paths.len();
-            let mut best_i = 0usize;
-            let mut best_matched = 0usize;
-            let mut best_corr = 0u32;
-            let mut best_path = paths[0].clone();
-            let mut best_top: Vec<(u32, f32)> = Vec::new();
-            let mut best_tie = f32::NEG_INFINITY;
-            for (pi, path) in paths.iter().enumerate() {
-                let p0i = m.verify_block(path, snap, &df.target_layers)?;
-                let top = m.read_verify_logits_topk(snap, path.len(), 1)?
-                    .context("nemochonk verify-tree: topk_rows returned None")?;
-                let mut matched = 0usize;
-                let mut c = top[0].0;
-                for j in 0..path.len() - 1 {
-                    let want = top[j].0;
-                    if want == path[j + 1] {
-                        matched += 1;
-                    } else {
-                        c = want;
-                        break;
-                    }
-                }
-                if matched == path.len() - 1 {
-                    c = top[path.len() - 1].0;
-                }
-                let tie: f32 = top.iter().map(|&(_, v)| v).sum();
-                if matched > best_matched || (matched == best_matched && tie > best_tie) {
-                    best_i = pi;
-                    best_matched = matched;
-                    best_corr = c;
-                    best_path = path.clone();
-                    best_top = top;
-                    best_tie = tie;
-                }
-                // Always return to the pre-block prefix before the next branch (and before the
-                // final commit verification below).
-                m.rollback_verify(snap, p0i, 0);
-            }
-            let _ = m.verify_block(&best_path, snap, &df.target_layers)?;
-            verify_rows_eff = plat * vtoks.len() + best_path.len();
-            if trace_file.is_some() {
-                trace_top1 = Some(best_top.iter().map(|&(id, _)| id).collect());
-            }
-            if best_path[1..] != draft[..] {
-                draft = best_path[1..].to_vec();
-            }
-            if std::env::var_os("STRATA_DFLASH_RANKS").is_some() {
-                eprintln!("df_tree width={plat} best={best_i} matched={best_matched} correction={best_corr}");
-            }
-            (best_matched, best_corr)
-        } else if pure_greedy {
-            let top1 = if fused_argmax {
-                m.read_verify_argmax(snap, vtoks.len())?
-                    .context("nemochonk verify: fused argmax returned None")?
-            } else if steer.ban.is_some() {
-                m.read_verify_logits_topk(snap, vtoks.len(), 2)?
-                    .context("nemochonk verify: topk_rows returned None")?
-            } else {
-                m.read_verify_logits_topk(snap, vtoks.len(), 1)?
-                    .context("nemochonk verify: topk_rows returned None")?
-            };
-            let stride = if steer.ban.is_some() && !fused_argmax { 2 } else { 1 };
-            let pick_row = |j: usize| -> u32 {
-                let row = &top1[j * stride..(j + 1) * stride];
-                row.iter().find(|&&(id, _)| Some(id) != steer.ban).map_or(row[0].0, |&(id, _)| id)
-            };
+        let mut committed_root = 0;
+        let (n_match, corr) = if pure_greedy {
+            let top1 = m.read_verify_greedy(snap, vtoks.len(), fused_argmax, steer.ban)?;
+            let pick_row = |j: usize| top1[j].0;
             if trace_file.is_some() {
                 trace_top1 = Some((0..vtoks.len()).map(pick_row).collect());
             }
@@ -1276,6 +1198,32 @@ fn spec_decode(
                 } else {
                     c = want;
                     break;
+                }
+            }
+            // Greedy verification selects exactly one root edge. Reuse its
+            // anchor state and taps, evaluating only a reachable alternate.
+            if tree_on && matched == 0 && k_eff > 1 {
+                let mut alts: Vec<_> = df.last_slots[0].cands.iter()
+                    .filter(|x| x.0 != draft[0]).collect();
+                alts.sort_by(|a, b| b.1.total_cmp(&a.1));
+                if alts.iter().take(tree_width - 1).any(|x| x.0 == c) {
+                    tree_used = true;
+                    draft[0] = c;
+                    m.rollback_verify(snap, p0, 1);
+                    df.commit_ctx_dev(&d_arc.lock().unwrap(), snap.taps_addr(), 1)?;
+                    committed_root = 1;
+                    let (_, fused) = m.verify_block_argmax(&draft, snap, &df.target_layers)?;
+                    let branch = m.read_verify_greedy(snap, k_eff, fused, steer.ban)?;
+                    verify_rows_eff += k_eff;
+                    matched = 1;
+                    while matched < k_eff && draft[matched] == branch[matched - 1].0 {
+                        matched += 1;
+                    }
+                    c = branch[matched - 1].0;
+                    if let Some(trace) = &mut trace_top1 {
+                        trace.truncate(1);
+                        trace.extend(branch.iter().map(|x| x.0));
+                    }
                 }
             }
             if std::env::var_os("STRATA_DFLASH_RANKS").is_some() {
@@ -1489,14 +1437,14 @@ fn spec_decode(
         }
         let accepted = n_match + 1;
         let t2 = std::time::Instant::now();
-        m.rollback_verify(snap, p0, accepted);
+        m.rollback_verify(snap, p0 + committed_root, accepted - committed_root);
         let r_rollback = t2.elapsed().as_secs_f64();
         t_rb += r_rollback;
 
         let t3 = std::time::Instant::now();
         {
             let d = d_arc.lock().unwrap();
-            df.commit_ctx_dev(&d, snap.taps_addr(), accepted)?;
+            df.commit_ctx_dev(&d, snap.taps_addr(), accepted - committed_root)?;
         }
         let r_commit = t3.elapsed().as_secs_f64();
         t_commit += r_commit;
@@ -1515,6 +1463,8 @@ fn spec_decode(
             if suffix_used {
                 let suffix_req = ctrl_info.map(|x| x.0).unwrap_or(observed_drafts);
                 ctrl.observe_suffix(suffix_order, n_match, observed_drafts, suffix_req);
+            } else if !tree_used && !chain_probs.is_empty() {
+                ctrl.observe_chain(&chain_probs, n_match);
             }
             let (drafted_for_ctrl, requested_for_ctrl) = if suffix_used || copied.is_some() {
                 (0, 0)
@@ -1651,7 +1601,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler, draft: Optio
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
     let out = if let Some(dg) = draft {
         let kv_cap = max_ctx;
-        let mut df = super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, kv_cap)?;
+        let mut df = super::dflash::NemoDFlash::load(dg, &m.cfg, kv_cap)?;
         // Teacher-forced draft diagnostic. Only the reference suffix is scored.
         // Drafting overwrites temporary KV rows, so inject each real row before
         // advancing. No reference successor is supplied to the proposal code.
@@ -2125,7 +2075,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
     // The drafter is loaded here with the target and lives as long as it: the target keeps advancing its context.
     let mut df = match draft {
         Some(dg) => {
-            let mut df = super::dflash::NemoDFlash::load(dg, m.cfg.n_embd, m.cfg.n_vocab, max_ctx)?;
+            let mut df = super::dflash::NemoDFlash::load(dg, &m.cfg, max_ctx)?;
             df.configure_mask_env(g)?;
             Some(df)
         }

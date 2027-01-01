@@ -1382,6 +1382,7 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                 let mut q = rand(b_len * nh * hd, &mut s, 1.0);
                 let mut k = rand(b_len * nkv * hd, &mut s, 1.0);
                 let v = rand(b_len * nkv * hd, &mut s, 1.0);
+                let (q_f, k_f, v_f) = (q.clone(), k.clone(), v.clone());
                 let kcb = g.zeros::<f32>(2 * (start + b_len) * nkv * hd).unwrap();
                 let vcb = g.zeros::<f32>(2 * (start + b_len) * nkv * hd).unwrap();
                 g.put(&ctx_k, &kcb, 0).unwrap();
@@ -1417,31 +1418,34 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                 let mut full_k = ctx_k.clone(); full_k.extend_from_slice(&k);
                 let mut full_v = ctx_v.clone(); full_v.extend_from_slice(&v);
                 assert!(rel(&got_k[..full_k.len()], &full_k) < 1e-5, "dflash k norm/rope do_rope={do_rope} rel err {:e}", rel(&got_k[..full_k.len()], &full_k));
-                let mut want_o = vec![0f32; b_len * nh * hd];
-                let kv_dim = nkv * hd;
-                for t in 0..b_len {
-                    // DFlash2 is non-causal: all block rows attend all proposal keys and
-                    // sliding layers keep (win - 1) context keys plus the block.
-                    let lo = if swa { start.saturating_sub(win.saturating_sub(1)) } else { 0 };
-                    let hi = start + b_len;
-                    for qh in 0..nh {
-                        let kh = qh / (nh / nkv);
-                        let qv = &q[(t * nh + qh) * hd..(t * nh + qh + 1) * hd];
-                        let mut sc = vec![];
-                        let mut mx = f32::NEG_INFINITY;
-                        for pos in lo..hi {
-                            let kv = &full_k[pos * kv_dim + kh * hd..pos * kv_dim + (kh + 1) * hd];
-                            let d: f32 = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
-                            mx = mx.max(d); sc.push(d);
-                        }
-                        let sum: f32 = sc.iter_mut().map(|x| { *x = (*x - mx).exp(); *x }).sum();
-                        let dst = &mut want_o[(t * nh + qh) * hd..(t * nh + qh + 1) * hd];
-                        for (i, &w) in sc.iter().enumerate() {
-                            let vv = &full_v[(lo + i) * kv_dim + kh * hd..(lo + i) * kv_dim + (kh + 1) * hd];
-                            for j in 0..hd { dst[j] += (w / sum) * vv[j]; }
+                let reference = |causal: bool| {
+                    let mut want_o = vec![0f32; b_len * nh * hd];
+                    let kv_dim = nkv * hd;
+                    for t in 0..b_len {
+                        let anchor = start + if causal { t } else { 0 };
+                        let lo = if swa { anchor.saturating_sub(win.saturating_sub(1)) } else { 0 };
+                        let hi = start + if causal { t + 1 } else { b_len };
+                        for qh in 0..nh {
+                            let kh = qh / (nh / nkv);
+                            let qv = &q[(t * nh + qh) * hd..(t * nh + qh + 1) * hd];
+                            let mut sc = vec![];
+                            let mut mx = f32::NEG_INFINITY;
+                            for pos in lo..hi {
+                                let kv = &full_k[pos * kv_dim + kh * hd..pos * kv_dim + (kh + 1) * hd];
+                                let d: f32 = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
+                                mx = mx.max(d); sc.push(d);
+                            }
+                            let sum: f32 = sc.iter_mut().map(|x| { *x = (*x - mx).exp(); *x }).sum();
+                            let dst = &mut want_o[(t * nh + qh) * hd..(t * nh + qh + 1) * hd];
+                            for (i, &w) in sc.iter().enumerate() {
+                                let vv = &full_v[(lo + i) * kv_dim + kh * hd..(lo + i) * kv_dim + (kh + 1) * hd];
+                                for j in 0..hd { dst[j] += (w / sum) * vv[j]; }
+                            }
                         }
                     }
-                }
+                    want_o
+                };
+                let want_o = reference(false);
                 assert!(rel(&got_o, &want_o) < 1e-5, "dflash attn swa={swa} do_rope={do_rope} rel err {:e}", rel(&got_o, &want_o));
                 // Also verify F16 KV path matches F32 KV reference within FP16 precision.
                 let kcb16 = g.zeros::<u16>(2 * (start + b_len) * nkv * hd).unwrap();
@@ -1450,9 +1454,6 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                 let ctx_v16: Vec<u16> = ctx_v.iter().map(|&v| f16::from_f32(v.clamp(-65504.0, 65504.0)).to_bits()).collect();
                 g.put(&ctx_k16, &kcb16, 0).unwrap();
                 g.put(&ctx_v16, &vcb16, 0).unwrap();
-                let q_f = rand(b_len * nh * hd, &mut s, 1.0);
-                let k_f = rand(b_len * nkv * hd, &mut s, 1.0);
-                let v_f = rand(b_len * nkv * hd, &mut s, 1.0);
                 let (qfr, kfr, vfr) = (common::up(g, &q_f), common::up(g, &k_f), common::up(g, &v_f));
                 let (qfg, kfg, vfg) = (common::up(g, &q_f), common::up(g, &k_f), common::up(g, &v_f));
                 let kcr = g.zeros::<f32>(2 * (start + b_len) * nkv * hd).unwrap();
@@ -1467,10 +1468,14 @@ fn gemvn_soa_and_dflash_kernels_match_host() {
                 if g.dflash_qknorm_rope_ex(qfg.addr(), kfg.addr(), vfg.addr(), qnb.addr(), knb.addr(), kcb16.addr(), vcb16.addr(),
                                            nh, nkv, hd, start, b_len, do_rope, eps, theta, start + b_len, true).unwrap()
                     && g.dflash_attn_sv_ex(qfg.addr(), kcb16.addr(), vcb16.addr(), obg.addr(), 0,
-                                           nh, nkv, hd, start, b_len, win, swa, scale, true).unwrap()
+                                           nh, nkv, hd, start, b_len, win, swa, scale, true, false).unwrap()
                 {
                     let (or, og): (Vec<f32>, Vec<f32>) = (common::down(g, &obr), common::down(g, &obg));
                     assert!(rel(&og, &or) < 2e-3, "dflash f16kv swa={swa} do_rope={do_rope} rel err {:e}", rel(&og, &or));
+                    assert!(g.dflash_attn_sv_ex(qfg.addr(), kcb16.addr(), vcb16.addr(), obg.addr(), 0,
+                        nh, nkv, hd, start, b_len, win, swa, scale, true, true).unwrap());
+                    let causal: Vec<f32> = common::down(g, &obg);
+                    assert!(rel(&causal, &reference(true)) < 2e-3, "causal draft attention mismatch");
                 }
             }
         }
@@ -1637,6 +1642,54 @@ fn verify_restore_every_prefix() {
                 ch, len, accepted)).unwrap();
             assert_eq!(common::down::<f32>(g, &conv), rows[accepted * ch..(accepted + 3) * ch]);
             assert_eq!(common::down::<f32>(g, &state), states[(accepted - 1) * len..accepted * len]);
+        }
+    }
+}
+
+#[test]
+fn verify2_scan_matches_split_and_snapshot() {
+    for (name, gpu) in common::backends() {
+        if name != "vulkan" { continue; }
+        let g = &*gpu;
+        let (h, dk, dv, r) = (24, 128, 64, 3);
+        let ch = h * (dk + r * (dk + dv));
+        let len = h * dk * dv;
+        let mut seed = 127;
+        let mut input = |n| common::up(g, &rand(n, &mut seed, 0.125));
+        let (mixed, al, be, gt) = (input(2 * ch), input(2 * h), input(6 * h), input(2 * h * dv));
+        let (dtb, a, norm) = (input(h), input(h), input(h * dv));
+        let initial = rand(len, &mut seed, 0.25);
+        let state = common::up(g, &initial);
+        let out = g.zeros::<f32>(2 * h * dv).unwrap();
+        let snap = g.zeros::<f32>(len).unwrap();
+        let scan = |nt, snapshot| {
+            let (scale, eps, min) = (1.0 / (dk as f32).sqrt(), 1e-5, Some(-0.2));
+            if snapshot {
+                g.nemo_gdp_scan_snap(mixed.addr(), al.addr(), be.addr(), gt.addr(), dtb.addr(), a.addr(), norm.addr(),
+                    state.addr(), out.addr(), snap.addr(), h, dk, dv, r, nt, ch, scale, eps, min).unwrap();
+            } else {
+                g.nemo_gdp_scan(mixed.addr(), al.addr(), be.addr(), gt.addr(), dtb.addr(), a.addr(), norm.addr(),
+                    state.addr(), out.addr(), h, dk, dv, r, nt, ch, scale, eps, min).unwrap();
+            }
+        };
+        scan(1, false);
+        let first = common::down::<f32>(g, &state);
+        g.put(&initial, &state, 0).unwrap();
+        scan(2, false);
+        let last = common::down::<f32>(g, &state);
+        let want = common::down::<f32>(g, &out);
+        g.put(&initial, &state, 0).unwrap();
+        scan(2, true);
+        assert!(common::down::<f32>(g, &snap) == first);
+        assert!(common::down::<f32>(g, &state) == last);
+        assert!(common::down::<f32>(g, &out) == want);
+        if std::env::var_os("STRATA_BENCH_VERIFY2").is_some() {
+            for _ in 0..8 {
+                let t = std::time::Instant::now();
+                for _ in 0..512 { scan(2, true); }
+                g.sync().unwrap();
+                eprintln!("verify2 {:.2} us", t.elapsed().as_secs_f64() * 1e6 / 512.0);
+            }
         }
     }
 }

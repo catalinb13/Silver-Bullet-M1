@@ -353,6 +353,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_conv_chunk_state_m2", include_bytes!("spv/nemo_conv_chunk_state_m2.spv")),
     ("nemo_gdp_scan", include_bytes!("spv/nemo_gdp_scan.spv")),
     ("nemo_gdp_scan_snap", include_bytes!("spv/nemo_gdp_scan_snap.spv")),
+    ("nemo_gdp_verify2", include_bytes!("spv/nemo_gdp_verify2.spv")),
 
     ("nemo_gdp_scan_fused", include_bytes!("spv/nemo_gdp_scan_fused.spv")),
     ("nemo_gdn_wy_prep", include_bytes!("spv/nemo_gdn_wy_prep.spv")),
@@ -391,6 +392,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_scores_tile", include_bytes!("spv/nemo_scores_tile.spv")),
     ("nemo_scores_tile_q24", include_bytes!("spv/nemo_scores_tile_q24.spv")),
     ("nemo_scores", include_bytes!("spv/nemo_scores.spv")),
+    ("nemo_select_bound", include_bytes!("spv/nemo_select_bound.spv")),
+    ("nemo_scores_cm_f16", include_bytes!("spv/nemo_scores_cm_f16.spv")),
     ("nemo_select_wide", include_bytes!("spv/nemo_select_wide.spv")),
     ("nemo_select", include_bytes!("spv/nemo_select.spv")),
     ("nemo_attend", include_bytes!("spv/nemo_attend.spv")),
@@ -693,6 +696,9 @@ struct Inner {
     nemo_attend_split_smem: u32,
     nemo_score_tile: bool,
     nemo_wide: bool,
+    nemo_bound: bool,
+    nemo_index_cm: bool,
+    nemo_verify2: bool,
     check_nemo_rows: bool,
     /// Subgroup size of gemmi_mm / gemm_f_mm (they use no subgroup operation).
     mm_sg: u32,
@@ -1007,9 +1013,10 @@ impl Vk {
         };
         crate::say!("vulkan device {device}: {name}");
         // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
+        let mut subgroups = vk::PhysicalDeviceSubgroupProperties::default();
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut drv = vk::PhysicalDeviceDriverProperties::default();
-        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg).push_next(&mut drv)) };
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg).push_next(&mut drv).push_next(&mut subgroups)) };
         let request_sg = sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
         let wave64 = sg.min_subgroup_size == 64;
         // A compute-only family (AMD's async compute rings) first: the graphics ring is the desktop's, and a long
@@ -1248,7 +1255,12 @@ impl Vk {
             && !wave64 && limits.max_compute_work_group_invocations >= 1024
             && limits.max_compute_work_group_size[0] >= 1024 && smem_limit >= nemo_select_wide_smem;
         let nemo_score_tile = tune_flag("STRATA_VK_NEMO_SCORE_TILE", dev_props.vendor_id == 0x106b);
-        let inner = Inner { single_top1, keep_tables, zero_alloc, direct_readback, nemo_score_tile, nemo_wide, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, nemo_attend_split_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, apple, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
+        let nemo_bound = apple && nemo_wide && smem_limit >= nemo_smem(&["nemo_select_bound"])
+            && subgroups.supported_operations.contains(vk::SubgroupFeatureFlags::BALLOT);
+        let nemo_verify2 = apple && std::env::var("STRATA_VK_NEMO_VERIFY2").as_deref() != Ok("0");
+        let nemo_index_cm = apple && coop8 && nemo_wg512 && smem_limit >= nemo_smem(&["nemo_scores_cm_f16"])
+            && std::env::var("STRATA_VK_NEMO_INDEX_CM").as_deref() == Ok("1");
+        let inner = Inner { single_top1, keep_tables, zero_alloc, direct_readback, nemo_score_tile, nemo_wide, nemo_bound, nemo_index_cm, nemo_verify2, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, nemo_attend_split_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, apple, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
         let (sb, sm, _) = inner.buffer(STAGING, HOST, false)?;
         let staging = (sb, sm);
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
@@ -4263,6 +4275,9 @@ impl Backend for Vk {
         if nt == 0 { return Ok(()); }
         self.run("nemo_kv_f16", &[], [nt, 1, 1], &[&k, &v, &ik, &nw, &nb, &kc, &vc, &ic, &(pos as u32), &(hd as u32), &(id as u32), &eps])
     }
+    fn nemo_index_query_rows(&self) -> usize {
+        if self.0.nemo_index_cm { 16 } else { 1 }
+    }
     fn nemo_select_f16(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(self.nemo_sparse_ok(), "vulkan: Nemo sparse attention needs 512-thread workgroups and {} bytes shared memory (device shared limit {})", self.0.nemo_attn_smem, self.0.smem_limit);
         // Opt-in exact sampled-threshold filtered Lightning Indexer (STRATA_VK_NEMO_INDEX_FILTER=1).
@@ -4273,14 +4288,23 @@ impl Backend for Vk {
             return Ok(());
         }
         let qtiles = std::env::var("STRATA_VK_NEMO_SCORE_TILE_Q").as_deref() != Ok("0");
-        let (shader, grid) = if self.0.nemo_score_tile && (q | k) & 15 == 0 {
+        let (shader, grid) = if self.0.nemo_index_cm && nt >= 16 && (q | k) & 15 == 0 {
+            // Half-rounded queries can change rankings near the cutoff.
+            ("nemo_scores_cm_f16", [nk.div_ceil(64), nt.div_ceil(16), 1])
+        } else if self.0.nemo_score_tile && (q | k) & 15 == 0 {
             if qtiles { ("nemo_scores_tile_q24_f16", [nk.div_ceil(32), nt.div_ceil(24), 1]) }
             else { ("nemo_scores_tile_f16", [nk.div_ceil(32), nt.div_ceil(4), 1]) }
         } else {
             ("nemo_scores_f16", [nk.div_ceil(8), nt, 1])
         };
         self.run(shader, &[], grid, &[&q, &w, &k, &scratch, &(nt as u32), &(nk as u32), &scale])?;
-        let select = if self.0.nemo_wide { "nemo_select_wide" } else { "nemo_select" };
+        let bound = self.0.nemo_bound && nk >= 65536
+            && match std::env::var("STRATA_VK_NEMO_BOUND").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => nt <= 8,
+            };
+        let select = if bound { "nemo_select_bound" } else if self.0.nemo_wide { "nemo_select_wide" } else { "nemo_select" };
         self.run(select, &[], [nt, 1, 1], &[&scratch, &ids, &(nt as u32), &(nk as u32)])
     }
     fn nemo_attend_f16(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
@@ -4464,7 +4488,10 @@ impl Backend for Vk {
     fn nemo_gdp_scan_snap(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64, snap_st: u64,
                           h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3, "nemo_gdp_scan_snap: shape {dk} x {dv} x {r} is not the kernel's (128 x 4k x 3)");
-        self.run("nemo_gdp_scan_snap", &[], [h, dv.div_ceil(16), 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o, &snap_st,
+        let kernel = if nt == 2 && self.0.nemo_verify2 {
+            "nemo_gdp_verify2"
+        } else { "nemo_gdp_scan_snap" };
+        self.run(kernel, &[], [h, dv.div_ceil(16), 1], &[&mixed, &al, &be, &gt, &dtb, &a, &s, &o, &snap_st,
                  &(h as u32), &(dv as u32), &(nt as u32), &(ch as u32), &scale, &dmin.unwrap_or(0.0), &(dmin.is_some() as u32)])?;
         self.run("nemo_gdp_norm", &[], [h, nt, 1], &[&o, &norm, &(h as u32), &(dv as u32), &eps])
     }
@@ -4723,7 +4750,7 @@ impl Backend for Vk {
     }
     fn dflash_attn_sv_ex(&self, q: u64, kc: u64, vc: u64, o: u64, o16: u64, nh: usize, nkv: usize, hd: usize,
                          start: usize, b_len: usize, win: usize, swa: bool, scale: f32,
-                         f16_kv: bool) -> anyhow::Result<bool> {
+                         f16_kv: bool, causal: bool) -> anyhow::Result<bool> {
         if hd != 128 || (q & 15) != 0 || (kc & 15) != 0 || (vc & 15) != 0 || (o & 15) != 0 || (o16 & 3) != 0
             || std::env::var_os("STRATA_VK_NO_DFLASH_ATTN_SV").is_some()
         {
@@ -4731,7 +4758,7 @@ impl Backend for Vk {
         }
         let kname = if f16_kv { "dflash_attn_sv_f16kv" } else { "dflash_attn_sv" };
         self.run(kname, &[], [nh, b_len, 1], &[&q, &kc, &vc, &o,
-                 &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(b_len as u32), &(win as u32), &(swa as u32), &scale, &o16])?;
+                 &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(b_len as u32), &(win as u32), &(swa as u32 | ((causal as u32) << 1)), &scale, &o16])?;
         Ok(true)
     }
     fn dflash_attn(&self, q: u64, kc: u64, vc: u64, o: u64, nh: usize, nkv: usize, hd: usize,

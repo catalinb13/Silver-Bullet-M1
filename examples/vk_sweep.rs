@@ -65,6 +65,12 @@ impl VkCtx {
         let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
         f.features.shader_int16 = vk::TRUE;
         f.features.shader_int64 = vk::TRUE;
+        let mut cm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        if std::env::var_os("STRATA_SWEEP_INDEX_CM").is_some() {
+            assert!(has(ash::khr::cooperative_matrix::NAME));
+            exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            f = f.push_next(&mut cm);
+        }
         if no_rob { f = f.push_next(&mut frob); }
         if use_stats { f = f.push_next(&mut fstats); }
         let dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi).enabled_extension_names(&exts).push_next(&mut f), None).unwrap() };
@@ -299,6 +305,38 @@ fn main() {
                 unsafe { ctx.dev.destroy_pipeline(pipe, None); }
             };
             let inputs = [input(nt*512), input(nt*4), input(n*128), scores];
+            if std::env::var_os("STRATA_SWEEP_INDEX_CM").is_some() {
+                assert!(subgroup_size == 32 && max_wg >= 512 && smem >= smem_of("nemo_scores_cm_f16"));
+                let (_, _, keys, kp) = ctx.alloc_host(2*n*128, None);
+                let keys16 = unsafe { std::slice::from_raw_parts_mut(kp.cast::<u16>(), n*128) };
+                let mut seed = 113u32;
+                for k in keys16 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *k = half::f16::from_f32(seed as i32 as f32 / 2.15e9).to_bits();
+                }
+                let mut reference = Vec::new();
+                for (name, width, height) in [("nemo_scores_tile_q24_f16",32,24), ("nemo_scores_cm_f16",64,16)] {
+                    unsafe { std::ptr::write_bytes(sp, 0xff, nt*n*4); }
+                    run(name, &[inputs[0],inputs[1],keys,scores], &[nt,n], Some(512f32.sqrt().recip()), n.div_ceil(width), nt.div_ceil(height));
+                    let mut selected = Vec::new();
+                    for t in 0..nt {
+                        let row = unsafe { std::slice::from_raw_parts(sp.cast::<u32>().add(t*n), n) };
+                        let count = n-nt+t+1;
+                        assert!(row[count..].iter().all(|&x| x == u32::MAX));
+                        assert!(!row[..count].contains(&u32::MAX));
+                        let mut order: Vec<_> = (0..count).collect();
+                        order.select_nth_unstable_by_key(2047, |&j| (!row[j], j));
+                        order[..2048].sort_unstable();
+                        selected.extend(order[..2048].iter().map(|j| t*n+j));
+                    }
+                    if reference.is_empty() { reference = selected; }
+                    else {
+                        let hits = selected.iter().filter(|j| reference.binary_search(j).is_ok()).count();
+                        println!("top-2048 overlap: {hits}/{}", reference.len());
+                    }
+                }
+                return;
+            }
             let mut reference = Vec::new();
             for name in args[4..].iter().map(String::as_str).chain(["nemo_scores"]) {
                 unsafe { std::ptr::write_bytes(sp, 0xff, nt*n*4); }
@@ -318,7 +356,11 @@ fn main() {
                     *v = match pattern.as_str() {
                         "equal" => 0,
                         "mixed" => if i % 127 == 0 { u32::MAX } else { *v & 15 },
-                        _ => panic!("expected equal or mixed"),
+                        // Bias every sampled key high to force an underfilled shortlist.
+                        "under" => u32::from(i % n < 16 * 154 && i % n % 16 == 0) << 24,
+                        // The shortlist fits, with a tie spanning the selection boundary.
+                        "compact" => u32::from(i % n < 2500) << 24,
+                        _ => panic!("expected equal, mixed, under or compact"),
                     };
                 }
             }
@@ -332,11 +374,12 @@ fn main() {
             }
             let can_select = max_wg >= 256 && smem >= smem_of("nemo_select");
             let can_select_wide = subgroup_size == 32 && max_wg >= 1024 && smem >= smem_of("nemo_select_wide");
-            for name in ["nemo_select", "nemo_select_wide"] {
+            let extra = std::env::var("STRATA_SWEEP_SELECT").ok().filter(|s| s == "nemo_select_bound");
+            for name in ["nemo_select", "nemo_select_wide"].into_iter().chain(extra.as_deref()) {
                 let (can, need_wg, need_sg, need_smem) = if name == "nemo_select" {
                     (can_select, 256, None, smem_of("nemo_select"))
                 } else {
-                    (can_select_wide, 1024, Some(32), smem_of("nemo_select_wide"))
+                    (can_select_wide && smem >= smem_of(name), 1024, Some(32), smem_of(name))
                 };
                 if !can {
                     let sg = need_sg.map_or(String::new(), |sg| format!("subgroup_size={sg}, "));
