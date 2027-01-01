@@ -21,6 +21,35 @@ class Launcher(unittest.TestCase):
         self.addCleanup(env.stop)
         self.ns = runpy.run_path(str(Path(__file__).resolve().parents[1] / "nemo-launcher"))["stop_server"].__globals__
 
+    def test_engine_swap_scope(self):
+        root = self.ns["CFG_FILE"].parent
+        proc = root / "proc"
+        (proc / "42").mkdir(parents=True)
+        scope = root / "app.slice/nemo-engine-42.scope"
+        scope.mkdir(parents=True)
+        (proc / "42/cgroup").write_text("0::/app.slice/nemo-engine-42.scope\n")
+        read = self.ns["engine_swap"]
+        self.assertEqual(read(42, proc, root), "unknown")
+        for key, value in (("low", 8 << 30), ("swap.current", 0), ("swap.max", 0)):
+            (scope / ("memory." + key)).write_text(str(value))
+        self.assertIn("swap=0  max=0  memory.low=8.0GiB", read(42, proc, root))
+        (scope / "memory.swap.max").write_text("max")
+        self.assertIn("max=unlimited", read(42, proc, root))
+
+    def test_swap_policy(self):
+        cfg = dict(self.ns["DEFAULT_CFG"], swap_policy="required")
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.ns["build_env"](cfg)["NEMO_SWAP_POLICY"], "required")
+            os.environ["NEMO_SWAP_POLICY"] = "inherit"
+            self.assertEqual(self.ns["build_env"](cfg)["NEMO_SWAP_POLICY"], "inherit")
+        self.assertIn("swap_policy", self.ns["validate_cfg"](dict(cfg, swap_policy="disabled")))
+        bad_bus = {"XDG_RUNTIME_DIR": "/nonexistent/nemo", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/nemo-bus"}
+        self.assertEqual(self.run_script(["serve"], dict(bad_bus, NEMO_SWAP_POLICY="inherit"))[0], "serve")
+        for policy in ("required", "invalid"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.run_script(["serve"], dict(bad_bus, NEMO_SWAP_POLICY=policy))
+        self.assertEqual(self.run_script(["generate"], dict(bad_bus, NEMO_SWAP_POLICY="required"))[0], "generate")
+
     def test_aurora_memory(self):
         root = self.ns["CFG_FILE"].parent / "drm"
         read = self.ns["aurora_memory"]
@@ -90,15 +119,20 @@ class Launcher(unittest.TestCase):
 
         with patch.dict(os.environ, {}, clear=True):
             cfg = preview("m1-prose")
+            self.assertEqual(cfg, self.ns["load_cfg"]())
             self.assertEqual((cfg["preload_layers"], cfg["zero_copy_mb"]), (23, 3072))
             self.assertEqual((cfg["ctx"], cfg["chunk"]), (180000, 2048))
             env = self.ns["build_env"](cfg)
             self.assertTrue(Path(env["STRATA_DFLASH_SCORER"]).is_file())
-            self.assertEqual(env["STRATA_NEMO_STAGE_MB"], "512")
+            self.assertEqual((env["STRATA_NEMO_STAGE_MB"], cfg["dflash_block"]), ("256", 4))
+            other = preview("m1-prose-27")
+            self.assertEqual((self.ns["build_env"](other)["STRATA_NEMO_STAGE_MB"], other["dflash_block"]), ("128", 8))
             self.assertEqual(env["STRATA_NEMO_PREFETCH"], "0")
             self.ns["save_cfg"](cfg)
             self.assertTrue(self.ns["load_cfg"]()["prose_tuning"])
             restored = self.ns["build_env"](preview("m1-desktop"))
+            self.assertEqual(restored["NEMO_PROSE_TUNING"], "0")
+            self.assertEqual(restored["STRATA_DFLASH_BLOCK"], "8")
             for key in ("STRATA_DFLASH_SCORER", "STRATA_NEMO_STAGE_MB", "STRATA_NEMO_PREFETCH"):
                 self.assertNotIn(key, restored)
 
@@ -227,10 +261,28 @@ class Launcher(unittest.TestCase):
         probe = self.ns["STATE_DIR"] / "probe-bin"
         probe.write_text("#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$STRATA_NEMO_PRELOAD_LAYERS\" \"$STRATA_NEMO_ZERO_COPY_MB\" \"$STRATA_NEMO_HOT_MB\"\n")
         probe.chmod(0o755)
-        self.assertEqual(self.run_script(["serve"], {"NEMO_BIN": str(probe)}), ["28", "4096", "0"])
+        self.assertEqual(self.run_script(["serve"], {"NEMO_BIN": str(probe)}), ["23", "3072", "0"])
         overrides = {"NEMO_BIN": str(probe), "STRATA_NEMO_PRELOAD_LAYERS": "999",
                      "STRATA_NEMO_ZERO_COPY_MB": "999999", "STRATA_NEMO_HOT_MB": "512"}
         self.assertEqual(self.run_script(["serve"], overrides), ["999", "999999", "512"])
+
+    def test_wrapper_prose_defaults_and_overrides(self):
+        args = self.run_script(["serve"])
+        for flag, value in (("--ctx", "180000"), ("--chunk", "2048")):
+            self.assertEqual(args[args.index(flag) + 1], value)
+        args = self.run_script(["serve", "--ctx=32768", "--chunk", "512"])
+        self.assertNotIn("--ctx", args)
+        self.assertEqual(args.count("--chunk"), 1)
+        self.assertEqual(args[args.index("--chunk") + 1], "512")
+        probe = self.ns["STATE_DIR"] / "env-probe"
+        probe.write_text('#!/bin/sh\necho "$STRATA_DS_GPU_FRACTION $STRATA_DFLASH_BLOCK $STRATA_NEMO_STAGE_MB $STRATA_NEMO_PREFETCH $STRATA_DFLASH_SCORER"\n')
+        probe.chmod(0o755)
+        env = {"NEMO_BIN": str(probe), "NEMO_SWAP_POLICY": "inherit"}
+        with patch.dict(os.environ, {"HOME": str(self.ns["STATE_DIR"]), "PATH": os.environ["PATH"], "NEMO_CAP_WRAPPER": "/nonexistent"}, clear=True):
+            self.assertEqual(self.run_script(["serve"], env),
+                             ["0.82", "4", "256", "0", str(self.ns["ROOT"] / "tools/df_scorer.json")])
+            self.assertEqual(self.run_script(["serve"], dict(env, NEMO_PROSE_TUNING="0", STRATA_DFLASH_BLOCK="8")),
+                             ["0.82", "8"])
 
     def test_restart_requires_shutdown(self):
         self.ns.update(BIN_PATH=Path("/bin/true"), read_pid=lambda: 123, stop_server=lambda **kw: (False, "occupied"),
@@ -244,8 +296,8 @@ class Launcher(unittest.TestCase):
     def test_optimal_defaults_forwarded(self):
         env = self.ns["build_env"](self.ns["DEFAULT_CFG"])
         want = {
-            "STRATA_DS_GPU_FRACTION": "0.78",
-            "STRATA_DFLASH_BLOCK": "8",
+            "STRATA_DS_GPU_FRACTION": "0.82",
+            "STRATA_DFLASH_BLOCK": "4",
             "STRATA_DFLASH_HEAD_ROWS": "131072",
             "STRATA_DFLASH_HISTORY": "4096",
             "STRATA_DFLASH_ADAPT": "1",
@@ -254,8 +306,8 @@ class Launcher(unittest.TestCase):
             "STRATA_DFLASH_Q_SCALE": "1.0",
             "STRATA_DFLASH_Q4": "1",
             "STRATA_NEMO_FUSE_VERIFY": "1",
-            "STRATA_NEMO_PRELOAD_LAYERS": "28",
-            "STRATA_NEMO_ZERO_COPY_MB": "4096",
+            "STRATA_NEMO_PRELOAD_LAYERS": "23",
+            "STRATA_NEMO_ZERO_COPY_MB": "3072",
             "STRATA_NEMO_HOT_MB": "0",
             "STRATA_NEMO_READ_LINES": "256",
             "STRATA_NEMO_CACHE_SLOTS": "4",

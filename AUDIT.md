@@ -189,3 +189,87 @@ Navigation output digests differed between 24 and 25 covered layers. The two
 25-layer runs agreed. Treat these as workload measurements, not identical token
 traces. The historical 50+ result in docs/SILVER_BULLET_M1.md used 2048 context
 and all 28 layers covered. A version regression remains unconfirmed.
+
+## Heap and swap follow-up
+
+The running Aurora 7.4.0-aurora27 driver reported 58,851,889,152 bytes global
+and 56,750,035,968 bytes per client. Vulkan reported 56,749,981,696 bytes,
+only 54,272 bytes below the client ceiling. The [installed Mesa revision](https://github.com/aurora-silicon/mesa/blob/6e98bc6c8765cdc25fcf0a51d140827123203449/src/aurora/vulkan/hk_physical_device.c)
+uses both kernel limits when sizing the unified heap. A 56 GiB client would
+exceed the current global ceiling. The build source for the local kernel
+modifications was not verified. No system limits were changed.
+
+With swap disabled for the engine scope, a 7,680 MiB mapping cap and two
+512 MiB staging slots, verification admission failed at 6,278 MiB available
+against a 6,747 MiB reserve. Shrinking each slot to 128 MiB removed 768 MiB
+from the planned reserve. During the next 28-layer attempt, preload stopped
+with 6,955 MiB available, 1 MiB pinned, a 6,235 MiB reserve and a 1,404 MiB
+request. The engine finished with one staged layer. A larger advertised heap
+would not supply the missing RAM.
+
+| Resident + mapped | Pooled greedy tokens/s | Slowest essay | Sampled | Available GiB at readiness |
+|---|---:|---:|---:|---:|
+| 23 + 2 | 43.66 | 40.19 | 43.65 | 8.21 |
+| 22 + 4 | 43.79 | 41.25 | 47.19 | 7.15 |
+| 22 + 5 (28 attempted) | 45.92 | 43.00 | 46.04 | 5.33 |
+| 22 + 5 (m1-prose-27) | 45.52 | 41.11 | 44.17 | 5.46 |
+
+These are short prose probes at 180000 configured context and chunk 2048.
+Use the command above with `NEMO_SWAP_POLICY=required`. Set
+`STRATA_NEMO_STAGE_MB=512` to reproduce the earlier staging size.
+The scope showed zero swap usage and a zero swap limit during live inspection.
+GPU backing, file cache reclamation and system-wide swap remain separate.
+
+## Fixed 25-layer heap comparison
+
+All runs kept 23 resident and two read-only mapped expert layers with the
+remaining three staged. Context capacity was 180000, chunk 2048 and swap
+protection required. Each staging cap applies to two slots. The driver reports
+commitments for the entire GPU, so these snapshots include the desktop.
+
+| Slot MiB | DFlash block | Hot cache MiB | Navigation | Pooled | Sampled | GPU committed GiB at readiness |
+|---|---:|---:|---:|---:|---:|---:|
+| 128 | 8 | 0 | 38.56 | 42.14 | 42.72 | 47.25 |
+| 128 | 8 | 768 | 26.36 | 26.90 | 30.09 | 47.99 |
+| 64 | 8 | 0 | 38.10 | 41.45 | 41.64 | 47.12 |
+| 128 | 4 | 0 | 39.91 | 42.98 | 42.70 | 47.24 |
+| 256 | 4 | 0 | 41.02 | 43.70 | 43.40 | 47.37 |
+| 256 repeat | 4 | 0 | 40.79 | 43.49 | 43.29 | 47.36 |
+
+Reproduce with `NEMO_SWAP_POLICY=required python3 -B tools/nemo_speed.py --prose --profile m1-prose --stage-mb 256 --block 4`.
+The hot-cache experiment also set `STRATA_NEMO_RUNTIME_CACHE=1` and `--hot-mb 768`.
+The selected settings use 256 MiB more planned staging space than two 128 MiB
+slots. Throughput varies with load and draft acceptance. These short probes
+do not establish a sustained speedup over the earlier 43.66 tokens/s run.
+
+## Expert staging traffic at 25 layers
+
+The M1 Max ran the original engine, the packed cache and the original engine
+again, serially with swap protection required. All runs used 23 resident and two
+mapped layers, three staged layers, 180000 context capacity, chunk 2048, DFlash
+block 4 and two 256 MiB staging caps. Run with
+`NEMO_SWAP_POLICY=required python3 -B tools/nemo_speed.py --prose --profile m1-prose --ctx 180000 --chunk 2048 --stage-prof`.
+
+| Run | Requested matrices | Hit rate | Copied GiB | Upload µs per requested matrix | Greedy tokens/s | Slowest essay tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fixed 2 MiB cells | 33378 | 70.24% | 14.03 | 16.28 | 44.40 | 41.91 |
+| Aligned cells | 33878 | 74.54% | 12.19 | 10.42 | 45.34 | 42.51 |
+| Fixed cells repeat | 33482 | 70.31% | 14.05 | 17.17 | 42.08 | 38.62 |
+
+Traffic and time sum rounded counters for staged batches of two and three rows
+across the entire run, including warmup and sampled generation. Upload includes
+host bookkeeping and waits. The packed cache copied about 14% fewer bytes per
+requested matrix. These counters do not measure total DRAM bandwidth. Larger
+prefill batches still stream the same weight volume. The five response hashes
+matched between the packed run and the fixed repeat. The first baseline's
+sampled hash differed. Greedy speed covers three short prompts with 128 output
+tokens each. Run variability limits conclusions about sustained speed and
+performance at a filled context.
+
+With profiling disabled, the installed build reached 44.05 tokens/s pooled,
+41.35 on navigation, 44.02 on climate, 47.17 on libraries and 42.76 sampled.
+
+A fresh-default check with `python3 -B tools/nemo_speed.py --prose` and no
+profile override confirmed 25/28 coverage and 180000 context. Greedy throughput
+was 43.74 tokens/s pooled with a 40.87 minimum. Sampled prose reached 43.80.
+The benchmark uses one parking slot to isolate cold requests.

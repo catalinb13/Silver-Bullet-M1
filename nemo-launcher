@@ -51,11 +51,13 @@ DEFAULT_CFG: dict[str, Any] = {
     "chunk": 2048,
     "threads": 8,
     "vram_margin": 0,
-    "gpu_fraction": "0.78",
-    "prose_tuning": False,
+    "gpu_fraction": "0.82",
+    "prose_tuning": True,
+    "prose_stage_mb": 256,
+    "swap_policy": "auto",
     "dflash": True,
     "dflash_quant": "q4",      # q4 | q5 | q6 | q8
-    "dflash_block": 8,         # 2..16; adaptive controller sizes actual depth
+    "dflash_block": 4,         # 2..16; adaptive controller sizes actual depth
     "dflash_head_rows": 131072, # 65536 | 131072
     "dflash_history": 4096,    # draft KV window matching the trained SWA window
     "dflash_adapt": True,      # probe/fallback to plain when speculation is slower
@@ -65,8 +67,8 @@ DEFAULT_CFG: dict[str, Any] = {
     "suffix": True,            # context suffix drafting alongside DFlash2 (optimal)
     "suffix_draft_max": 15,    # max adaptive suffix depth (controller truncates false matches)
     "fuse_verify": True,       # fused target verify path
-    "preload_layers": 28,      # maximum resident layers, subject to the live memory budget
-    "zero_copy_mb": 4096,      # read-only mapping budget, typically two Q3 layers
+    "preload_layers": 23,      # maximum resident layers, subject to the live memory budget
+    "zero_copy_mb": 3072,      # read-only mapping budget, typically two Q3 layers
     "hot_mb": 0,               # hot-expert cache off (3072 regressed combined DFlash2+suffix verify)
     "read_lines": 256,         # default read_file page size
     "cache_slots": 4,
@@ -80,19 +82,27 @@ DEFAULT_CFG: dict[str, Any] = {
 }
 
 PROFILES = {
-    "tuned": {k: DEFAULT_CFG[k] for k in ("preload_layers", "zero_copy_mb", "hot_mb", "suffix_draft_max")},
+    "tuned": dict(preload_layers=28, zero_copy_mb=4096, hot_mb=0, suffix_draft_max=15),
     "throughput": dict(preload_layers=28, zero_copy_mb=6144, hot_mb=0, suffix_draft_max=15),
     "staged": dict(preload_layers=23, zero_copy_mb=0, hot_mb=0, suffix_draft_max=3),
 }
 
 # These profiles explicitly own the context, chunk and fraction as well as residency.
 PROFILES.update({
-    "m1-prose": dict(preload_layers=23, zero_copy_mb=3072, hot_mb=0, suffix_draft_max=15,
-                     ctx=180000, chunk=2048, gpu_fraction="0.82", prose_tuning=True),
+    "m1-prose": {k: DEFAULT_CFG[k] for k in (
+        "preload_layers", "zero_copy_mb", "hot_mb", "suffix_draft_max", "ctx", "chunk",
+        "gpu_fraction", "prose_tuning", "prose_stage_mb", "dflash_block")},
+    "m1-prose-27": dict(preload_layers=22, zero_copy_mb=7680, hot_mb=0, suffix_draft_max=15,
+                        ctx=180000, chunk=2048, gpu_fraction="0.82", prose_tuning=True, prose_stage_mb=128, dflash_block=8),
     "m1-32k": dict(PROFILES["throughput"], ctx=32768, chunk=512, gpu_fraction="0.90"),
     "m1-180k": dict(PROFILES["throughput"], ctx=180000, chunk=512, gpu_fraction="0.81"),
     "m1-desktop": dict(PROFILES["tuned"], ctx=180000, chunk=2048, gpu_fraction="0.78"),
 })
+
+# Keep legacy presets independent of the fresh-install prose defaults in both CLI and benchmarks.
+for preset in PROFILES.values():
+    preset.setdefault("prose_tuning", False)
+    preset.setdefault("dflash_block", 8)
 
 SPARK = "▁▂▃▄▅▆▇█"
 
@@ -128,6 +138,8 @@ def validate_cfg(cfg: dict[str, Any]) -> str | None:
         parse_addr(cfg.get("addr"))
     except ValueError as exc:
         return str(exc)
+    if cfg.get("swap_policy", "auto") not in ("auto", "required", "inherit"):
+        return "swap_policy must be auto, required or inherit"
     alias = cfg.get("alias")
     if not isinstance(alias, str) or not alias or alias != alias.strip() or any(c.isspace() for c in alias):
         return "alias must be a non-empty model name without whitespace"
@@ -135,7 +147,7 @@ def validate_cfg(cfg: dict[str, Any]) -> str | None:
         ("ctx", 64, 262_144), ("chunk", 1, 1_048_576), ("threads", 1, 512),
         ("vram_margin", 0, 1_000_000), ("dflash_head_rows", 1, 1_048_576),
         ("dflash_history", 1, 1_048_576), ("preload_layers", 0, 1_000_000),
-        ("zero_copy_mb", 0, 10_000_000), ("hot_mb", 0, 10_000_000),
+        ("zero_copy_mb", 0, 10_000_000), ("hot_mb", 0, 10_000_000), ("prose_stage_mb", 1, 4096),
         ("read_lines", 0, 1_000_000), ("cache_slots", 0, 1_048_576),
         ("cache_mb", 0, 10_000_000), ("park_slots", 0, 1_048_576),
         ("park_mb", 0, 10_000_000), ("park_disk_gb", 0, 100_000),
@@ -341,6 +353,7 @@ def http_get_json(url: str, timeout: float = 0.6) -> tuple[int, dict[str, Any] |
 def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env = os.environ.copy()
     env["NEMO_BIN"] = str(BIN_PATH)
+    env.setdefault("NEMO_SWAP_POLICY", cfg.get("swap_policy", "auto"))
     env["STRATA_DS_GPU_FRACTION"] = str(cfg["gpu_fraction"])
     env["STRATA_DFLASH"] = "1" if cfg["dflash"] else "0"
     env["STRATA_DFLASH_BLOCK"] = str(cfg["dflash_block"])
@@ -351,12 +364,13 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["STRATA_DFLASH_Q_MODE"] = str(cfg["dflash_q_mode"])
     env["STRATA_DFLASH_Q_SCALE"] = str(cfg["dflash_q_scale"])
     env["STRATA_NEMO_FUSE_VERIFY"] = "1" if cfg["fuse_verify"] else "0"
-    env["STRATA_NEMO_PRELOAD_LAYERS"] = str(cfg.get("preload_layers", 28))
-    env["STRATA_NEMO_ZERO_COPY_MB"] = str(cfg.get("zero_copy_mb", 4096))
+    env["STRATA_NEMO_PRELOAD_LAYERS"] = str(cfg["preload_layers"])
+    env["STRATA_NEMO_ZERO_COPY_MB"] = str(cfg["zero_copy_mb"])
     env["STRATA_NEMO_HOT_MB"] = str(cfg.get("hot_mb", 0))
-    if cfg.get("prose_tuning"):
+    env["NEMO_PROSE_TUNING"] = "1" if cfg["prose_tuning"] else "0"
+    if cfg["prose_tuning"]:
         env.setdefault("STRATA_DFLASH_SCORER", str(ROOT / "tools" / "df_scorer.json"))
-        env.setdefault("STRATA_NEMO_STAGE_MB", "512")
+        env.setdefault("STRATA_NEMO_STAGE_MB", str(cfg["prose_stage_mb"]))
         env.setdefault("STRATA_NEMO_PREFETCH", "0")
     env["STRATA_NEMO_READ_LINES"] = str(cfg["read_lines"])
     q = str(cfg["dflash_quant"]).lower()
@@ -487,7 +501,7 @@ def _start_server(cfg: dict[str, Any]) -> tuple[bool, str]:
             f"pressure_wait={waited}s frac={cfg['gpu_fraction']} "
             f"dflash={cfg['dflash']}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']}/adapt={int(cfg['dflash_adapt'])})"
             f" suffix={'on(cap=' + str(cfg.get('suffix_draft_max', 15)) + ')' if cfg.get('suffix', True) else 'off'}"
-            f" layers={cfg.get('preload_layers', 28)}p/{cfg.get('zero_copy_mb', 4096)}m/hot{cfg.get('hot_mb', 0)}\n"
+            f" layers={cfg['preload_layers']}p/{cfg['zero_copy_mb']}m/hot{cfg.get('hot_mb', 0)}\n"
         )
         log_f.flush()
         global _child, _log_sink
@@ -879,6 +893,23 @@ class Monitor:
             self.stop_ev.wait(0.5)
 
 
+def engine_swap(pid: int, proc=Path("/proc"), root=Path("/sys/fs/cgroup")) -> str:
+    """Read the actual scope policy, including when a wrapper was bypassed."""
+    try:
+        path = next(line[3:] for line in (proc / str(pid) / "cgroup").read_text().splitlines()
+                    if line.startswith("0::/"))
+        if ".." in Path(path).parts:
+            return "unknown"
+        scope = root / path.lstrip("/")
+        limit = (scope / "memory.swap.max").read_text().strip()
+        used = int((scope / "memory.swap.current").read_text())
+        low = int((scope / "memory.low").read_text())
+        maximum = "unlimited" if limit == "max" else fmt_bytes(int(limit))
+        return f"{scope.name}  swap={fmt_bytes(used)}  max={maximum}  memory.low={fmt_bytes(low)}"
+    except (OSError, StopIteration, ValueError):
+        return "unknown"
+
+
 def print_status(cfg: dict[str, Any]) -> int:
     pid = read_pid()
     code, health = http_get_json(base_url(cfg) + "/health", timeout=0.8)
@@ -899,13 +930,17 @@ def print_status(cfg: dict[str, Any]) -> int:
         print(f"Aurora GPU  {fmt_bytes(gpu['user_committed'])} committed by all users  "
               f"global limit {fmt_bytes(gpu['limit'])}  client limit {fmt_bytes(gpu['client_limit'])}")
     print(f"Status   : {st_lbl}  PID={pid or '-'}  URL={base_url(cfg)}/v1")
+    if pid:
+        print(f"Cgroup   : {engine_swap(pid)}")
     suffix_lbl = f"on(cap={cfg.get('suffix_draft_max', 15)})" if cfg.get('suffix', True) else "off"
     print(f"Settings : ctx={cfg['ctx']}  chunk={cfg['chunk']}  threads={cfg['threads']}  frac={cfg['gpu_fraction']}  "
-          f"layers={cfg.get('preload_layers', 28)}p/{cfg.get('zero_copy_mb', 4096)}m/hot{cfg.get('hot_mb', 0)}  "
+          f"layers={cfg['preload_layers']}p/{cfg['zero_copy_mb']}m/hot{cfg.get('hot_mb', 0)}  "
           f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']})  "
           f"suffix={suffix_lbl}  adapt={'on' if cfg['dflash_adapt'] else 'off'}  mask_rms={cfg['dflash_mask_rms']}  q={cfg['dflash_q_mode']}/{cfg['dflash_q_scale']}  prio={cap}")
+    env = build_env(cfg)
+    print(f"Launch   : staging={env.get('STRATA_NEMO_STAGE_MB', '192')} MiB/slot  swap={env['NEMO_SWAP_POLICY']}")
     if tail.residency:
-        print(f"Weights  : {tail.residency}")
+        print(f"{'Weights' if pid else 'Last run':9}: {tail.residency}")
     if stats:
         p = stats.get("prompt_tokens", 0)
         c = stats.get("cached_tokens", 0)
@@ -1102,10 +1137,10 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
                 f"{sampling or 'T=1.0 top_p=1.0 min_p=0.005'}{restart_mark}"
             )
             safe_add(stdscr, 1, 0, cfg_line, c_warn if dirty_restart else c_dim)
-            if residency:
-                safe_add(stdscr, 2, 1, f"weights: {residency}   client: vibe --model nemochonk", c_cyan)
-            else:
-                safe_add(stdscr, 2, 1, "client: vibe --model nemochonk", c_dim)
+            weights = ("weights" if pid else "last run") + f": {residency}   " if residency else ""
+            stage = os.getenv("STRATA_NEMO_STAGE_MB", str(mon.cfg["prose_stage_mb"] if mon.cfg["prose_tuning"] else 192))
+            swap = os.getenv("NEMO_SWAP_POLICY", mon.cfg["swap_policy"])
+            safe_add(stdscr, 2, 1, f"{weights}stage={stage} MiB/slot  swap={swap}   client: vibe --model nemochonk", c_cyan)
 
             # ── Live Activity / Progress Bar ──────────────────────────
             y = 3
@@ -1317,9 +1352,6 @@ def main() -> int:
         parser.error(str(exc))
     if args.cmd in ("start", "restart"):
         if args.profile:
-            # A different named profile must also turn off persisted prose overrides.
-            cfg["prose_tuning"] = False
-            sources["prose_tuning"] = args.profile
             sources.update(dict.fromkeys(PROFILES[args.profile], args.profile))
             cfg.update(PROFILES[args.profile])
         for key in ("preload_layers", "zero_copy_mb", "hot_mb"):

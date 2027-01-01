@@ -18,6 +18,26 @@ CODE = "Implement a Python LRU cache with a doubly linked list. Include tests an
 PROSE = "Write a detailed essay about the history of ocean navigation, from early sailors to modern satellites."
 
 
+def staging_summary(lines):
+    """Aggregate rounded engine counters by batch length, excluding resident layers."""
+    groups = {}
+    for line in lines:
+        _, marker, data = line.partition("STAGE_PROF nt=")
+        if not marker:
+            continue
+        fields = dict(word.split("=", 1) for word in ("nt=" + data).split() if "=" in word)
+        mats = int(fields["staged_mats"])
+        if not mats:
+            continue
+        group = groups.setdefault(fields["nt"], dict(calls=0, matrices=0, hits=0, copied_mib=0, upload_ms=0))
+        group["calls"] += 1
+        group["matrices"] += mats
+        group["hits"] += int(fields["hits"])
+        group["copied_mib"] = round(group["copied_mib"] + float(fields["staged_MiB"]), 1)
+        group["upload_ms"] = round(group["upload_ms"] + float(fields["upload"]), 2)
+    return groups
+
+
 def first_token(port):
     """Time the first nonempty generated delta, excluding role and progress events."""
     payload = dict(model="nemochonk-q3", messages=[dict(role="user", content="Describe an alpine lake.")],
@@ -156,6 +176,9 @@ def main():
     modes.add_argument("--retries", action="store_true", help="time repeated exact hits without a pending spill")
     modes.add_argument("--prose", action="store_true", help="three greedy essays and one sampled essay")
     parser.add_argument("--preload-layers", type=int)
+    parser.add_argument("--stage-mb", type=int, help="cap each of two staging slots in MiB for this run")
+    parser.add_argument("--stage-prof", action="store_true", help="report staged copies and upload time by batch length")
+    parser.add_argument("--hot-mb", type=int, help="cap the staged expert cache in MiB for this run")
     parser.add_argument("--block", dest="dflash_block", type=int)
     modes.add_argument("--probe", action="store_true", help="short decode sweep including repetitive code")
     modes.add_argument("--extended", action="store_true", help="run comparison then retry sweep on the same engine")
@@ -168,6 +191,12 @@ def main():
     parser.add_argument("--gpu-fraction")
     parser.add_argument("--icd", type=Path, help="Vulkan ICD manifest for this process only")
     args = parser.parse_args()
+    if args.stage_prof:
+        os.environ["STRATA_NEMO_STAGE_PROF"] = "1"
+    if args.stage_mb is not None:
+        if not 1 <= args.stage_mb <= 4096:
+            parser.error("--stage-mb must be between 1 and 4096")
+        os.environ["STRATA_NEMO_STAGE_MB"] = str(args.stage_mb)
     if args.icd:
         if not args.icd.is_file():
             parser.error("ICD manifest does not exist")
@@ -191,14 +220,17 @@ def main():
             if args.profile not in ns["PROFILES"]:
                 parser.error(f"unknown launcher profile: {args.profile}")
             cfg.update(ns["PROFILES"][args.profile])
-        for key in ("zero_copy_mb", "ctx", "chunk", "gpu_fraction", "preload_layers", "dflash_block"):
+        for key in ("zero_copy_mb", "hot_mb", "ctx", "chunk", "gpu_fraction", "preload_layers", "dflash_block"):
             if getattr(args, key) is not None:
                 cfg[key] = getattr(args, key)
         if err := ns["validate_cfg"](cfg):
             parser.error(err)
+        env = ns["build_env"](cfg)
+        memory_env = {k: env.get(k) for k in ("STRATA_NEMO_STAGE_MB", "STRATA_NEMO_RUNTIME_CACHE",
+                                             "STRATA_NEMO_STAGE_CACHE", "NEMO_SWAP_POLICY")}
         revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
         print(json.dumps(dict(revision=revision.stdout.strip(), platform=platform.platform(),
-                              binary=str(ns["BIN_PATH"]), settings=cfg,
+                              binary=str(ns["BIN_PATH"]), settings=cfg, memory_env=memory_env,
                               icd=os.getenv("VK_DRIVER_FILES"), aurora_before=ns["aurora_memory"](),
                               model=os.getenv("NEMO_MODEL", "NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"),
                               draft=os.getenv("NEMO_DRAFT_MODEL", "dflash2-nemochonk") if cfg["dflash"] else None)), flush=True)
@@ -226,7 +258,10 @@ def main():
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
-                for line in ns["LOG_FILE"].read_text(errors="replace").splitlines():
+                lines = ns["LOG_FILE"].read_text(errors="replace").splitlines()
+                if args.stage_prof:
+                    print(json.dumps({"staging_by_nt": staging_summary(lines)}))
+                for line in lines:
                     if any(s in line for s in ("Borealis Mesa", "GPU 0:", "zero-copy admission reserve",
                                                "effective context", "resident on GPU", "expert coverage", "zero-copy mapped", "lack mapped", "PRIORITY",
                                                "dflash2:", "host prof", "nemochonk cache:", "stopped")):

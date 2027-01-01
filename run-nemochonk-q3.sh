@@ -16,18 +16,10 @@ export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
 # Serving startup should not wait on a GitHub update check; set STRATA_NO_UPDATE_CHECK=0 to opt in.
 export STRATA_NO_UPDATE_CHECK="${STRATA_NO_UPDATE_CHECK:-1}"
-# Target full coverage subject to live memory and context reservations. The 4096 MiB
-# mapping cap covers two Q3 layers. At 180k context the resident count can drop to
-# 22, leaving four staged. In an earlier run with 26 resident and two mapped, target
-# verify drops from ~32.5 to ~25.5 ms/round on prose (~41 -> ~50 tok/s), and repeat/code
-# prompts reach ~88-89 tok/s. Mapped layers stay file-backed/reclaimable, and the
-# preload gate backs off automatically under memory pressure. The hot-expert cache
-# stays off (HOT_MB=0; HOT_MB=3072 measured slower with speculative verify).
-# Overrides: STRATA_NEMO_PRELOAD_LAYERS=23 STRATA_NEMO_ZERO_COPY_MB=0 restores the old
-# partial-residency default (23 resident + 5 staged, ~5.8 GiB lower resident footprint);
-# STRATA_NEMO_PRELOAD_LAYERS=0 disables expert preloading.
-export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-28}"
-export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-4096}"
+# M1 Max Q3 target: 23 resident and two mapped layers, subject to live memory.
+# Set STRATA_NEMO_ZERO_COPY_MB=0 to disable mapping.
+export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-23}"
+export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-3072}"
 export STRATA_NEMO_HOT_MB="${STRATA_NEMO_HOT_MB:-0}"
 # The one-time preload decompression can briefly raise PSI or swap a page out;
 # keep all MoE layers resident instead of stranding layers on CPU/staging.
@@ -61,10 +53,10 @@ done
 if [[ $ctx =~ ^[1-9][0-9]*$ ]] && (( ctx <= 32768 )); then
     export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.90}"
 else
-    export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.78}"
+    export STRATA_DS_GPU_FRACTION="${STRATA_DS_GPU_FRACTION:-0.82}"
 fi
 # Default sampling comes from the GGUF (temp=1, top_p=1, min_p=0.005); pass --temp 0 for greedy.
-# Tuned verified DFlash2 + adaptive suffix setup: Q4_0 draft + non-causal attention + block 8
+# Tuned verified DFlash2 + adaptive suffix setup: Q4_0 draft + non-causal attention + block 4
 # (controller grows depth after a full-accept streak) + 131,072-row draft head + 4096-token KV
 # window + mask-RMS repair + adaptive plain fallback, plus context suffix drafting whose depth is
 # chosen by the Dinkelbach controller/probe (max 15, direct GPU MoE verify for rows 5..16).
@@ -95,7 +87,12 @@ if [[ ${1:-} == generate || ${1:-} == serve ]]; then
         unset STRATA_DFLASH_Q5 STRATA_DFLASH_Q6
         export STRATA_DFLASH_Q4=1
     fi
-    export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-8}"
+    if [[ ${NEMO_PROSE_TUNING:-1} == 1 ]]; then
+        export STRATA_DFLASH_SCORER="${STRATA_DFLASH_SCORER-$ROOT/tools/df_scorer.json}"
+        export STRATA_NEMO_STAGE_MB="${STRATA_NEMO_STAGE_MB:-256}"
+        export STRATA_NEMO_PREFETCH="${STRATA_NEMO_PREFETCH:-0}"
+    fi
+    export STRATA_DFLASH_BLOCK="${STRATA_DFLASH_BLOCK:-4}"
     export STRATA_DFLASH_HEAD_ROWS="${STRATA_DFLASH_HEAD_ROWS:-131072}"
     export STRATA_DFLASH_HISTORY="${STRATA_DFLASH_HISTORY:-4096}"
     export STRATA_DFLASH_Q_MODE="${STRATA_DFLASH_Q_MODE:-minp}"
@@ -157,16 +154,55 @@ if [[ ${1:-} == generate || ${1:-} == serve ]] && [[ ${STRATA_DFLASH:-1} != 0 ]]
 fi
 # Inject the default model unless the caller passed one.
 has_model=0
-for a in "$@"; do case "$a" in --model|--model=*) has_model=1;; esac; done
+has_chunk=0
+for a in "$@"; do
+    case "$a" in
+        --model|--model=*) has_model=1;;
+        --chunk|--chunk=*) has_chunk=1;;
+    esac
+done
+if [[ ${1:-} == serve && $has_model == 0 ]]; then
+    [[ -n $ctx ]] || extra_args+=(--ctx 180000)
+    (( has_chunk )) || extra_args+=(--chunk 2048)
+fi
 # Pin to the performance cores on M1 Max Aurora Linux when taskset and that CPU range exist.
 CPUS="${NEMO_CPUS:-2-9}"
 PIN=()
 if [[ -n "$CPUS" ]] && command -v taskset >/dev/null 2>&1 && taskset -c "$CPUS" true 2>/dev/null; then
     PIN=(taskset -c "$CPUS")
 fi
+# A transient scope keeps the serving PID and its descendants together. Do
+# not change global swappiness or apply memory policy to the launcher/log sink.
+SCOPE=()
+if [[ ${1:-} == serve ]]; then
+    case "${NEMO_SWAP_POLICY:-auto}" in
+        auto|required)
+            if [[ -e /sys/fs/cgroup/cgroup.controllers ]] &&
+               command -v systemd-run >/dev/null && systemctl --user show -p Version >/dev/null 2>&1; then
+                SCOPE=(systemd-run --user --scope --quiet --collect --unit="nemo-engine-$$.scope"
+                       -p MemorySwapMax=0 -p MemoryLow=8G -- bash -c '
+                    if ! IFS= read -r line < /proc/self/cgroup ||
+                       [[ $line != 0::/* ]] ||
+                       ! IFS= read -r limit < "/sys/fs/cgroup${line#0::}/memory.swap.max" ||
+                       [[ $limit != 0 ]]; then
+                        echo "Could not verify zero engine swap limit" >&2
+                        [[ ${NEMO_SWAP_POLICY:-auto} != required ]] || exit 1
+                    fi
+                    exec "$@"
+                ' nemo-scope)
+            elif [[ ${NEMO_SWAP_POLICY:-auto} == required ]]; then
+                echo "Nemo swap protection requires cgroup v2 and a systemd user manager" >&2
+                exit 1
+            else
+                echo "Nemo swap protection unavailable, inheriting session policy" >&2
+            fi ;;
+        inherit) ;;
+        *) echo "NEMO_SWAP_POLICY must be auto, required or inherit" >&2; exit 2 ;;
+    esac
+fi
 if [ "$#" -ge 1 ] && [ "${1#-}" = "$1" ]; then
     sub="$1"; shift
     if (( ! has_model )); then extra_args+=(--model "$MODEL"); fi
-    exec "${PIN[@]}" "${RUN_BIN[@]}" "$sub" "${extra_args[@]}" "$@"
+    exec "${SCOPE[@]}" "${PIN[@]}" "${RUN_BIN[@]}" "$sub" "${extra_args[@]}" "$@"
 fi
 exec "${PIN[@]}" "${RUN_BIN[@]}" "${extra_args[@]}" "$@"

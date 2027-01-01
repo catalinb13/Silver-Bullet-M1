@@ -37,11 +37,15 @@ pub(crate) mod dev {
         cap: usize,
         signal: Option<crate::backend::HostSignal>,
     }
-    /// One fixed 2 MiB cell in a host staging buffer. NemoChonk routed matrices are <= 1.7 MiB.
+    /// Upper bound for a cached matrix. Keep offsets aligned like the streaming path.
+    fn host_stride(previous: usize, largest: usize) -> usize {
+        previous.max(largest.min(HOST_CELL).next_multiple_of(256)).max(256 << 10)
+    }
     const HOST_CELL: usize = 2 << 20;
     #[derive(Clone, Copy, Default)]
     struct HostCell { key: usize, len: usize, stamp: u64, layer: usize }
     struct HostCache {
+        stride: usize,
         cells: [Vec<HostCell>; 2],
         map: std::collections::HashMap<usize, (usize, usize)>,
         stamp: u64,
@@ -85,6 +89,18 @@ pub(crate) mod dev {
         next: usize,
         cache: Option<HostCache>,
         pending: Option<crate::backend::HostSignal>,
+    }
+    impl HostStage {
+        // Drain before changing the layout or releasing buffers still referenced by GPU work.
+        fn drain_reads(&mut self) -> Option<()> {
+            for signal in self.slots.iter_mut().map(|s| &mut s.signal).chain(std::iter::once(&mut self.pending)) {
+                if let Some(sig) = signal.as_ref() {
+                    (self.waiter)(sig.clone()).ok()?;
+                    *signal = None;
+                }
+            }
+            Some(())
+        }
     }
     pub(crate) struct Part {
         // Logical slot in Dev::parts. May differ from the physical --device index.
@@ -1264,9 +1280,17 @@ pub(crate) mod dev {
     }
 
     #[test]
+    fn host_stride_packs_aligned_cells_without_shrinking_live_entries() {
+        let stride = host_stride(0, 1_600_001);
+        assert!(stride >= 1_600_001 && stride < HOST_CELL);
+        assert_eq!(stride % 256, 0);
+        assert_eq!(host_stride(stride, 1_200_000), stride);
+        assert_eq!(host_stride(stride, HOST_CELL), HOST_CELL);
+    }
+    #[test]
     fn host_cache_victim_respects_layer_fair_share() {
         let cell = |key, stamp, layer| HostCell { key, len: 64, stamp, layer };
-        let cache = |cells: [Vec<HostCell>; 2]| HostCache { cells, map: Default::default(), stamp: 0 };
+        let cache = |cells: [Vec<HostCell>; 2]| HostCache { stride: HOST_CELL, cells, map: Default::default(), stamp: 0 };
         // Own layer's oldest untouched cell wins over another layer's older cell.
         let c = cache([vec![cell(1, 1, 1), cell(2, 10, 2)], vec![cell(3, 0, 2), cell(4, 5, 1)]]);
         assert_eq!(c.victim(20, 1), Some((0, 0)));
@@ -4229,16 +4253,20 @@ pub(crate) mod dev {
             let mut dev_slots = p.slots.lock().unwrap();
             let mut host_stage = p.host_stage.lock().unwrap();
             let slot_cap = max_batch.next_multiple_of(256) + 4 * tile_words;
-            let want_host = max_batch > 0 && std::env::var("STRATA_NEMO_HOST_STAGE").as_deref() != Ok("0") && p.be.signal_waiter().is_some();
-            let host_mem_ok = want_host && if cfg!(target_os = "linux") {
+            let grow = host_stage.as_ref().is_none_or(|h| h.slots.iter().any(|s| s.cap < slot_cap));
+            // Existing slots are already charged. Only probe RAM and acquire a waiter on growth.
+            let want_host = max_batch > 0 && std::env::var("STRATA_NEMO_HOST_STAGE").as_deref() != Ok("0") && (!grow || p.be.signal_waiter().is_some());
+            let host_mem_ok = !want_host || !grow || if cfg!(target_os = "linux") {
                 mem_available_opt().is_some_and(|m| m >= slot_cap.saturating_mul(2).saturating_add(4usize << 30))
             } else {
                 mem_available() >= slot_cap.saturating_mul(2).saturating_add(4usize << 30)
             };
             let mut host_mode = want_host && host_mem_ok;
             if host_mode {
-                let grow = host_stage.as_ref().is_none_or(|h| h.slots.iter().any(|s| s.cap < slot_cap));
                 if grow {
+                    if let Some(st) = host_stage.as_mut() {
+                        st.drain_reads()?;
+                    }
                     *host_stage = None;
                     let waiter = p.be.signal_waiter().unwrap();
                     let mk = || -> Option<HostSlot> {
@@ -4255,38 +4283,32 @@ pub(crate) mod dev {
             }
             if !host_mode && dev_slots.len() < max_batch { *dev_slots = p.be.alloc(max_batch.next_multiple_of(256)).ok()?; }
             // Short verification batches reuse expert matrices across consecutive tokens (one
-            // token is shared between adjacent verify pairs). Fixed 2 MiB cells in both host
+            // token is shared between adjacent verify pairs). Aligned cells sized to the largest staged matrix in both host
             // staging slots act as a layer-partitioned fair-share LRU cache; misses still fill in
             // parallel.
-            let (mut staged_count, mut cells_ok) = (0usize, true);
+            let (mut staged_count, mut largest) = (0usize, 0usize);
             for i in 0..n {
                 for m in [&ups[i], &downs[i]] {
-                    if staged(m) { staged_count += 1; if m.data.len() > HOST_CELL { cells_ok = false; } }
+                    if staged(m) { staged_count += 1; largest = largest.max(m.data.len()); }
                 }
             }
-            let total_cells: usize = host_stage.as_ref().map_or(0, |h| h.slots.iter().map(|s| s.cap / HOST_CELL).sum());
-            let cache_mode = host_mode && nt <= 4 && batches.len() == 1 && cells_ok && staged_count <= total_cells && total_cells > 0
+            let previous = host_stage.as_ref().and_then(|h| h.cache.as_ref()).map_or(0, |c| c.stride);
+            let stride = host_stride(previous, largest);
+            let total_cells: usize = host_stage.as_ref().map_or(0, |h| h.slots.iter().map(|s| s.cap / stride).sum());
+            let cache_mode = host_mode && nt <= 4 && batches.len() == 1 && largest <= HOST_CELL && staged_count <= total_cells && total_cells > 0
                 && std::env::var("STRATA_NEMO_STAGE_CACHE").as_deref() != Ok("0");
             crate::detail!("nemochonk stage2: nt={nt} host={} cache={} staged={staged_count}", u8::from(host_mode), u8::from(cache_mode));
-            if cache_mode && host_stage.as_ref().is_some_and(|h| h.cache.is_none()) {
+            if cache_mode && previous != stride {
                 let st = host_stage.as_mut().unwrap();
-                let waiter = st.waiter.clone();
-                for s in st.slots.iter_mut() {
-                    if let Some(sig) = s.signal.take() { waiter(sig).ok()?; }
-                }
-                if let Some(sig) = st.pending.take() { waiter(sig).ok()?; }
-                let cells = [vec![HostCell::default(); st.slots[0].cap / HOST_CELL],
-                             vec![HostCell::default(); st.slots[1].cap / HOST_CELL]];
-                st.cache = Some(HostCache { cells, map: std::collections::HashMap::new(), stamp: 0 });
+                st.drain_reads()?;
+                let cells = [vec![HostCell::default(); st.slots[0].cap / stride],
+                             vec![HostCell::default(); st.slots[1].cap / stride]];
+                st.cache = Some(HostCache { stride, cells, map: std::collections::HashMap::new(), stamp: 0 });
             } else if !cache_mode && staged_count > 0 && let Some(st) = host_stage.as_mut() {
                 // Calls with no staged matrices (resident or zero-copy mapped layers) do not use the
                 // host staging slots, so keep the persistent cache for the remaining spilled layers.
                 if st.cache.is_some() {
-                    let waiter = st.waiter.clone();
-                    for s in st.slots.iter_mut() {
-                        if let Some(sig) = s.signal.take() { waiter(sig).ok()?; }
-                    }
-                    if let Some(sig) = st.pending.take() { waiter(sig).ok()?; }
+                    st.drain_reads()?;
                     st.cache = None;
                 }
             }
@@ -4307,37 +4329,30 @@ pub(crate) mod dev {
                     let cur = cache.stamp;
                     let mut misses: Vec<(usize, usize, &[u8])> = Vec::new(); // (slot, cell, src)
                     // Mark all hits first so they cannot become eviction victims this call.
-                    let mut staged_list: Vec<(usize, usize, &Mat)> = Vec::new();
-                    for i in s..e {
-                        for (side, m) in [(0usize, &ups[i]), (1usize, &downs[i])] {
-                            if !staged(m) { continue; }
-                            staged_mats += 1;
-                            staged_list.push((side, i, m));
-                        }
-                    }
-                    let mut miss_idx: Vec<usize> = Vec::new();
-                    for (idx, &(side, i, m)) in staged_list.iter().enumerate() {
+                    let mut miss_idx = Vec::new();
+                    for (side, i, m) in (s..e).flat_map(|i| [(0usize, i, &ups[i]), (1usize, i, &downs[i])]) {
+                        if !staged(m) { continue; }
+                        staged_mats += 1;
                         let key = m.data.as_ptr() as usize;
                         if let Some(&(si, ci)) = cache.map.get(&key) {
                             let cell = &mut cache.cells[si][ci];
                             if cell.key == key && cell.len == m.data.len() {
                                 cell.stamp = cur;
-                                let ptr = st.slots[si].buf.addr() + (ci * HOST_CELL) as u64;
+                                let ptr = st.slots[si].buf.addr() + (ci * stride) as u64;
                                 if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
                                 cache_hits += 1;
                                 continue;
                             }
                         }
-                        miss_idx.push(idx);
+                        miss_idx.push((side, i, m));
                     }
                     // Evict the coldest cells if no free cell remains, then wait for prior GPU reads.
                     // Fair-share per layer keeps earlier layers' cells from thrashing each other.
                     let mut evict_wait = false;
-                    for &idx in &miss_idx {
-                        let (side, i, m) = staged_list[idx];
+                    for (side, i, m) in miss_idx {
                         let key = m.data.as_ptr() as usize;
                         let len = m.data.len();
-                        if len > HOST_CELL { return None; }
+                        if len > stride { return None; }
                         // A full map rules out any free cells. During initial fill search
                         // both slots, keeping the cell table authoritative for duplicate keys.
                         let free = if cache.map.len() < total_cells {
@@ -4357,7 +4372,7 @@ pub(crate) mod dev {
                         let cell = &mut cache.cells[loc.0][loc.1];
                         *cell = HostCell { key, len, stamp: cur, layer };
                         cache.map.insert(key, loc);
-                        let ptr = st.slots[loc.0].buf.addr() + (loc.1 * HOST_CELL) as u64;
+                        let ptr = st.slots[loc.0].buf.addr() + (loc.1 * stride) as u64;
                         if side == 0 { up_ptr[i] = ptr; } else { dn_ptr[i] = ptr; }
                         let src = overrides.get(side * n + i).and_then(|o| *o).filter(|b| b.len() == m.data.len()).unwrap_or(m.data);
                         misses.push((loc.0, loc.1, src));
@@ -4368,9 +4383,9 @@ pub(crate) mod dev {
                     if evict_wait {
                         if let Some(sig) = st.pending.take() { (st.waiter)(sig).ok()?; }
                     }
-                    let bases = st.slots.iter().map(|s| s.ptr).collect::<Vec<_>>();
+                    let bases = [st.slots[0].ptr, st.slots[1].ptr];
                     misses.par_iter().for_each(|&(si, ci, src)| unsafe {
-                        let base = bases[si] + ci * HOST_CELL;
+                        let base = bases[si] + ci * stride;
                         std::ptr::copy_nonoverlapping(src.as_ptr(), base as *mut u8, src.len())
                     });
                     host_slot = None;

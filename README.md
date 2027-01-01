@@ -44,12 +44,11 @@ lifecycle launcher. It also includes a tested Vibe configuration.
 
 ## Measured numbers (M1 Max, 62 GiB, Aurora Linux, Vulkan)
 
-For prose on the 64 GB M1 Max, run `nemo-launcher restart --profile m1-prose`.
-The profile keeps **180,000 context and 2,048-token chunks**. Two runs averaged
-**43.46 and 43.19 tokens/s** across three short greedy essays, with 23 resident
-expert layers, two mapped and three staged. About 8 GiB remained available at
-startup. These [measurements](AUDIT.md#m1-max-prose-tuning) cover short prompts
-with the full context capacity configured. Performance at a full window is untested.
+On the 64 GB M1 Max, `nemo-launcher start` defaults to **180,000 context,
+2,048-token chunks and 25 layers covered** when memory permits. The optimized
+build averaged **44.05 tokens/s** across three short greedy essays with 23
+resident layers, two mapped and three staged. These [measurements](AUDIT.md#expert-staging-traffic-at-25-layers)
+use short prompts. Performance at a full window is untested.
 
 These historical short-prompt measurements used the earlier residency and speculation settings.
 Use the effective coverage in the startup log when comparing new runs.
@@ -114,8 +113,11 @@ nemo-launcher logs -f
 ```
 
 OpenAI-compatible endpoint: `http://127.0.0.1:8080/v1` (model alias `nemochonk-q3`; Vibe alias
-`nemochonk`). Fresh settings use a 180k context, 2048-token chunks, 8 threads, a 0.78 GPU
-fraction and adaptive Q4 DFlash2 with block size 8.
+`nemochonk`). Fresh settings use a 180k context, 2048-token chunks, 8 threads, a 0.82 GPU
+fraction and adaptive Q4 DFlash2 with block size 4. Fresh installs use `m1-prose`.
+The launcher retains saved choices. To switch an existing installation, run
+`nemo-launcher restart --profile m1-prose`. Check the resolved settings first
+with `nemo-launcher restart --profile m1-prose --dry-run`.
 
 | Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap |
 |---|---:|---:|---:|---:|
@@ -133,26 +135,42 @@ prefills. Restore the original context and memory settings with
 | Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap | Context | Chunk | GPU fraction |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | m1-prose | 23 | 3072 | 0 | 15 | 180000 | 2048 | 0.82 |
+| m1-prose-27 | 22 | 7680 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-32k | 28 | 6144 | 0 | 15 | 32768 | 512 | 0.90 |
 | m1-180k | 28 | 6144 | 0 | 15 | 180000 | 512 | 0.81 |
 | m1-desktop | 28 | 4096 | 0 | 15 | 180000 | 2048 | 0.78 |
 
-Use `nemo-launcher restart --profile m1-prose` for 180000 context and chunk
-2048 on the 64 GB M1 Max. With the default Q4 DFlash settings it covered 23
-resident and two mapped layers, staging three. It enables the greedy draft
-scorer, uses 512 MiB staging buffers and disables prefetch. Explicit environment
-overrides take precedence. For more free memory, set `STRATA_NEMO_ZERO_COPY_MB=0`
+The default enables the greedy draft scorer, caps each of two staging slots at
+256 MiB and disables prefetch. The direct Q3 wrapper applies these settings
+to `serve` and `generate`. With its default model, `serve` also supplies context
+and chunk sizes when omitted. Set `STRATA_NEMO_STAGE_MB` to override the slot cap. For more free memory, set `STRATA_NEMO_ZERO_COPY_MB=0`
 when selecting the profile. This kept pooled prose above 40 tokens/s but dropped
-navigation below 40. See [measurements](AUDIT.md#m1-max-prose-tuning).
+navigation below 40. See [measurements](AUDIT.md#fixed-25-layer-heap-comparison).
+Short verification batches reuse aligned cache cells sized to the largest
+staged matrix seen in the current cache. On the M1 Max this reduced copies per
+requested matrix by about 14% at the same staging cap. Add `--stage-prof` to
+`tools/nemo_speed.py` to [compare staging traffic](AUDIT.md#expert-staging-traffic-at-25-layers).
 Switch back with `nemo-launcher restart --profile m1-desktop`.
 
-The tuned profile is the default. Actual residency depends on free memory and the
-context reservation. A 180k run on the 62 GiB M1 Max covered 22 resident and two
-mapped layers, with four staged. Check `nemo-launcher status` for current coverage.
-Use `nemo-launcher start --profile throughput` on a quiet machine. In a short
-180k-configured [M1 Max probe](AUDIT.md#gpu-memory-and-driver-probe), this covered
-26 layers and left 6.56 GiB available at readiness. Use `--profile tuned` to
-restore desktop headroom. The tuned, throughput and staged profiles preserve context, chunk and GPU fraction. Existing settings persist across launches.
+On a quiet machine, `nemo-launcher restart --profile m1-prose-27` targets 22
+resident plus five mapped layers. A short run reached 45.52 tokens/s pooled with
+5.46 GiB available at readiness. Use `m1-prose` for more desktop headroom.
+
+For `serve`, the wrapper requests a transient systemd user scope with
+`MemorySwapMax=0` and `MemoryLow=8G`. Check `nemo-launcher status` for the
+actual scope and limits. The low threshold is best effort and depends on parent
+cgroups. File-backed weights can still be reclaimed. Preventing anonymous swap
+can increase pressure on other apps and the risk of out-of-memory termination.
+The launcher saves this choice as `swap_policy`. The environment variable
+`NEMO_SWAP_POLICY` overrides it for one launch. The default `auto` warns when the user manager is unavailable.
+Use `NEMO_SWAP_POLICY=required` to refuse startup without verified protection or
+`NEMO_SWAP_POLICY=inherit` to use the calling session's policy.
+
+Actual residency depends on free memory and the context reservation. Check
+`nemo-launcher status` for coverage, staging cap and swap policy. When stopped,
+it labels the previous run's coverage separately. The `tuned`, `throughput` and
+`staged` profiles preserve context, chunk and GPU fraction, select block 8 and
+disable prose-specific overrides. Use `m1-desktop` to restore the 0.78 fraction.
 `STRATA_NEMO_PRELOAD_LAYERS`, `STRATA_NEMO_ZERO_COPY_MB` and `STRATA_NEMO_HOT_MB`
 override the profile for CLI start and restart. Use `--dry-run` to preview without saving.
 
