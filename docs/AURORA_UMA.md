@@ -89,3 +89,42 @@ Both runs used 18 preloaded layers, two read-only mapped layers (2,952 MiB), and
 ### Headless graphics check
 
 Run `bash tools/aurora-tile-bench.sh` to compare storing versus discarding an unused second RGBA8 color attachment at 1920×1080. The first attachment is always stored. The test verifies every pixel in that image after each variant outside the timed samples. It alternates order and measures submit through queue idle over 21 measured draws per variant. The medians were 357.46 µs with STORE and 326.96 µs with DONT_CARE. Only discard attachments whose contents will never be consumed. The test does not measure a game or establish which hardware counters changed. Strata has a compute backend and does not own any game render passes.
+
+## Adaptive expert mapping
+
+Preview with `nemo-launcher start --profile m1-adaptive --dry-run`. Use
+`nemo-launcher start --profile m1-adaptive` when stopped or `restart` when
+running. Return to the standard profile with `nemo-launcher restart --profile m1-prose`.
+
+The profile preloads up to 18 layers and then imports read-only file-backed
+expert pairs up to a cumulative 15,360 MiB. Live headroom already accounts for
+previous imports. Only the cumulative cap needs to subtract them again.
+The loader keeps an additional 1 GiB in reserve, checks host and Vulkan
+headroom, and requires memory pressure and swap I/O telemetry. It retries
+transient pressure for up to one second per admission phase. Remaining layers
+use staging. This decision happens at startup and stays fixed during inference.
+
+Reproduce the short M1 Max Q3 benchmark with
+
+```sh
+NEMO_CAP_WRAPPER=/dev/null STRATA_NEMO_PRELOAD_LAYERS=18 \
+STRATA_NEMO_ADAPTIVE_MAP=1 STRATA_NEMO_ZERO_COPY_MB=15360 \
+STRATA_VK_PRIORITY=medium bash run-nemochonk-q3.sh bench \
+  --gpu --backend vulkan --ctx 2048 --pp 32 --tg 48 --reps 3
+```
+
+| 18 preloaded layers | Mapped | Staged | Prefill tokens/s | Decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| 3,072 MiB fixed cap | 2 | 8 | 115.6 | 24.2 |
+| 15,360 MiB fixed cap | 10 | 0 | 136.6 | 35.5 |
+| 15,360 MiB adaptive | 10 | 0 | 139.1 | 36.1 |
+
+The main gain came from eliminating staging. Adaptive mapping used 14,785 MiB
+and left 10,303 MiB available at the end of mapping. The two larger-budget
+decode ranges overlap. A separate launcher run with a 180,000-token context
+limit and DFlash enabled reached 35.3 tokens/s on prose and 36.3 on code
+with short prompts. Full-context throughput and coverage remain unverified.
+
+The [matched launcher comparison](../AUDIT.md#open-m1-max-prose-throughput-regression)
+found a throughput regression even with adaptive mapping disabled. Keep the
+profile experimental until the historical 25-layer baseline is reproducible.

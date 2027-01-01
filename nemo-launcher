@@ -68,6 +68,7 @@ DEFAULT_CFG: dict[str, Any] = {
     "suffix_draft_max": 15,    # max adaptive suffix depth (controller truncates false matches)
     "fuse_verify": True,       # fused target verify path
     "preload_layers": 23,      # maximum resident layers, subject to the live memory budget
+    "adaptive_map": False,
     "zero_copy_mb": 3072,      # read-only mapping budget, typically two Q3 layers
     "hot_mb": 0,               # hot-expert cache off (3072 regressed combined DFlash2+suffix verify)
     "read_lines": 256,         # default read_file page size
@@ -99,8 +100,11 @@ PROFILES.update({
     "m1-desktop": dict(PROFILES["tuned"], ctx=180000, chunk=2048, gpu_fraction="0.78"),
 })
 
+PROFILES["m1-adaptive"] = dict(PROFILES["m1-prose"], adaptive_map=True, preload_layers=18, zero_copy_mb=15360)
+
 # Keep legacy presets independent of the fresh-install prose defaults in both CLI and benchmarks.
 for preset in PROFILES.values():
+    preset.setdefault("adaptive_map", False)
     preset.setdefault("prose_tuning", False)
     preset.setdefault("dflash_block", 8)
 
@@ -157,7 +161,7 @@ def validate_cfg(cfg: dict[str, Any]) -> str | None:
         v = cfg[key]
         if not is_int(v) or not lo <= v <= hi:
             return f"{key} must be an integer in {lo}..{hi}"
-    for key in ("prose_tuning", "dflash", "dflash_adapt", "suffix", "fuse_verify", "sidecache", "pressure_relaxed", "verbose"):
+    for key in ("adaptive_map", "prose_tuning", "dflash", "dflash_adapt", "suffix", "fuse_verify", "sidecache", "pressure_relaxed", "verbose"):
         if not isinstance(cfg.get(key), bool):
             return f"{key} must be true or false"
     if cfg.get("dflash_quant") not in ("q4", "q5", "q6", "q8"):
@@ -365,6 +369,7 @@ def build_env(cfg: dict[str, Any]) -> dict[str, str]:
     env["STRATA_DFLASH_Q_SCALE"] = str(cfg["dflash_q_scale"])
     env["STRATA_NEMO_FUSE_VERIFY"] = "1" if cfg["fuse_verify"] else "0"
     env["STRATA_NEMO_PRELOAD_LAYERS"] = str(cfg["preload_layers"])
+    env["STRATA_NEMO_ADAPTIVE_MAP"] = "1" if cfg["adaptive_map"] else "0"
     env["STRATA_NEMO_ZERO_COPY_MB"] = str(cfg["zero_copy_mb"])
     env["STRATA_NEMO_HOT_MB"] = str(cfg.get("hot_mb", 0))
     env["NEMO_PROSE_TUNING"] = "1" if cfg["prose_tuning"] else "0"
@@ -934,7 +939,7 @@ def print_status(cfg: dict[str, Any]) -> int:
         print(f"Cgroup   : {engine_swap(pid)}")
     suffix_lbl = f"on(cap={cfg.get('suffix_draft_max', 15)})" if cfg.get('suffix', True) else "off"
     print(f"Settings : ctx={cfg['ctx']}  chunk={cfg['chunk']}  threads={cfg['threads']}  frac={cfg['gpu_fraction']}  "
-          f"layers={cfg['preload_layers']}p/{cfg['zero_copy_mb']}m/hot{cfg.get('hot_mb', 0)}  "
+          f"mapping={'adaptive' if cfg['adaptive_map'] else 'fixed'}  layers={cfg['preload_layers']}p/{cfg['zero_copy_mb']}m/hot{cfg.get('hot_mb', 0)}  "
           f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']})  "
           f"suffix={suffix_lbl}  adapt={'on' if cfg['dflash_adapt'] else 'off'}  mask_rms={cfg['dflash_mask_rms']}  q={cfg['dflash_q_mode']}/{cfg['dflash_q_scale']}  prio={cap}")
     env = build_env(cfg)

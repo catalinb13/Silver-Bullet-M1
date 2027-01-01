@@ -273,3 +273,42 @@ A fresh-default check with `python3 -B tools/nemo_speed.py --prose` and no
 profile override confirmed 25/28 coverage and 180000 context. Greedy throughput
 was 43.74 tokens/s pooled with a 40.87 minimum. Sampled prose reached 43.80.
 The benchmark uses one parking slot to isolate cold requests.
+
+## Open M1 Max prose throughput regression
+
+Keep `m1-adaptive` opt-in while investigating. On Aurora 7.4.0-aurora29
+with the adaptive changes on top of `77210471`, the standard preset fell
+22.5% below the historical fresh-default result despite identical coverage.
+The cause remains open. Both current runs used the same release binary.
+
+| Run | Preloaded / mapped / staged | Pooled greedy tok/s | Slowest essay | Sampled tok/s |
+| --- | --- | ---: | ---: | ---: |
+| Historical fresh defaults (above) | 23 / 2 / 3 | 43.74 | 40.87 | 43.80 |
+| Current m1-prose | 23 / 2 / 3 | 33.89 | 32.15 | 34.14 |
+| Current m1-adaptive | 18 / 9 / 1 | 35.53 | 32.92 | 37.97 |
+
+Run serially with the engine stopped. Each run pools three 128-token greedy
+essays by total decode time. DFlash block 4, context capacity 180000, chunk
+2048 and 256 MiB staging were common to both. The prompts were short.
+
+```sh
+NEMO_SWAP_POLICY=required python3 -B tools/nemo_speed.py --prose --profile m1-prose
+NEMO_SWAP_POLICY=required python3 -B tools/nemo_speed.py --prose --profile m1-adaptive
+```
+
+Adaptive mapped 13,152 MiB. The last layer needed 1,632 MiB and only
+455 MiB remained after pinned memory and reserves. Raising the cap alone
+would not admit it. Memory PSI some avg10 at readiness differed substantially
+(11.13% standard, 0.70% adaptive). The observed 4.8% advantage is a single
+pair of runs. The 49% short-context gain in the direct benchmark compares
+against 20 covered layers and cannot establish a gain over the 25-layer preset.
+
+### Next session
+
+Build release binaries with Forge for `fe927c21` (historical baseline),
+`77210471` (Vulkan changes) and this revision. Run the standard command
+above on each under the same kernel, Mesa, power profile and model. Verify
+the binary path, 23 + 2 coverage, memory pressure, draft acceptance and
+greedy response hashes. If the drop starts at `77210471`, isolate readback
+and top-1 changes separately. If the historical binary is also slow, check
+the driver stack, clocks and memory pressure before changing the mapping policy.

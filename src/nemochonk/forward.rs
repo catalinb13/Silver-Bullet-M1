@@ -847,12 +847,22 @@ fn importable_expert_pair(up: &Mat, down: &Mat, n_expert: usize,
         && ds.checked_mul(n_expert)? == down_file.1).then_some((us, ds))
 }
 
+fn adaptive_imports() -> bool {
+    std::env::var("STRATA_NEMO_ADAPTIVE_MAP").as_deref() == Ok("1")
+}
+
+fn import_total_budget(existing: usize, incremental: usize, cap: Option<usize>) -> usize {
+    existing.saturating_add(incremental).min(cap.unwrap_or(usize::MAX))
+}
+
 /// Which zero-copy layer imports an `import_spilled_experts` pass may perform.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImportMode {
     /// Read-only `MAP_SHARED` file-backed imports only; stop on the first unavailable layer so
     /// the caller can preload remaining layers into resident device memory (RO-first hybrid).
     ReadOnlyOnly,
+    /// Optional post-preload growth. Never substitute private COW pages.
+    Adaptive,
     /// Read-only first, then private writable copy-on-write fallback for any remaining layer.
     Any,
 }
@@ -879,7 +889,9 @@ fn import_spilled_experts(
     let align = dev.nemo_host_import_align();
     if align == 0 { return; }
     let ro_enabled = std::env::var("STRATA_NEMO_RO_ZERO_COPY").as_deref() != Ok("0");
-    if mode == ImportMode::ReadOnlyOnly && !ro_enabled { return; }
+    if mode != ImportMode::Any && !ro_enabled { return; }
+    let grow = mode == ImportMode::Adaptive;
+    let reserve = if grow { reserve.saturating_add(1024 * memory::MIB) } else { reserve };
     let cfg = &model.cfg;
     let mut shown = *breakdown;
     let consumed = shown.total.saturating_sub(reserve);
@@ -895,8 +907,20 @@ fn import_spilled_experts(
     let existing_raw: usize = model._host_imports.iter().map(|&(_, l)| l).sum();
     let existing_layers = model._host_imports.len() / 2;
     let existing_ro = model._host_maps.iter().filter(|m| m.is_read_only()).count() / 2;
-    let policy = super::memory::PressurePolicy::from_env();
-    let mut tracker = super::memory::AdmissionTracker::new(policy.clone());
+    let mut policy = memory::PressurePolicy::from_env();
+    if grow {
+        // Limit preload relaxation to the normal read-only mapping ceiling.
+        // Respect stricter explicit thresholds and require quiet swap counters.
+        let strict = memory::PressurePolicy::default();
+        policy.some_avg10_max = policy.some_avg10_max.min(10.0);
+        policy.full_avg10_max = policy.full_avg10_max.min(10.0);
+        policy.swap_delta_max = policy.swap_delta_max.min(strict.swap_delta_max);
+        policy.explicit_some = true;
+        policy.explicit_full = true;
+        policy.require_psi = true;
+        policy.require_swap_io = true;
+    }
+    let mut tracker = memory::AdmissionTracker::new(policy);
     tracker.seed_swap_baseline(preload_swap_baseline);
     // Optional bounded pressure-aware pacing between mapped layers (`STRATA_NEMO_PACE_MS`,
     // default 0/off: a 500 ms experiment on the full model did not lower peak PSI because avg10
@@ -908,15 +932,26 @@ fn import_spilled_experts(
         return;
     };
     let cap_mb = std::env::var("STRATA_NEMO_ZERO_COPY_MB").ok().and_then(|v| v.parse::<usize>().ok());
-    let cap_bytes = cap_mb.map(|mb| mb.saturating_mul(super::memory::MIB));
+    let cap_bytes = cap_mb.map(|mb| mb.saturating_mul(memory::MIB));
+    let cap_bytes = if mode == ImportMode::ReadOnlyOnly && adaptive_imports() {
+        Some(cap_bytes.unwrap_or(usize::MAX).min(3072 * memory::MIB))
+    } else { cap_bytes };
     let head_budget = spilled_import_budget(start_snap.available, model.pin_accounting.charge(model_pinned), reserve, None);
     if head_budget < 1 << 20 { return; }
-    let budget = cap_bytes.map_or(head_budget, |c| c.min(head_budget));
+    // Existing mappings are already charged in head_budget. Only the explicit
+    // cap is cumulative across passes.
+    let budget = import_total_budget(existing_mapped, head_budget, cap_bytes);
+    if grow {
+        crate::say!("nemochonk: adaptive mapping after preload: {} MiB mapped, up to {} MiB more, {} MiB reserved",
+            existing_mapped >> 20, budget.saturating_sub(existing_mapped) >> 20, reserve >> 20);
+    }
     let mut last_available = start_snap.available;
     let mut stopped: Option<String> = None;
     // Clean read-only mappings use relaxed PSI admission (headroom, swap-churn and telemetry
     // checks unchanged), and preserve swap-churn refusal state for quiet recovery.
-    if let Err(e) = tracker.observe_ro_mapping(Some(&start_snap), model.pin_accounting.charge(model_pinned), 0, reserve, 0) {
+    // Adaptive growth uses the retryable per-layer check below so a transient
+    // preload swap burst gets a chance to settle without resetting the baseline.
+    if !grow && let Err(e) = tracker.observe_ro_mapping(Some(&start_snap), model.pin_accounting.charge(model_pinned), 0, reserve, 0) {
         crate::detail!("nemochonk: zero-copy mapping skipped at admission: {e} (reserve {} MiB, pinned {} MiB, MemAvailable {} MiB)", reserve >> 20, model_pinned >> 20, start_snap.available >> 20);
         return;
     }
@@ -936,7 +971,7 @@ fn import_spilled_experts(
     // SoA repack in `nemo_bulk`, leaving the limited userptr cap and GPU preload budget for MXFP4
     // layers which gain ~2x bandwidth from SoA repacking.
     let mut layer_order: Vec<usize> = (0..model.layers.len()).collect();
-    if mode == ImportMode::ReadOnlyOnly {
+    if mode != ImportMode::Any {
         layer_order.sort_by_key(|&il| match &model.layers[il].ffn {
             Some((_, _, Ffn::Moe { down_exps, .. })) if down_exps.ty == crate::quant::GgmlType::MXFP4 => (1usize, il),
             _ => (0usize, il),
@@ -982,7 +1017,8 @@ fn import_spilled_experts(
         let ro_retry_ms = std::env::var("STRATA_NEMO_RO_RETRY_MS").ok()
             .and_then(|v| v.parse::<u64>().ok()).unwrap_or(5_000).min(20_000);
         let charge = model.pin_accounting.charge(model_pinned.saturating_add(new_used_before));
-        let try_ro_first = mode == ImportMode::ReadOnlyOnly || !ro_dead;
+        let ro_retry_ms = if grow { ro_retry_ms.min(1000) } else { ro_retry_ms };
+        let try_ro_first = mode != ImportMode::Any || !ro_dead;
         let mut admitted = None;
         let mut last_err = None;
         let mut pre = None;
@@ -1013,12 +1049,18 @@ fn import_spilled_experts(
         // previously imported layers. Keep the existing host reserve checks above.
         if let Some(be) = dev.parts.first().map(|p| &p.be)
             && be.name() == "vulkan"
-            && let Ok((free, _)) = be.mem_info()
-            && layer_mapped > free
         {
-            crate::detail!("nemochonk: skipping zero-copy layer {il}, needs {} MiB, Vulkan has {} MiB free", layer_mapped >> 20, free >> 20);
-            skipped += 1;
-            continue;
+            let free = match be.mem_info() {
+                Ok((free, _)) => free,
+                Err(_) if grow => { stopped = Some("Vulkan budget unavailable".into()); break; }
+                Err(_) => usize::MAX,
+            };
+            let needed = if grow { layer_mapped.saturating_add(memory::MIB * 1024) } else { layer_mapped };
+            if needed > free {
+                crate::detail!("nemochonk: skipping zero-copy layer {il}, needs {} MiB, Vulkan has {} MiB free", needed >> 20, free >> 20);
+                skipped += 1;
+                continue;
+            }
         }
         // Map and pin one expert pair (read-only `MAP_SHARED` first when enabled, then private
         // writable fallback). The returned maps own the backing memory until moved into the model.
@@ -1054,7 +1096,7 @@ fn import_spilled_experts(
             }
         } else { None };
         if pinned_pair.is_none() {
-            if mode == ImportMode::ReadOnlyOnly {
+            if mode != ImportMode::Any {
                 stopped = Some(format!("read-only host import unavailable at layer {il}"));
                 break;
             }
@@ -1139,7 +1181,7 @@ fn import_spilled_experts(
     if new_layers > 0 {
         crate::say!("nemochonk: zero-copy mapped {} spilled expert tensors ({} layers, {} MiB mapped, {} MiB raw, {} read-only file-backed) in {:.1} s; {} MiB budget, reserve {} MiB, MemAvailable {} MiB{}",
             imported, layers, used >> 20, raw_used >> 20, ro_layers, t0.elapsed().as_secs_f64(), budget >> 20, reserve >> 20, last_available >> 20, stop_note);
-    } else if mode == ImportMode::Any && (skipped > 0 || stopped.is_some()) {
+    } else if mode != ImportMode::ReadOnlyOnly && (skipped > 0 || stopped.is_some()) {
         crate::say!("nemochonk: zero-copy expert mapping skipped ({} MiB budget, {} layers){}",
             budget >> 20, skipped, stop_note);
     }
@@ -1423,7 +1465,8 @@ impl<'a> NemoModel<'a> {
             // many layers as driver/admission headroom allows read-only first (fast on cached file
             // pages, one physical copy), then preload the remainder. The device K/V admission ran
             // before this pass so later decisions do not inherit the pin burst. `STRATA_NEMO_RO_FIRST`
-            // forces or disables the pre-pass.
+            // forces or disables the pre-pass. Adaptive mode normally preloads
+            // first so it can spend the remaining headroom on read-only maps.
             let total_expert_bytes: usize = model.layers.iter().filter_map(|l| match &l.ffn {
                 Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) =>
                     Some(up_exps.data.len().saturating_add(down_exps.data.len())),
@@ -1433,7 +1476,7 @@ impl<'a> NemoModel<'a> {
             let ro_first = dev.nemo_unified() && ro_enabled && match std::env::var("STRATA_NEMO_RO_FIRST").as_deref() {
                 Ok("0") => false,
                 Ok("1") => true,
-                _ => total_expert_bytes > dev.budget_left(),
+                _ => !adaptive_imports() && total_expert_bytes > dev.budget_left(),
             };
             if ro_first {
                 let baseline = preload_gate.borrow().tracker().last_swap_baseline();
@@ -1481,7 +1524,8 @@ impl<'a> NemoModel<'a> {
             let mut active_breakdown = memory::reserve_breakdown(&model.cfg, &model.reserve_opts);
             if !model.host_kv_reserved { active_breakdown.release_host_kv(); }
             let mut dev = d.lock().unwrap();
-            import_spilled_experts(g, &mut model, &mut dev, preload_swap_baseline, ImportMode::Any,
+            let mode = if adaptive_imports() { ImportMode::Adaptive } else { ImportMode::Any };
+            import_spilled_experts(g, &mut model, &mut dev, preload_swap_baseline, mode,
                 active_reserve, &active_breakdown);
             // If some MoE layers are neither read-only mapped nor bulk-preloaded, do not let
             // individual expert lookups fill an unbudgeted per-expert cache during inference:
@@ -4636,6 +4680,15 @@ mod tests {
         let moved = guard.disarm();
         assert_eq!(moved, vec![ranges[0]]);
         drop(guard);
+    }
+
+    #[test]
+    fn import_cap_counts_existing_only_once() {
+        assert_eq!(import_total_budget(3000, 1800, Some(7680)), 4800);
+        assert_eq!(import_total_budget(3000, 6000, Some(7680)), 7680);
+        assert_eq!(import_total_budget(3000, 6000, Some(0)), 0);
+        assert_eq!(import_total_budget(3000, 0, None), 3000);
+        assert_eq!(import_total_budget(3000, usize::MAX, Some(7680)), 7680);
     }
 
     #[test]
