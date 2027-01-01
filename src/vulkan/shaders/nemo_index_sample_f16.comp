@@ -1,0 +1,69 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Exact guaranteed lower-bound threshold for NemoChonk's filtered Lightning Indexer (f16 keys).
+// Scores 2048 distinct causally valid keys per query row (128 sink keys [0..128) + 1920 most recent
+// keys [limit - 1920, limit)). By the pigeonhole principle, the minimum score among any 2048
+// distinct keys is <= the true 2048th-highest score across all [0, limit) keys (zero approximation).
+// Dispatch: [nt, 1, 1].
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16R { uint16_t v[]; };
+layout(push_constant) uniform P {
+    F32 q;          // [nt, 4, 128]
+    F32 w;          // [nt, 4]
+    U16R k;         // [nk, 128]
+    U32 thresh;     // [nt] order-keyed min score over the 2048-key sample
+    uint nt;
+    uint nk;
+    float scale;
+} p;
+
+shared uint s_min[8];
+
+float hf(uint16_t b) { return float(uint16BitsToFloat16(b)); }
+
+uint order_key(float x) {
+    uint u = floatBitsToUint(x == 0.0 ? 0.0 : x);
+    return (u & 0x80000000u) != 0u ? ~u : (u ^ 0x80000000u);
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint limit = p.nk - p.nt + t + 1u;
+    if (limit <= 2048u) {
+        if (tid == 0u) p.thresh.v[t] = 0u;
+        return;
+    }
+    uint qbase = t * 512u;
+    uint wbase = t * 4u;
+    uint lo = 0xFFFFFFFFu;
+    for (uint sidx = tid; sidx < 2048u; sidx += 256u) {
+        uint j = sidx < 128u ? sidx : (limit - 1920u + (sidx - 128u));
+        uint kbase = j * 128u;
+        float s = 0.0;
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            float acc = 0.0;
+            uint qh = qbase + h * 128u;
+            for (uint d = 0u; d < 128u; d += 4u) {
+                acc = fma(p.q.v[qh + d + 0u], hf(p.k.v[kbase + d + 0u]), acc);
+                acc = fma(p.q.v[qh + d + 1u], hf(p.k.v[kbase + d + 1u]), acc);
+                acc = fma(p.q.v[qh + d + 2u], hf(p.k.v[kbase + d + 2u]), acc);
+                acc = fma(p.q.v[qh + d + 3u], hf(p.k.v[kbase + d + 3u]), acc);
+            }
+            s = fma(p.w.v[wbase + h], max(0.0, acc * p.scale), s);
+        }
+        uint sk = order_key(s);
+        if (sk < lo) lo = sk;
+    }
+    lo = subgroupMin(lo);
+    if (gl_SubgroupInvocationID == 0u) s_min[gl_SubgroupID] = lo;
+    barrier();
+    if (tid == 0u) {
+        uint m = 0xFFFFFFFFu;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) m = min(m, s_min[i]);
+        p.thresh.v[t] = m;
+    }
+}

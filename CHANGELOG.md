@@ -1,5 +1,57 @@
 # Silver Bullet M1 changelog
 
+## 1.8.12 — 2027-01-01
+
+### Default-ON Apple/Borealis & NemoChonk optimizations
+
+- **Lossless MXFP4 2-bit E8M0 packing (`STRATA_VK_MXFP4_E2`, default ON):**
+  adapted from Gufo (MIT). Verified lossless across 100% of all 58,720,256 rows
+  (`28/28` `ffn_up_exps`, `max_span <= 3`), saving **32 MiB/layer (`896 MiB` total)**.
+  Added `src/nemochonk/mxfp4_e2.rs`, single-pass `repack_soa_mxfp4_e2.comp` with
+  outlier fallback, 17 `*_e2.spv` kernel variants, and 3-bucket (`AoS`/`SoA`/`SoA+E2`)
+  adaptive tile-bucket prefill dispatch. On M1 Max this saved an exact `768 MiB` at
+  24 resident layers and gained **`+1` resident layer** (`23/28 → 24/28`).
+- **`VK_SHARING_MODE_EXCLUSIVE` buffers on Apple iGPUs (default ON, `STRATA_VK_TQ=1` opts back in):**
+  disables the separate transfer queue on `apple && igpu` so Borealis stops forcing
+  all buffers into `CONCURRENT` mode (`271.3` vs `331.2 GB/s` copies). Verified
+  **`+3.0%` to `+4.2%`** end-to-end on NemoChonk Q3 (`38.05 → 39.20` pooled
+  back-to-back with identical digests; `libraries` `+4.8%`, `warmup` `+15.5%`).
+- **Split-KV GQA-16 sparse attention at `nt == 1` (`STRATA_VK_NEMO_ATTEND_SPLIT`, default ON):**
+  `nemo_attend_split_f16` + `nemo_attend_combine` reads each selected `f16` K/V row
+  once across all 16 query heads (**`1.46×` faster**: `458.3 → 313.7 µs`).
+- **Lock-free `min_p` pack (`nemo_minp_pack.comp`, default ON, `STRATA_VK_OLD_MINP=1` disables):**
+  subgroup-prefix bucket compaction with automatic overflow fallback (`0.6 ms` total
+  CPU sampling across 81 rounds).
+- **`GuidedForced` JSON/tool-call literal drafting (`STRATA_NEMO_GUIDED_FORCED`, default ON):**
+  drafts 4–7 unambiguous grammar-forced literal tokens (including tentative empty-branch
+  skipping of optional `ws` in `json_schema`) with exact per-row masked verification.
+- **Coding-agent cache controls & telemetry:** added `cache_prompt`, `cache_persist`,
+  and `cache_capture` (default `true`) plus `cache_common_prefix_tokens` and
+  `cache_miss_reason`.
+
+### Opt-in & foundation additions (default OFF)
+
+- **`STRATA_NEMO_COUPLED=1` (`src/nemochonk/coupled.rs`, MIT):** exact counter-based
+  Gumbel-max sampling. Flipped to opt-in default OFF after live tool-enabled `temp=1`
+  A/B testing showed independent-draft coupling lowered acceptance (`47.6% → 40.4%`,
+  `38.97 → 37.53 tok/s`).
+- **`STRATA_VK_NEMO_HEAD_SCREEN=1`:** RaBitQ 2-bit screened `Q5_K` LM head with shared-memory
+  query bit-planes (`+~200 MiB` VRAM, slightly slower at matched 24/28 residency).
+- **`STRATA_NEMO_ROUTE_EARLY=1`:** mid-layer router readback prefetch for staged layers
+  (stalled `prose` on M1 Max).
+- **`STRATA_VK_NEMO_INDEX_FILTER=1`:** exact sampled-threshold filtered Lightning Indexer
+  with overflow fallback (overflowed to dense on `0.0` ReLU ties under uniform keys).
+- **`STRATA_VK_NEMO_ROUTE_RANK=1`:** rank-pass router (`nemo_route_w128` is `2.6×` faster).
+- **Pixtral vision foundation (`src/vision/pixtral.rs`):** `ProjectorKind::Pixtral` encoder
+  graph scaffolding (no `mmproj` downloaded yet).
+
+### Launcher & docs
+
+- `nemo-launcher status`, `dry-run`, and TUI now show active runtime toggles
+  (`e2`, `vk`, `forced`, and any enabled opt-in flags) without changing saved JSON.
+- Updated `run-nemochonk-q3.sh`, `docs/README.md`, `docs/USAGE.md`,
+  `docs/AURORA_UMA.md`, `AUDIT.md`, and `README.md`.
+
 ## 1.8.11 — 2027-01-01
 
 ### M1 Max defaults and adaptive mapping

@@ -449,6 +449,16 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.ns["load_cfg"](), cfg)
         self.assertFalse(self.ns["CFG_FILE"].with_name(self.ns["CFG_FILE"].name + ".tmp").exists())
 
+    def test_engine_toggles_reflect_v1812_defaults_and_overrides(self):
+        f = self.ns["engine_toggles"]
+        self.assertEqual(f({}), "e2=on  vk=excl  forced=on")
+        self.assertEqual(
+            f({"STRATA_VK_MXFP4_E2": "0", "STRATA_VK_TQ": "1", "STRATA_NEMO_GUIDED_FORCED": "0",
+               "STRATA_NEMO_COUPLED": "1", "STRATA_VK_NEMO_HEAD_SCREEN": "1"}),
+            "e2=off  vk=on  forced=off  coupled=on  screen=on",
+        )
+        self.assertEqual(f({"STRATA_VK_TQ": "1", "STRATA_VK_NO_TQ": "1"}), "e2=on  vk=excl  forced=on")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,151 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "nemo_head_screen.glsl"
+// Builds the RaBitQ 2-bit sketch of a Q5_K output head (rows x 3072).
+// Dispatch: [rows, 1, 1]. Run once at model load.
+layout(push_constant) uniform P {
+    uint64_t w;
+    HS_U32W prefix;        // [rows, 64]
+    HS_U32W rest;          // [rows, 128] (32 sign + 96 second-bit)
+    HS_F32W prefix_scales; // [rows]
+    HS_F32W scales;        // [rows, 2] (1-bit, 2-bit)
+    HS_U32W peaks;         // [6] (float bits: 3 x {err, scaled})
+    uint rows;
+    uint cols;
+} p;
+
+shared float a[3072];
+shared float part[8][2];
+
+void hs_rotate(uint tid) {
+    const uint kPoints = 1024u;
+    for (uint rnd = 0u; rnd < 2u; rnd++) {
+        for (int pp = 4; pp >= 0; pp--) {
+            uint sh = uint(2 * pp);
+            uint low_mask = (1u << sh) - 1u;
+            uint low = tid & low_mask;
+            uint hi = (tid >> sh) << (sh + 2u);
+            float v[3][4];
+            [[unroll]] for (uint c = 0u; c < 3u; c++) {
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    uint idx = hi | (k << sh) | low;
+                    uint j = c * kPoints + idx;
+                    if (pp == 4) {
+                        uint src_j = rnd == 0u ? j : ((j % 3u) * kPoints + (j / 3u));
+                        v[c][k] = hs_flip(a[src_j], hs_sign_bit(rnd, j));
+                    } else {
+                        v[c][k] = a[j];
+                    }
+                }
+            }
+            if (pp == 4 && rnd > 0u) barrier();
+            [[unroll]] for (uint c = 0u; c < 3u; c++) {
+                uint idx0 = c * kPoints + (hi | (0u << sh) | low);
+                uint idx1 = c * kPoints + (hi | (1u << sh) | low);
+                uint idx2 = c * kPoints + (hi | (2u << sh) | low);
+                uint idx3 = c * kPoints + (hi | (3u << sh) | low);
+                float s0 = v[c][0] + v[c][1], d0 = v[c][0] - v[c][1];
+                float s1 = v[c][2] + v[c][3], d1 = v[c][2] - v[c][3];
+                a[idx0] = 0.5 * (s0 + s1);
+                a[idx1] = 0.5 * (d0 + d1);
+                a[idx2] = 0.5 * (s0 - s1);
+                a[idx3] = 0.5 * (d0 - d1);
+            }
+            barrier();
+        }
+    }
+}
+
+void block_total2(uint tid, float x, float y, out float ox, out float oy) {
+    uint lane = tid & 31u, w = tid >> 5u;
+    x = warp_sum(x);
+    y = warp_sum(y);
+    if (lane == 0u) { part[w][0] = x; part[w][1] = y; }
+    barrier();
+    ox = 0.0; oy = 0.0;
+    for (uint i = 0u; i < 8u; i++) { ox += part[i][0]; oy += part[i][1]; }
+    barrier();
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= p.rows) return;
+
+    float vals[12];
+    hs_q5k_load_row(p.w, row, p.cols, tid, vals);
+    for (uint i = 0u; i < 12u; i++) {
+        a[i * 256u + tid] = vals[i];
+    }
+    barrier();
+    // Copy into rotated buffer via in-place two-round WHT (reads `a` in rnd=0, writes `a`).
+    // To avoid aliasing j -> (j%3)*1024 + j/3 inside rnd=1, rnd=1 reads a[] before barrier.
+    hs_rotate(tid);
+
+    float sq = 0.0, one = 0.0, first = 0.0;
+    for (uint i = tid; i < HS_COLS; i += 256u) {
+        float av = a[i];
+        sq = fma(av, av, sq);
+        float ab = abs(av);
+        one += ab;
+        if (i < 32u * HS_PREFIX_WORDS) first += ab;
+    }
+    float s0, s1, h0, h1;
+    block_total2(tid, sq, one, s0, s1);
+    block_total2(tid, first, 0.0, h0, h1);
+
+    float step = HS_STEP * sqrt(s0 / float(HS_COLS));
+    float dot2 = 0.0, codes2 = 0.0;
+    for (uint i = tid; i < HS_COLS; i += 256u) {
+        float ab = abs(a[i]);
+        float m = ab >= step ? 3.0 : 1.0;
+        dot2 = fma(m, ab, dot2);
+        codes2 = fma(m, m, codes2);
+    }
+    float t0, t1;
+    block_total2(tid, dot2, codes2, t0, t1);
+
+    if (tid < HS_WORDS) {
+        uint b1 = 0u, b0 = 0u;
+        for (uint i = 0u; i < 32u; i++) {
+            float av = a[32u * tid + i];
+            uint up = av >= 0.0 ? 1u : 0u;
+            uint far = abs(av) >= step ? 1u : 0u;
+            b1 |= up << i;
+            b0 |= (far == up ? 1u : 0u) << i;
+        }
+        if (tid < HS_PREFIX_WORDS) {
+            p.prefix.v[row * HS_PREFIX_WORDS + tid] = b1;
+        } else {
+            p.rest.v[row * HS_REST_WORDS + (tid - HS_PREFIX_WORDS)] = b1;
+        }
+        p.rest.v[row * HS_REST_WORDS + HS_SIGN_WORDS + tid] = b0;
+    }
+
+    if (tid == 0u) {
+        bool some = s0 > 0.0;
+        float f0 = some ? s0 / max(h0, 1e-30) : 0.0;
+        float f1 = some ? s0 / max(s1, 1e-30) : 0.0;
+        float f2 = some ? s0 / max(t0, 1e-30) : 0.0;
+        p.prefix_scales.v[row] = f0;
+        p.scales.v[2u * row] = f1;
+        p.scales.v[2u * row + 1u] = f2;
+        if (some) {
+            float v0 = s0 / (f0 * f0);
+            float v1 = s0 / (f1 * f1);
+            float v2 = s0 / (f2 * f2);
+            atomicMax(p.peaks.v[0], floatBitsToUint(sqrt(max(float(32u * HS_PREFIX_WORDS) - v0, 0.0))));
+            atomicMax(p.peaks.v[1], floatBitsToUint(sqrt(v0)));
+            atomicMax(p.peaks.v[2], floatBitsToUint(sqrt(max(float(HS_COLS) - v1, 0.0))));
+            atomicMax(p.peaks.v[3], floatBitsToUint(sqrt(v1)));
+            atomicMax(p.peaks.v[4], floatBitsToUint(sqrt(max(t1 - v2, 0.0))));
+            atomicMax(p.peaks.v[5], floatBitsToUint(sqrt(v2)));
+        }
+        if (!(s0 < 1e30) || (some && !(s0 >= 1e-30 && h0 > 0.0))) {
+            atomicMax(p.peaks.v[0], 0x7F800000u);
+        }
+    }
+}

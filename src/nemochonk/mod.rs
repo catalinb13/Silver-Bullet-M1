@@ -7,6 +7,8 @@
 //! one decode token on the GPU with the streams, the recurrent and attention layers resident (`dev.rs`).
 pub mod chat;
 pub mod controller;
+pub mod coupled;
+pub mod mxfp4_e2;
 mod parking;
 mod dev;
 pub mod dflash;

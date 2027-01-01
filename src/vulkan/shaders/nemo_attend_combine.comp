@@ -1,0 +1,61 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Fixed-order reduction across split-KV partials produced by nemo_attend_split_f16.
+// Dispatch: [nh, nt, 1]. One thread per output dimension d (0..255).
+layout(push_constant) uniform P {
+    F32 part; F32 o; uint nh; uint splits;
+} p;
+
+const uint HD = 256u;
+const uint STRIDE = 260u;
+
+shared float sw[64];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint d = gl_LocalInvocationID.x;
+    uint tbase = t * p.splits * p.nh * STRIDE + h * STRIDE;
+    uint step = p.nh * STRIDE;
+
+    if (d == 0u) {
+        float gmax = -3.402823466e+38;
+        for (uint s = 0u; s < p.splits; s++) {
+            uint base = tbase + s * step;
+            float ls = p.part.v[base + 257u];
+            if (ls > 0.0) {
+                float ms = p.part.v[base + 256u];
+                if (ms > gmax) gmax = ms;
+            }
+        }
+        float gl = 0.0;
+        for (uint s = 0u; s < p.splits; s++) {
+            uint base = tbase + s * step;
+            float ls = p.part.v[base + 257u];
+            if (ls > 0.0) {
+                float ms = p.part.v[base + 256u];
+                float w = expf_(ms - gmax);
+                sw[s] = w;
+                gl += ls * w;
+            } else {
+                sw[s] = 0.0;
+            }
+        }
+        float inv = gl > 0.0 ? fdiv(1.0, gl) : 0.0;
+        for (uint s = 0u; s < p.splits; s++) {
+            sw[s] *= inv;
+        }
+    }
+    barrier();
+
+    float acc = 0.0;
+    for (uint s = 0u; s < p.splits; s++) {
+        float w = sw[s];
+        if (w != 0.0) {
+            acc = fma(w, p.part.v[tbase + s * step + d], acc);
+        }
+    }
+    p.o.v[(t * p.nh + h) * HD + d] = acc;
+}

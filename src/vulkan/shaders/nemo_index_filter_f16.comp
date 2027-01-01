@@ -1,0 +1,67 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Exact sampled-threshold filter for NemoChonk's Lightning Indexer at long context (f16 keys).
+// Idea adapted from Gufo's IndexerTopKDecodeFiltered (MIT):
+//   Pass 0 (`nemo_index_filter_f16`): given a guaranteed lower-bound threshold `thresh[t]`
+//   (the 2048th-highest score on a causally valid sample of keys), scores all keys and appends
+//   only `(score_key, key_id)` pairs with `score_key >= thresh[t]`.
+//   If any row overflows `cap`, sets `overflow[t] = 1` so the host falls back to the exact dense
+//   `nemo_scores_tile_f16` + `nemo_select_wide` path (zero approximation, exact top-2048!).
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16R { uint16_t v[]; };
+layout(push_constant) uniform P {
+    F32 q;          // [nt, 4, 128]
+    F32 w;          // [nt, 4]
+    U16R k;         // [nk, 128]
+    U32 thresh;     // [nt] order-keyed float threshold (2048th score from sample)
+    U32 out_keys;   // [nt, cap] order-keyed scores
+    U32 out_ids;    // [nt, cap] key indices
+    U32 counts;     // [nt] candidate count
+    U32 overflow;   // [nt] 1 if count >= cap
+    uint nt;
+    uint nk;
+    uint cap;
+    float scale;
+} p;
+
+float hf(uint16_t b) { return float(uint16BitsToFloat16(b)); }
+
+uint order_key(float x) {
+    uint u = floatBitsToUint(x == 0.0 ? 0.0 : x);
+    return (u & 0x80000000u) != 0u ? ~u : (u ^ 0x80000000u);
+}
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint j = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint limit = p.nk - p.nt + t + 1u;
+    if (j >= limit) return;
+
+    uint qbase = t * 512u;
+    uint wbase = t * 4u;
+    uint kbase = j * 128u;
+    float s = 0.0;
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        float acc = 0.0;
+        uint qh = qbase + h * 128u;
+        for (uint d = 0u; d < 128u; d += 4u) {
+            acc = fma(p.q.v[qh + d + 0u], hf(p.k.v[kbase + d + 0u]), acc);
+            acc = fma(p.q.v[qh + d + 1u], hf(p.k.v[kbase + d + 1u]), acc);
+            acc = fma(p.q.v[qh + d + 2u], hf(p.k.v[kbase + d + 2u]), acc);
+            acc = fma(p.q.v[qh + d + 3u], hf(p.k.v[kbase + d + 3u]), acc);
+        }
+        s = fma(p.w.v[wbase + h], max(0.0, acc * p.scale), s);
+    }
+    uint sk = order_key(s);
+    if (sk >= p.thresh.v[t]) {
+        uint slot = atomicAdd(p.counts.v[t], 1u);
+        if (slot < p.cap) {
+            p.out_keys.v[t * p.cap + slot] = sk;
+            p.out_ids.v[t * p.cap + slot] = j;
+        } else {
+            atomicMax(p.overflow.v[t], 1u);
+        }
+    }
+}

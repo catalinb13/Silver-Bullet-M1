@@ -16,9 +16,13 @@ export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
 # Serving startup should not wait on a GitHub update check; set STRATA_NO_UPDATE_CHECK=0 to opt in.
 export STRATA_NO_UPDATE_CHECK="${STRATA_NO_UPDATE_CHECK:-1}"
-# M1 Max Q3 target: 26 MXFP4-first resident layers and two reclaimable staged layers
-# (~11.75 GiB free, zero pinned expert pages, >41 tok/s across tested prompts).
-# Set STRATA_NEMO_ZERO_COPY_MB=15360 with STRATA_NEMO_PRELOAD_LAYERS=28 for max-speed 28/28.
+# M1 Max Q3 default (`m1-prose`): 26 MXFP4-first resident layers, zero pinned expert pages,
+# stage=256 MiB/slot, DFlash2 q4/B4 (HR=131072, H=4096), adaptive suffix cap 15.
+# Engine defaults on Apple Borealis AGX (v1.8.12): lossless MXFP4 2-bit E8M0 packing
+# (STRATA_VK_MXFP4_E2=0 disables), EXCLUSIVE buffers (STRATA_VK_TQ=1 re-enables transfer queue),
+# nt==1 split-KV GQA-16 attention (STRATA_VK_NEMO_ATTEND_SPLIT=0 disables), lock-free min_p pack
+# (STRATA_VK_OLD_MINP=1 disables), and GuidedForced literal drafting (STRATA_NEMO_GUIDED_FORCED=0 disables).
+# Set STRATA_NEMO_ZERO_COPY_MB=15360 with STRATA_NEMO_PRELOAD_LAYERS=28 for max-speed 28/28 (`m1-adaptive`).
 export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-26}"
 export STRATA_NEMO_ADAPTIVE_MAP="${STRATA_NEMO_ADAPTIVE_MAP:-1}"
 export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-0}"

@@ -1,0 +1,104 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+// Single rank-pass NemoChonk / MiniCPM5 router for decode/verify (n <= 512, k <= 32).
+// Replaces 10 sequential argmax rounds and loop-carried barriers in nemo_route_w128.comp
+// with 2 barriers total while preserving exact order_key + smaller-index tie-breaking.
+// Idea adapted from Gufo's decode-width rank-pass router (MIT).
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 p; F32 bias; I32 ids; F32 wts; I32 inv; uint n; uint k; uint norm; float scale; } p;
+
+shared uint s_key[512];
+shared int s_id[32];
+shared float s_p[32];
+
+uint order_key(float x) {
+    uint u = floatBitsToUint(x == 0.0 ? 0.0 : x);
+    return (u & 0x80000000u) != 0u ? ~u : (u ^ 0x80000000u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.x;
+    uint b = t * p.n;
+    bool has_bias = uint64_t(p.bias) != 0ul;
+    uint n = p.n;
+    uint k = p.k;
+
+    if (tid < k) {
+        s_id[tid] = -1;
+        s_p[tid] = 0.0;
+    }
+
+    float pr0 = 0.0, pr1 = 0.0;
+    uint k0 = 0u, k1 = 0u;
+    if (tid < n) {
+        pr0 = sigmoid(p.p.v[b + tid]);
+        float scv = pr0 + (has_bias ? p.bias.v[tid] : 0.0);
+        k0 = order_key(scv);
+        s_key[tid] = k0;
+    } else {
+        s_key[tid] = 0u;
+    }
+    uint i1 = tid + 256u;
+    if (i1 < n) {
+        pr1 = sigmoid(p.p.v[b + i1]);
+        float scv = pr1 + (has_bias ? p.bias.v[i1] : 0.0);
+        k1 = order_key(scv);
+        s_key[i1] = k1;
+    } else {
+        s_key[i1] = 0u;
+    }
+    barrier();
+
+    if (tid < n) {
+        uint r = 0u;
+        // Count valid experts strictly before tid in (descending key, ascending index) order.
+        for (uint j = 0u; j < tid; j++) {
+            uint kj = s_key[j];
+            if (kj >= k0) r++;
+        }
+        for (uint j = tid + 1u; j < n; j++) {
+            uint kj = s_key[j];
+            if (kj > k0) r++;
+        }
+        if (r < k) {
+            s_id[r] = int(tid);
+            s_p[r] = pr0;
+        }
+    }
+    if (i1 < n) {
+        uint r = 0u;
+        for (uint j = 0u; j < i1; j++) {
+            uint kj = s_key[j];
+            if (kj >= k1) r++;
+        }
+        for (uint j = i1 + 1u; j < n; j++) {
+            uint kj = s_key[j];
+            if (kj > k1) r++;
+        }
+        if (r < k) {
+            s_id[r] = int(i1);
+            s_p[r] = pr1;
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float sum = 0.0;
+        uint used = min(k, n);
+        for (uint j = 0u; j < used; j++) {
+            if (s_id[j] >= 0) sum += s_p[j];
+        }
+        float sc = p.norm != 0u ? fdiv(1.0, max(sum, 6.103515625e-5)) : 1.0;
+        sc *= p.scale;
+        uint kt = t * k;
+        for (uint j = 0u; j < k; j++) {
+            uint o = kt + j;
+            p.ids.v[o] = s_id[j] >= 0 ? s_id[j] : 0;
+            p.wts.v[o] = s_id[j] >= 0 ? s_p[j] * sc : 0.0;
+            p.inv.v[o] = int(o);
+        }
+    }
+}

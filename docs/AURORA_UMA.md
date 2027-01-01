@@ -56,6 +56,16 @@ The release binary picks the new paths when opening an Apple integrated GPU. Eac
 | `STRATA_VK_SINGLE_TOP1` | 1 | When direct readback succeeds, reduce to 32 pairs per row in one GPU dispatch. CPU selects the largest finite winning value with the lowest index on ties. A nonfinite winner triggers the existing fallback. |
 | `STRATA_VK_ZERO_ALLOC` | 1 | Use the Vulkan zero-initialization feature for fresh device allocations when supported. Mapped buffers keep their CPU clear. |
 | `STRATA_VK_KEEP_TABLES` | 0 | Experiment with priority 1.0 on the shared IQ lookup tables. Requires memory priority support. No performance benefit established. |
+| `STRATA_VK_TQ` | 0 (Apple iGPU) | Re-enable a separate Vulkan transfer queue (`VK_SHARING_MODE_CONCURRENT`). Disabled by default on Apple iGPUs so all buffers stay `EXCLUSIVE` (`+3.0%` end-to-end on NemoChonk Q3). |
+| `STRATA_VK_MXFP4_E2` | 1 | Lossless 2-bit E8M0 delta packing for MXFP4 `ffn_up_exps` (`cols = 768`), saving 32 MiB/layer (`896 MiB` total across 28 layers). Set `0` to disable. |
+| `STRATA_VK_NEMO_ATTEND_SPLIT` | 1 | Split-KV GQA-16 shared-KV sparse attention at `nt == 1` (`1.46×` faster: `458 → 314 µs`). Set `0` to disable. |
+| `STRATA_VK_OLD_MINP` | 0 | Set `1` to restore legacy atomic `nemo_minp_filter` instead of lock-free `nemo_minp_pack`. |
+| `STRATA_NEMO_GUIDED_FORCED` | 1 | Draft 4–7 unambiguous grammar-forced literal JSON/tool-call tokens (including optional-`ws` skipping) with exact masked verification. Set `0` to disable. |
+| `STRATA_NEMO_COUPLED` | 0 | Opt-in coupled Gumbel-max sampling. Kept OFF by default because DFlash2 samples proposals independently from `q`, so coupled verification lowered tool-enabled `temp=1` acceptance (`47.6% → 40.4%`). |
+| `STRATA_VK_NEMO_HEAD_SCREEN` | 0 | Opt-in RaBitQ 2-bit screened `Q5_K` LM head (`+~200 MiB` VRAM, slightly slower at matched 24/28 residency). |
+| `STRATA_NEMO_ROUTE_EARLY` | 0 | Opt-in mid-layer router readback prefetch for staged layers (stalled `prose` on M1 Max). |
+| `STRATA_VK_NEMO_INDEX_FILTER` | 0 | Opt-in exact sampled-threshold filtered Lightning Indexer (overflowed to dense on `0.0` ReLU ties). |
+| `STRATA_VK_NEMO_ROUTE_RANK` | 0 | Opt-in rank-pass router (`nemo_route_w128` is `2.6×` faster). |
 
 ### Launcher behavior
 
@@ -232,7 +242,7 @@ Using a real 1-word compute write (preventing empty-dispatch elision):
 ### Deliverables added
 
 - `tools/aurora-symbiosis-bench.sh` — reproducible SLC/DRAM, copy, `ZERO_ALLOC`, and submit-latency suite.
-- `tools/aurora-drirc-borealis.conf` (installed to `~/.drirc`) — sets `hk_host_memory_read_only=true` for `rustingstrata`.
+- `tools/aurora-drirc-borealis.conf` (optional system `~/.drirc` — note `src/vulkan/mod.rs` now auto-sets `hk_host_memory_read_only=true` for `rustingstrata` before device creation).
 - `tools/aurora-sysctl-uma.conf` — ready-to-install sysctl tuning (`vm.page-cluster=0` fixes 128 KiB swap-in read-ahead on 16 KiB pages + zram, dirty writeback bounds, `watermark_scale_factor=30`).
 - `tools/patches/mesa-borealis-zram-budget.patch` — local reference patch excluding in-RAM `/dev/zram*` swap from Borealis `hk_get_free_memory()` swap credit (applied cleanly against `aurora-silicon/mesa` HEAD and unit-tested; **not submitted upstream** because `aurora-silicon/mesa#4605` and `#5104` intentionally credit zram for compressible workloads on 8 GiB Macs).
 - `tools/patches/drm-aurora-g13-symbiosis.md` — source-backed notes on `gem.rs` dual-ledger caps, `fw/boot.rs:340` Tier-3 G13 `agx_stats` gating, completion workqueue affinity, and MGLRU.

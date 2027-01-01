@@ -2092,7 +2092,15 @@ impl<'a> NemoModel<'a> {
             };
             layers.push(DevLayer { attn_norm: nd::upload(d, &l.attn_norm)?, attn_hc: nd::hc_buf(d, &l.hc_attn.read, &l.hc_attn.write, &l.hc_attn.mix)?, ffn, kv });
         }
-        Some((nd::NemoDev { sparse_work, f16_kv,
+        let head_screen = {
+            let p = &d.parts[0];
+            d.tensors(p, &[&[self.out_w][..]]).and_then(|(owned, ts)| {
+                let hs = p.be.nemo_head_screen_build(&ts[0]);
+                drop(owned);
+                hs
+            })
+        };
+        Some((nd::NemoDev { sparse_work, head_screen, f16_kv,
             n, xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
             att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: d.parts[0].be.alloc_readback(4 * cfg.n_vocab).or_else(|| nd::zeros(d, cfg.n_vocab))?,
@@ -3628,6 +3636,22 @@ impl<'a> NemoModel<'a> {
                     nd.read_mixer_and_route(&d, il, want_route, cfg.eps).expect("nemochonk: mixer+router input");
                 }
                 if il > 0 && taps.is_some() { capture(&d, il - 1); }
+                // RouteEarly: for staged (non-bulk) MoE layers, run the router GEMV on the already-computed
+                // pre-mixer `nd.fin[n..2n]` and read back the 10 expert IDs (80 B) BEFORE queueing the mixer,
+                // so the CPU can `madvise(WILLNEED)` those experts while the GPU executes the mixer.
+                // RouteEarly (opt-in STRATA_NEMO_ROUTE_EARLY=1): off by default because synchronous
+                // mid-layer readback stalled `prose` on M1 Max (and ROUTE_EARLY=0 measured 39.32 tok/s).
+                let route_early = std::env::var("STRATA_NEMO_ROUTE_EARLY").as_deref() == Ok("1");
+                let early_sel: Option<Vec<(usize, f32)>> = if route_early && fast()
+                    && let Some((_, _, Ffn::Moe { gate_inp, up_exps, .. })) = &l.ffn
+                    && !d.nemo_bulk_has(up_exps.data.as_ptr() as usize)
+                    && let Some(bb) = nd.layers[il].ffn.as_ref().and_then(|f| f.bias.as_ref()).map(|b| b.addr())
+                {
+                    let xr_pre = nd.fin.addr() + 4 * nd.n as u64;
+                    d.nemo_route_early(gate_inp, xr_pre, bb, cfg.n_expert, cfg.n_used, cfg.weights_norm, cfg.weights_scale)
+                } else {
+                    None
+                };
                 let defer_write = fuse_wr && (l.ffn.is_some() || il + 1 < cfg.n_layer);
                 match &l.mixer {
                     Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
@@ -3658,6 +3682,14 @@ impl<'a> NemoModel<'a> {
                     Mixer::Attn { q, k, v, o, idx_k, .. } =>
                         nd.mix_attn(&d, il, [q, k, v, o, idx_k], cfg.norm_eps, self.attn_dims(), p0, cfg.eps, true, defer_write),
                 }.expect("nemochonk: mixer on the GPU");
+                if let (Some(sel), Some((_, _, Ffn::Moe { up_exps, down_exps, .. }))) = (&early_sel, &l.ffn) {
+                    // Trigger page-cache prefetch on CPU while GPU work from the mixer runs.
+                    for &(e, _) in sel {
+                        up_exps.prefetch_expert_whole(e, cfg.n_expert);
+                        down_exps.prefetch_expert_whole(e, cfg.n_expert);
+                    }
+                }
+                let _ = early_sel;
                 t_mix += t1.elapsed().as_secs_f64();
                 if l.ffn.is_none() && defer_write {
                     pending_ffn = Some((il, nd.upd.addr(), 0, false));

@@ -7,6 +7,9 @@
 // Same push constants and tile-list/dense semantics as gemm_f.
 layout(local_size_x = 512) in;
 #include "common.glsl"
+#ifdef MXFP4_E2
+#include "mxfp4_e2.glsl"
+#endif
 #define SHARED_TABLES
 #include "deq.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
@@ -46,7 +49,11 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
         if (n0 + row < p.rows) {
 #ifdef SOA_W
             uint idx = (n0 + row) * nb + sblk * 8u + blk;
+#ifdef MXFP4_E2
+            uint e = mxfp4_e2_at(wb + uint64_t(N) * 16ul, n0 + row, sblk * 8u + blk);
+#else
             uint e = uint(U8(wb + uint64_t(N) * 16ul).v[idx]);
+#endif
             float d = uintBitsToFloat((min(e, 240u) + 14u) << 23u);
             uint qw = U32(wb + uint64_t(idx) * 16ul + uint64_t(qj * 4u)).v[0];
 #else

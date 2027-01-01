@@ -1,0 +1,115 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "nemo_head_screen.glsl"
+// Stage 2 + 3 fused: prunes rows against Stage 1 bound, refines survivors with full 1-bit + 2-bit
+// RaBitQ bounds, evaluates exact Q5_K dot product ONLY on final survivors, and emits per-block
+// (val_bits, row_id) pairs for argmax_tiles (exact lowest-index tie breaking).
+// Dispatch: [ceil(rows / 256), nt, 1].
+layout(push_constant) uniform P {
+    uint64_t w;
+    HS_F32R x;
+    HS_U32R prefix;
+    HS_U32R rest;
+    HS_F32R prefix_scales;
+    HS_F32R scales;
+    HS_F32R bounds;     // [nt, rows]
+    HS_U32R scratch;
+    HS_U32W tile_pairs; // [nt, nblocks, 2]
+    uint rows;
+    uint cols;
+    uint nblocks;
+} p;
+
+shared uint s_pl[5][96];
+shared float sh_v[8];
+shared uint sh_i[8];
+
+bool better(float a, uint ia, float b, uint ib) {
+    if (ia == 0xFFFFFFFFu || isnan(a)) return false;
+    if (ib == 0xFFFFFFFFu || isnan(b)) return true;
+    return a > b || (a == b && ia < ib);
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, warp = tid >> 5u;
+    uint row = wg * 256u + tid;
+    uint qb = t * HS_Q_STRIDE;
+
+    // Stage token `t`'s 5 query bit-planes into shared memory once per workgroup.
+    [[unroll]] for (uint b = 0u; b < 5u; b++) {
+        if (tid < HS_WORDS) {
+            s_pl[b][tid] = p.scratch.v[qb + b * HS_WORDS + tid];
+        }
+    }
+    barrier();
+
+    float lmax = hs_unkey(p.scratch.v[HS_LMAX_OFF + t]);
+    float bv = uintBitsToFloat(0xFF800000u);
+    uint bi = 0xFFFFFFFFu;
+
+    if (row < p.rows) {
+        float b0 = p.bounds.v[t * p.rows + row];
+        // NaN bound -> conservatively keep; otherwise prune strictly below lmax.
+        if (isnan(b0) || b0 >= lmax) {
+            float delta = uintBitsToFloat(p.scratch.v[qb + 480u]);
+            int psum = int(p.scratch.v[qb + 481u]);
+            int tsum = int(p.scratch.v[qb + 482u]);
+            float add0 = uintBitsToFloat(p.scratch.v[qb + 483u]);
+            float add1 = uintBitsToFloat(p.scratch.v[qb + 484u]);
+            float add2 = uintBitsToFloat(p.scratch.v[qb + 485u]);
+            float f0 = p.prefix_scales.v[row];
+            float f1 = p.scales.v[2u * row];
+            float f2 = p.scales.v[2u * row + 1u];
+
+            uint pbase = row * HS_PREFIX_WORDS;
+            uint rbase = row * HS_REST_WORDS;
+            int s1 = 0, s0 = 0;
+            for (uint j = 0u; j < HS_WORDS; j++) {
+                uint w1 = j < HS_PREFIX_WORDS ? p.prefix.v[pbase + j] : p.rest.v[rbase + (j - HS_PREFIX_WORDS)];
+                uint w0 = p.rest.v[rbase + HS_SIGN_WORDS + j];
+                [[unroll]] for (uint b = 0u; b < 5u; b++) {
+                    uint pl = s_pl[b][j];
+                    int wt = hs_plane_weight(b);
+                    s1 += int(bitCount(w1 & pl)) * wt;
+                    s0 += int(bitCount(w0 & pl)) * wt;
+                }
+            }
+            float est1 = f1 * delta * float(2 * s1 - tsum) + f1 * add1;
+            float est2 = f2 * delta * float(2 * (2 * s1 + s0) - 3 * tsum) + f2 * add2;
+            float keep_b = min(est1, est2);
+            if (isnan(keep_b) || keep_b >= lmax) {
+                float exact = hs_q5k_dot_row(p.w, row, p.cols, p.x, t * p.cols);
+                bv = exact;
+                bi = row;
+            }
+        }
+    }
+
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+        float ov = subgroupShuffleXor(bv, o);
+        uint oi = subgroupShuffleXor(bi, o);
+        if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) { sh_v[warp] = bv; sh_i[warp] = bi; }
+    barrier();
+    if (warp == 0u) {
+        float wv = lane < 8u ? sh_v[lane] : uintBitsToFloat(0xFF800000u);
+        uint wi = lane < 8u ? sh_i[lane] : 0xFFFFFFFFu;
+        for (uint o = 16u; o > 0u; o >>= 1u) {
+            float ov = subgroupShuffleXor(wv, o);
+            uint oi = subgroupShuffleXor(wi, o);
+            if (better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0u) {
+            uint dst = (t * p.nblocks + wg) * 2u;
+            p.tile_pairs.v[dst] = wi == 0xFFFFFFFFu ? 0xFF800000u : floatBitsToUint(wv);
+            p.tile_pairs.v[dst + 1u] = wi;
+        }
+    }
+}

@@ -16,6 +16,9 @@
 #endif
 layout(local_size_x = FAST_WG) in;
 #include "common.glsl"
+#ifdef MXFP4_E2
+#include "mxfp4_e2.glsl"
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
@@ -77,7 +80,11 @@ void main() {
             if (r >= nrows) continue;
             uint idx = (first_row + r) * nb + i;
             uint qw = U32(wbase + uint64_t(idx) * 16ul + uint64_t(itid * 4u)).v[0];
+#ifdef MXFP4_E2
+            uint eb = mxfp4_e2_at(ebase, first_row + r, i);
+#else
             uint eb = uint(U8(ebase).v[idx]);
+#endif
             float d = uintBitsToFloat((min(eb, 240u) + 14u) << 23u);
             uint lo = qw & 0x0F0F0F0Fu, hi = (qw >> 4u) & 0x0F0F0F0Fu;
             vec2 l0 = vec2(unpackFloat2x16(e2m1_pair_f16(lo)));

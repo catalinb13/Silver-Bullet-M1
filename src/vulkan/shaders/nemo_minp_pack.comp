@@ -1,0 +1,65 @@
+#version 460
+#pragma use_vulkan_memory_model
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Lock-free per-block bucket compaction for min-p logit filtering (zero global atomics).
+// Emits surviving `(token_id, logit)` pairs in ascending token order inside fixed-capacity
+// per-block buckets, recording each block's true survivor count so the host can detect overflow
+// and fall back cleanly to the exact full-row path without ever losing a candidate.
+//
+// Layout of `out_words` (u32):
+//   [0 .. nb)                per-block survivor counts
+//   [nb .. nb + nb*cap)      token IDs (bucket b at nb + b*cap)
+//   [nb + nb*cap .. end)     logit bits (bucket b at nb + nb*cap + b*cap)
+//
+// Multi-row dispatch: grid = [nb, rows, 1]; each row uses stride `nb * (1 + 2 * cap)` u32 words.
+layout(push_constant) uniform P {
+    F32 x; F32 cutoffs; U32 out_words;
+    uint n; uint nb; uint cap;
+} p;
+
+shared uint sh_alive[256];
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = wg * 256u + lid;
+    uint row_stride = p.nb * (1u + 2u * p.cap);
+    uint base = row * row_stride;
+    uint idx0 = base + p.nb;
+    uint val0 = idx0 + p.nb * p.cap;
+
+    float v = 0.0;
+    uint alive = 0u;
+    if (gid < p.n) {
+        v = p.x.v[row * p.n + gid];
+        float cutoff = p.cutoffs.v[row];
+        if (!isnan(v) && v >= cutoff) alive = 1u;
+    }
+
+    // Blelloch / inclusive subgroup+block scan (ascending order inside each 256-lane block).
+    uint lane = lid & 31u;
+    uint warp = lid >> 5u;
+    uint w_inc = subgroupInclusiveAdd(alive);
+    if (lane == 31u) sh_alive[warp] = w_inc;
+    barrier();
+    if (warp == 0u) {
+        uint val = lane < 8u ? sh_alive[lane] : 0u;
+        uint exc = subgroupExclusiveAdd(val);
+        if (lane < 8u) sh_alive[lane] = exc;
+    }
+    barrier();
+    uint total_rank = sh_alive[warp] + w_inc;
+    if (lid == 255u) {
+        p.out_words.v[base + wg] = total_rank;
+    }
+    if (alive != 0u) {
+        uint slot = total_rank - 1u;
+        if (slot < p.cap) {
+            uint dst = wg * p.cap + slot;
+            p.out_words.v[idx0 + dst] = gid;
+            p.out_words.v[val0 + dst] = floatBitsToUint(v);
+        }
+    }
+}

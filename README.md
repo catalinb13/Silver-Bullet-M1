@@ -127,11 +127,16 @@ The launcher retains saved choices. To switch an existing installation, run
 `nemo-launcher restart --profile m1-prose`. Check the resolved settings first
 with `nemo-launcher restart --profile m1-prose --dry-run`.
 
-On Apple integrated GPUs, Strata automatically selects cached readback, single-dispatch
-top-1 selection and driver-assisted zero initialization when supported. Existing launcher
-profiles work unchanged. After rebuilding, start the server or restart a running instance
-to load the new binary. See [Aurora unified memory](docs/AURORA_UMA.md#strata-implementation-and-controls)
-for overrides, fallback behavior and benchmark results.
+On Apple integrated GPUs (v1.8.12), Strata automatically selects `VK_SHARING_MODE_EXCLUSIVE`
+buffers (`STRATA_VK_TQ=1` opts back into a transfer queue), lossless MXFP4 2-bit E8M0 packing
+(`STRATA_VK_MXFP4_E2=0` disables), `nt==1` split-KV GQA-16 sparse attention, lock-free `min_p`
+pack, `GuidedForced` JSON/tool-call literal drafting, cached readback, single-dispatch top-1
+selection, and driver-assisted zero initialization when supported. `STRATA_NEMO_COUPLED=1`,
+`STRATA_VK_NEMO_HEAD_SCREEN=1`, `STRATA_NEMO_ROUTE_EARLY=1`, `STRATA_VK_NEMO_INDEX_FILTER=1`,
+and `STRATA_VK_NEMO_ROUTE_RANK=1` remain opt-in. Existing launcher profiles work unchanged;
+`nemo-launcher status` and `--dry-run` now display the active runtime toggles. See
+[Aurora unified memory](docs/AURORA_UMA.md#strata-implementation-and-controls) for overrides,
+fallback behavior, and benchmark results.
 
 | Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap |
 |---|---:|---:|---:|---:|

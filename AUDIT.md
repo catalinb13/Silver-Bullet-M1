@@ -413,3 +413,38 @@ prefills back-to-back. Note: under `~6.7 GiB` desktop load, `m1-prose` drops
 below 40 tok/s at 16k–32k (`32.2–33.7 tok/s`), while `m1-adaptive` stays
 `+11% to +18%` faster (`37.6–38.1 tok/s`, `400.4 tok/s` prefill) at `4.5–6.0 GiB`
 free RAM.
+
+## v1.8.12 audit and M1 Max tuning pass (2027-01-01)
+
+Full review of commit history, docs, `run-nemochonk-q3.sh`, `nemo-launcher`, and
+working-tree feature additions under live desktop load (`~53 GiB` free RAM,
+`3.3 GiB` zram swap used, `7.4.0-aurora29` + `agx_vote_hold`, `180k` ctx,
+DFlash2 `q4/B4`):
+
+1. **`STRATA_NEMO_COUPLED` flipped to opt-in (`=1`, default OFF):** Because
+   `dflash.rs` drafts independently from `q` rather than sharing the Gumbel
+   key, default-ON coupled verification bypassed `accept_filtered_dist` and
+   dropped acceptance on real tool-enabled `temp=1, top_p=1, min_p=0.005`
+   requests from **`121/254` (47.6%) → `112/277` (40.4%)**
+   (**`38.97 → 37.53 tok/s`**). *(Non-tool `nemo_speed.py --prose` probes had
+   `steer.ban = Some([TOOL_CALLS])`, which already disabled `coupled_key`.)*
+2. **`VK_SHARING_MODE_EXCLUSIVE` default on Apple iGPUs (`STRATA_VK_TQ=1` opts back in):**
+   Creating a separate transfer queue forced all Vulkan buffers into
+   `VK_SHARING_MODE_CONCURRENT` (`src/vulkan/mod.rs:1411`). Disabling it by
+   default on `apple && igpu` delivered a repeatable **`+3.0%` to `+4.2%`** gain
+   at matched `24/28` residency (`38.05 → 39.20` pooled back-to-back with
+   identical digests; `libraries` `41.11 → 43.07`, `warmup` `41.32 → 47.71`,
+   `sample_prose` `40.13`; earlier paired sweep `39.23–39.53 → 40.27–40.87`).
+3. **Lossless MXFP4 2-bit E8M0 packing (`STRATA_VK_MXFP4_E2`, default ON):**
+   Saved **exact `768 MiB`** across 24 resident layers (`36,996 MiB` vs
+   `37,764 MiB` unpacked), admitting **`+1` resident layer** (`23/28 → 24/28`,
+   `38.31 → 39.23–39.53` greedy, `35.16 → 39.63–39.88` sampled).
+4. **Confirmed defaults (no drift):** `agx_vote_hold` loaded, `vm.page-cluster=0`,
+   `vm.watermark_scale_factor=30`, `vm.swappiness=10`, `rustingstrata-cap`
+   (`cap_sys_nice=eip`, `STRATA_VK_PRIORITY=high`), and
+   `hk_host_memory_read_only=true` auto-set in `src/vulkan/mod.rs`. `m1-prose`
+   (`26p/0m, stage_mb=256, PREFETCH=0, block=4, head=131072`) beat or tied
+   `stage=512` (`40.40`), `PREFETCH=1` (`40.29`), `HEAD_SCREEN=1` (`40.12`),
+   `SCHED2=1` (`37.34`), `block=8` (`38.73`), and `head=65536` (`40.80` /
+   `39.38` sampled). `m1-adaptive` (`28p/15360m`) hit **`41.36` pooled**
+   (`24/1/3 = 25/28`, `8.85 GiB` free).

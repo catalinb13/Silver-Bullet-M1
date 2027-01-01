@@ -982,6 +982,10 @@ pub struct ChatRequest {
     pub include_usage: bool,
     /// llama.cpp's `return_progress`: a stream reports `prompt_progress` while the prompt is read.
     pub return_progress: bool,
+    /// Per-request prompt-cache controls (Gufo-compatible): all default to `true`.
+    pub cache_prompt: bool,
+    pub cache_persist: bool,
+    pub cache_capture: bool,
     pub think: Option<bool>,
     /// Optional reasoning effort (`"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"` or float in `[0.0, 0.99]`).
     pub reasoning_effort: Option<String>,
@@ -1105,7 +1109,11 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     let cvec = v["cvec"].as_bool()
         .or_else(|| v["chat_template_kwargs"]["cvec"].as_bool());
     Ok(ChatRequest { messages, tools, tool_calls, tool_required, tool_name, parallel_tool_calls: v["parallel_tool_calls"].as_bool().unwrap_or(true), max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage,
-        return_progress: v["return_progress"].as_bool().unwrap_or(false), think, reasoning_effort, thinking_budget,
+        return_progress: v["return_progress"].as_bool().unwrap_or(false),
+        cache_prompt: v["cache_prompt"].as_bool().unwrap_or(true),
+        cache_persist: v["cache_persist"].as_bool().unwrap_or(true),
+        cache_capture: v["cache_capture"].as_bool().unwrap_or(true),
+        think, reasoning_effort, thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
         temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, think_temperature: num("think_temperature", |f| f >= 0.0, "a number >= 0")?, answer_temperature: num("answer_temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,

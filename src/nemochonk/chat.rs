@@ -546,6 +546,41 @@ fn verify_ngram_draft(
 /// already generated context (`NgramDrafter`, e.g. `--spec-type suffix`), verified in one target batch; exact for
 /// greedy and sampled decoding. `snap` must have at least `cfg.draft_max + 1` rows.
 #[allow(clippy::too_many_arguments)]
+/// Verify a grammar-forced literal draft chain (`vtoks = [anchor, forced...]`) with exact
+/// per-row grammar masking and sampling. Returns `(p0, matched_forced, correction_token)`.
+fn verify_guided_forced(
+    m: &mut NemoModel,
+    snap: &super::forward::VerifySnap,
+    smp: &mut Sampler,
+    vtoks: &[u32],
+    taps: Option<&[usize]>,
+) -> Result<(usize, usize, u32)> {
+    let p0 = match taps {
+        Some(t) => m.verify_block(vtoks, snap, t)?,
+        None => m.verify_block(vtoks, snap, &[])?,
+    };
+    let nv = m.cfg.n_vocab;
+    let full = m.read_verify_logits(snap, vtoks.len())?;
+    let k = vtoks.len() - 1;
+    let mut matched = 0usize;
+    let mut corr = 0u32;
+    for j in 0..k {
+        let row = &full[j * nv..(j + 1) * nv];
+        let picked = smp.pick(row).unwrap_or_else(|_| crate::ops::argmax(row)) as u32;
+        if picked == vtoks[j + 1] {
+            matched += 1;
+        } else {
+            corr = picked;
+            break;
+        }
+    }
+    if matched == k {
+        let row = &full[k * nv..(k + 1) * nv];
+        corr = smp.pick(row).unwrap_or_else(|_| crate::ops::argmax(row)) as u32;
+    }
+    Ok((p0, matched, corr))
+}
+
 fn suffix_decode(
     m: &mut NemoModel,
     snap: &super::forward::VerifySnap,
@@ -565,10 +600,28 @@ fn suffix_decode(
     let cap_max = ng.cfg.draft_max.min(snap.cap.saturating_sub(1));
     let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
+    let can_forced = smp.presence == 0.0 && smp.frequency == 0.0
+        && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0
+        && std::env::var("STRATA_NEMO_GUIDED_FORCED").as_deref() != Ok("0");
     let trace = std::env::var_os("STRATA_NEMO_NGRAM_TRACE").is_some();
+    // Opt-in coupled Gumbel-max sampling (STRATA_NEMO_COUPLED=1). Default OFF because DFlash2
+    // samples proposals independently from q rather than sharing the Gumbel key; on tool-enabled
+    // temp=1 requests default-ON dropped acceptance from 47.6% to 40.4% (38.97 -> 37.53 tok/s).
+    let coupled_on = std::env::var("STRATA_NEMO_COUPLED").as_deref() == Ok("1");
+    let coupled_key = (coupled_on && smp.temp > 0.0 && smp.top_k == 0 && smp.top_p >= 1.0 && can_spec && steer.ban.is_none())
+        .then(|| super::coupled::CoupledKey::from_seed(smp.rng));
+    let pick_step = |smp: &mut Sampler, logits: &[f32], pos: usize| -> u32 {
+        if let Some(ck) = coupled_key {
+            if let Some(t) = super::coupled::pick_full(ck, pos as u32, smp.temp, smp.min_p, logits) {
+                smp.note(t as usize);
+                return t;
+            }
+        }
+        smp.pick(logits).unwrap_or_else(|_| crate::ops::argmax(logits)) as u32
+    };
     let mut next = match steer.next(0, parts.part, &mut logits) {
         Some(t) => { smp.note(t as usize); t }
-        None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+        None => pick_step(smp, &logits, m.toks.len()),
     };
     let (mut rounds, mut tot_draft, mut tot_acc) = (0usize, 0usize, 0usize);
     let (mut t_draft, mut t_verify) = (0.0f64, 0.0f64);
@@ -588,12 +641,45 @@ fn suffix_decode(
         let room = m.ctx_limit().saturating_sub(m.toks.len() + 1);
         let cap = cap_max.min(n - i).min(room);
         let steer_plain = steer.needs_plain(parts.part, cap.max(1));
+        if smp.limit.is_some() && can_forced && !steer_plain && steer.ban.is_none() && cap >= 4 {
+            let max_f = cap.min(7);
+            let forced = smp.limit.as_ref().unwrap().forced_draft(tok, max_f);
+            if forced.len() >= 4 && steer.ids[2].is_none_or(|a| !forced.contains(&a)) {
+                let mut vtoks = Vec::with_capacity(1 + forced.len());
+                vtoks.push(next);
+                vtoks.extend_from_slice(&forced);
+                *high_water = (*high_water).max(m.toks.len() + vtoks.len());
+                let tv = std::time::Instant::now();
+                let (p0, matched, corr) = verify_guided_forced(m, snap, smp, &vtoks, None)?;
+                t_verify += tv.elapsed().as_secs_f64();
+                m.rollback_verify(snap, p0, matched + 1);
+                rounds += 1;
+                tot_draft += forced.len();
+                tot_acc += matched;
+                let mut accepted = Vec::with_capacity(matched + 1);
+                accepted.push(next);
+                accepted.extend_from_slice(&forced[..matched]);
+                ng.accept(&accepted);
+                for &dt in &forced[..matched] {
+                    if eos.contains(&dt) { eof = true; break; }
+                    out.push(dt);
+                    crate::term::decoded(1);
+                    let was = parts.part;
+                    if !parts.push(tok, dt, &mut piece) { stopped = true; break; }
+                    steer.took(dt, was, parts.part, smp, tok);
+                    i += 1;
+                }
+                if eof || stopped || i >= n { break; }
+                next = corr;
+                continue;
+            }
+        }
         if !can_spec || steer_plain || smp.limit.is_some() || steer.ban.is_some() || cap == 0 {
             logits = m.step(next);
             ng.accept_plain(next);
             next = match steer.next(i, parts.part, &mut logits) {
                 Some(t) => { smp.note(t as usize); t }
-                None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+                None => pick_step(smp, &logits, m.toks.len()),
             };
             continue;
         }
@@ -605,7 +691,7 @@ fn suffix_decode(
             ng.accept_plain(next);
             next = match steer.next(i, parts.part, &mut logits) {
                 Some(t) => { smp.note(t as usize); t }
-                None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+                None => pick_step(smp, &logits, m.toks.len()),
             };
             continue;
         }
@@ -790,9 +876,26 @@ fn spec_decode(
     let (mut t_draft, mut t_verify, mut t_rb, mut t_commit) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     let (mut v_submit, mut v_read, mut v_sample, mut v_bonus) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
+    let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
+        && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
+    // Opt-in coupled Gumbel-max sampling (STRATA_NEMO_COUPLED=1). Default OFF because DFlash2
+    // samples proposals independently from q rather than sharing the Gumbel key; on tool-enabled
+    // temp=1 requests default-ON dropped acceptance from 47.6% to 40.4% (38.97 -> 37.53 tok/s).
+    let coupled_on = std::env::var("STRATA_NEMO_COUPLED").as_deref() == Ok("1");
+    let coupled_key = (coupled_on && smp.temp > 0.0 && smp.top_k == 0 && smp.top_p >= 1.0 && can_spec && steer.ban.is_none())
+        .then(|| super::coupled::CoupledKey::from_seed(smp.rng));
+    let pick_step = |smp: &mut Sampler, logits: &[f32], pos: usize| -> u32 {
+        if let Some(ck) = coupled_key {
+            if let Some(t) = super::coupled::pick_full(ck, pos as u32, smp.temp, smp.min_p, logits) {
+                smp.note(t as usize);
+                return t;
+            }
+        }
+        smp.pick(logits).unwrap_or_else(|_| crate::ops::argmax(logits)) as u32
+    };
     let mut next = match steer.next(0, parts.part, &mut logits) {
         Some(t) => { smp.note(t as usize); t }
-        None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+        None => pick_step(smp, &logits, m.toks.len()),
     };
     let mut head_short: Vec<u32> = Vec::with_capacity(HEAD_SHORT_CAP);
     let mut head_seen: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(HEAD_SHORT_CAP);
@@ -815,11 +918,9 @@ fn spec_decode(
     let d_arc = dev::get().context("dflash: GPU device missing")?;
     let pure_greedy = smp.temp <= 0.0 && smp.presence == 0.0 && smp.frequency == 0.0
         && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
-    let copy_threshold = copy_min().filter(|_| pure_greedy && blk <= 4);
+    let copy_threshold = copy_min().filter(|_| (pure_greedy || coupled_key.is_some()) && blk <= 4);
     let (mut copies, mut hits) = (0usize, 0usize);
     let (mut suffix_rounds, mut suffix_proposed, mut suffix_hits) = (0usize, 0usize, 0usize);
-    let can_spec = smp.presence == 0.0 && smp.frequency == 0.0
-        && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0 && smp.limit.is_none();
 
     let single = |m: &mut NemoModel, df: &mut super::dflash::NemoDFlash, token| -> Result<Vec<f32>> {
         ensure!(df.pos == m.toks.len(), "draft out of sync before plain step");
@@ -856,7 +957,51 @@ fn spec_decode(
             if prof && fallback { crate::say!("dflash2: switching to plain after {rounds} rounds"); }
         }
         // Respect active steering constraints (forced tool calls, queued tokens, thinking budget cutoff, grammar).
+        let can_forced = smp.presence == 0.0 && smp.frequency == 0.0
+            && (smp.repeat - 1.0).abs() < 1e-6 && smp.dry_mult == 0.0
+            && std::env::var("STRATA_NEMO_GUIDED_FORCED").as_deref() != Ok("0");
         let steer_plain = steer.needs_plain(parts.part, blk.max(ngram_cap.saturating_add(1)));
+        if smp.limit.is_some() && can_forced && !steer_plain && steer.ban.is_none() {
+            let max_f = 7usize.min(snap.cap.saturating_sub(1)).min(room).min(n - i);
+            let forced = if max_f >= 4 { smp.limit.as_ref().unwrap().forced_draft(tok, max_f) } else { Vec::new() };
+            if forced.len() >= 4 && steer.ids[2].is_none_or(|a| !forced.contains(&a)) {
+                let mut vtoks = Vec::with_capacity(1 + forced.len());
+                vtoks.push(next);
+                vtoks.extend_from_slice(&forced);
+                *high_water = (*high_water).max(m.toks.len() + vtoks.len());
+                let tv = std::time::Instant::now();
+                let (p0, matched, corr) = verify_guided_forced(m, snap, smp, &vtoks, Some(&df.target_layers))?;
+                let r_v = tv.elapsed().as_secs_f64();
+                t_verify += r_v;
+                let accepted = matched + 1;
+                m.rollback_verify(snap, p0, accepted);
+                {
+                    let d = d_arc.lock().unwrap();
+                    df.commit_ctx_dev(&d, snap.taps_addr(), accepted)?;
+                }
+                if let Some(ng) = ngram.as_mut() {
+                    let mut acc = Vec::with_capacity(accepted);
+                    acc.push(next);
+                    acc.extend_from_slice(&forced[..matched]);
+                    ng.accept(&acc);
+                }
+                rounds += 1;
+                tot_draft += forced.len();
+                tot_acc += matched;
+                for &dt in &forced[..matched] {
+                    if eos.contains(&dt) { eof = true; break; }
+                    out.push(dt);
+                    crate::term::decoded(1);
+                    let was = parts.part;
+                    if !parts.push(tok, dt, &mut piece) { stopped = true; break; }
+                    steer.took(dt, was, parts.part, smp, tok);
+                    i += 1;
+                }
+                if eof || stopped || i >= n { break; }
+                next = corr;
+                continue;
+            }
+        }
         if k_eff == 0 || !can_spec || fallback || probe.active() || steer_plain || smp.limit.is_some() {
             let start = std::time::Instant::now();
             logits = single(m, df, next)?;
@@ -874,7 +1019,7 @@ fn spec_decode(
             plain_steps += 1;
             next = match steer.next(i, parts.part, &mut logits) {
                 Some(t) => { smp.note(t as usize); t }
-                None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+                None => pick_step(smp, &logits, m.toks.len()),
             };
             continue;
         }
@@ -1004,7 +1149,7 @@ fn spec_decode(
             plain_steps += 1;
             next = match steer.next(i, parts.part, &mut logits) {
                 Some(t) => { smp.note(t as usize); t }
-                None => smp.pick(&logits).unwrap_or_else(|_| crate::ops::argmax(&logits)) as u32,
+                None => pick_step(smp, &logits, m.toks.len()),
             };
             continue;
         }
@@ -1199,7 +1344,11 @@ fn spec_decode(
                 for j in 0..k_eff {
                     let row = &rows[j];
                     let d_tok = draft[j];
-                    let res = if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
+                    let res = if let Some(ck) = coupled_key {
+                        let pick = super::coupled::pick_candidates(ck, (p0 + j) as u32, smp.temp, row)
+                            .unwrap_or(d_tok);
+                        if pick == d_tok { None } else { Some(pick as usize) }
+                    } else if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
                         smp.accept_filtered_dist(row, d_tok as usize, q_row)?
                     } else if suffix_used {
                         smp.accept_filtered(row, d_tok as usize)?
@@ -1214,7 +1363,12 @@ fn spec_decode(
                 }
                 if matched == k_eff {
                     let tb = std::time::Instant::now();
-                    c = smp.pick_filtered(&rows[k_eff])? as u32;
+                    c = if let Some(ck) = coupled_key {
+                        super::coupled::pick_candidates(ck, (p0 + k_eff) as u32, smp.temp, &rows[k_eff])
+                            .unwrap_or_else(|| smp.pick_filtered(&rows[k_eff]).unwrap_or(0) as u32)
+                    } else {
+                        smp.pick_filtered(&rows[k_eff])? as u32
+                    };
                     v_bonus += tb.elapsed().as_secs_f64();
                 }
             } else if let Some(topk) = topk.as_deref() {
@@ -1291,7 +1445,11 @@ fn spec_decode(
                             }
                         }
                     }
-                    let res = if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
+                    let res = if let Some(ck) = coupled_key {
+                        let pick = super::coupled::pick_full(ck, (p0 + j) as u32, smp.temp, smp.min_p, row)
+                            .unwrap_or(d_tok);
+                        if pick == d_tok { None } else { Some(pick as usize) }
+                    } else if let Some(q_row) = _qdists.as_ref().and_then(|q| q.get(j)) {
                         smp.accept_dist(row, d_tok as usize, q_row)?
                     } else if suffix_used {
                         smp.accept(row, d_tok as usize)?
@@ -1309,7 +1467,12 @@ fn spec_decode(
                 }
                 if matched == k_eff {
                     let tb = std::time::Instant::now();
-                    c = smp.pick(&full[k_eff * nv..(k_eff + 1) * nv])? as u32;
+                    c = if let Some(ck) = coupled_key {
+                        super::coupled::pick_full(ck, (p0 + k_eff) as u32, smp.temp, smp.min_p, &full[k_eff * nv..(k_eff + 1) * nv])
+                            .unwrap_or_else(|| smp.pick(&full[k_eff * nv..(k_eff + 1) * nv]).unwrap_or(0) as u32)
+                    } else {
+                        smp.pick(&full[k_eff * nv..(k_eff + 1) * nv])? as u32
+                    };
                     v_bonus += tb.elapsed().as_secs_f64();
                 }
             }
@@ -2025,10 +2188,13 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         let mut pending = None;
         let mut admit = |pool: &mut ParkedSessions, ps: ParkedSession| {
             // Defer only work that can require disk I/O. No extra snapshot copy.
-            if pool.disk_enabled() && (pool.ram.len() >= pool.max_slots
+            if q.cache_persist && pool.disk_enabled() && (pool.ram.len() >= pool.max_slots
                 || pool.ram_bytes().saturating_add(ps.byte_len()) > pool.max_bytes) {
                 pending = Some(ps);
                 true
+            } else if !q.cache_persist && (pool.ram.len() >= pool.max_slots
+                || pool.ram_bytes().saturating_add(ps.byte_len()) > pool.max_bytes) {
+                false
             } else { pool.insert(ps) }
         };
         // Check if this is a short side request (e.g. Vibe title / smart_approve / prompt_suggestion)
@@ -2070,7 +2236,14 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         // Resolve the best prefix cache hit without wiping the target KV cache unnecessarily.
         // Compare in-VRAM checkpoints (`pcache`) against RAM-parked sessions (`parked`) and pick the longest match.
         let mut cache_source = "live";
-        let (keep, cached_logits, df_synced): (usize, Option<Vec<f32>>, bool) = if side_backup.is_some() {
+        let mut cache_miss_reason: Option<&'static str> = None;
+        let (keep, cached_logits, df_synced): (usize, Option<Vec<f32>>, bool) = if !q.cache_prompt {
+            cache_miss_reason = Some("disabled");
+            m.reset();
+            if let Some(d) = df.as_mut() { d.reset(); }
+            (0, None, df.is_some())
+        } else if side_backup.is_some() {
+            cache_miss_reason = Some("no_checkpoint");
             m.reset();
             if let Some(d) = df.as_mut() { d.reset(); }
             (0, None, df.is_some())
@@ -2227,7 +2400,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                     (0, None, df.is_some())
                 }
             } else {
-                let did_park = if parked.enabled() && prev_len >= PARK_MIN_TOKS {
+                let did_park = if q.cache_capture && parked.enabled() && prev_len >= PARK_MIN_TOKS {
                     capture_parked(&m, df.as_ref(), Some(&pcache), Some(&mut parked), live_logits(), false)
                         .is_some_and(|p| admit(&mut parked, p))
                 } else {
@@ -2350,7 +2523,7 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
                         }
                         writer.join();
                         let mut parked = writer.pool.lock().unwrap();
-                        if parked.enabled()
+                        if q.cache_capture && q.cache_persist && parked.enabled()
                             && (PARK_MIN_TOKS..=PARK_ANCHOR_MAX_TOKS).contains(&m.toks.len())
                             && !parked.has_anchor(&m.toks)
                             && let Some(ps) = capture_parked(&m, d_ref, None, Some(&mut parked), None, true)
@@ -2514,6 +2687,11 @@ pub fn serve_with_stats<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp:
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: drafted };
         let mut timings = d.timings(t);
         timings["cache_source"] = json!(if keep == 0 { "cold" } else { cache_source });
+        timings["cache_common_prefix_tokens"] = json!(lcp_live);
+        if keep == 0 {
+            let reason = cache_miss_reason.unwrap_or(if lcp_live > 0 { "no_compatible_boundary" } else { "no_checkpoint" });
+            timings["cache_miss_reason"] = json!(reason);
+        }
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {
             if !client_gone {

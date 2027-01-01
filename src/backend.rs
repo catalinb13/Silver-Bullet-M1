@@ -29,6 +29,8 @@ pub const TILES1: i32 = 1 << 13;
 pub const TILES2: i32 = 1 << 14;
 /// Act flag for Vulkan matrix-level SoA weights (exact same byte count as GGUF AoS, 16-byte aligned planes).
 pub const SOA_W: i32 = 1 << 15;
+/// Act flag for lossless 2-bit E8M0 delta-packed MXFP4 SoA `ffn_up_exps` (`cols = 768`, `nb = 24`).
+pub const MXFP4_E2_W: i32 = 1 << 16;
 
 /// `len` bytes of device memory at device address `addr`, freed when the last clone drops.
 #[derive(Clone)]
@@ -52,15 +54,23 @@ pub struct GpuTensor {
     pub ptr: u64,
     pub scale: f32,
     pub soa: bool,
+    pub e2: bool,
     _buf: Buf,
 }
 
 impl GpuTensor {
     /// `rows` x `cols` of `ty` stored in `buf` from its start.
-    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, soa: false, _buf: buf } }
+    pub fn new(ty: GgmlType, rows: usize, cols: usize, buf: Buf) -> GpuTensor { GpuTensor { ty, rows, cols, ptr: buf.addr, scale: 1.0, soa: false, e2: false, _buf: buf } }
     pub fn with_scale(mut self, scale: f32) -> GpuTensor { self.scale = scale; self }
     pub fn with_soa(mut self, soa: bool) -> GpuTensor { self.soa = soa; self }
-    pub fn bytes(&self) -> usize { self.ty.row_bytes(self.cols as u64) * self.rows }
+    pub fn with_e2(mut self, e2: bool) -> GpuTensor { self.e2 = e2; self }
+    pub fn bytes(&self) -> usize {
+        if self.e2 && self.ty == GgmlType::MXFP4 && self.cols == crate::nemochonk::mxfp4_e2::NEMO_UP_COLS {
+            crate::nemochonk::mxfp4_e2::e2_stride(self.rows)
+        } else {
+            self.ty.row_bytes(self.cols as u64) * self.rows
+        }
+    }
 }
 
 /// Values copied to and from device memory as raw bytes.
@@ -235,6 +245,20 @@ impl HostSignal {
 }
 
 pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
+
+/// Precomputed RaBitQ 2-bit screened output head buffers (Q5_K, cols=3072) for exact greedy argmax.
+pub struct NemoHeadScreen {
+    pub prefix: Buf,
+    pub rest: Buf,
+    pub prefix_scales: Buf,
+    pub scales: Buf,
+    pub scratch: Buf,
+    pub bounds: Buf,
+    pub best: Buf,
+    pub slack: [f32; 6],
+    pub rows: usize,
+    pub cols: usize,
+}
 
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
@@ -500,6 +524,12 @@ pub trait Backend: Send {
     }
     /// Whether `gemvn_argmax` can fuse a four-row projection and exact per-row argmax.
     fn gemvn_argmax_supported(&self, _w: &GpuTensor, _nt: usize) -> bool { false }
+    /// Build a RaBitQ 2-bit screened output head for exact greedy argmax (optional, returns `None` if disabled/unsupported).
+    fn nemo_head_screen_build(&self, _w: &GpuTensor) -> Option<NemoHeadScreen> { None }
+    /// Run RaBitQ 2-bit screened exact greedy argmax for `1..=4` rows into `out` (`[nt, 2]` pairs).
+    fn nemo_head_screen_argmax(&self, _hs: &NemoHeadScreen, _w: &GpuTensor, _x: u64, _tile_pairs: u64, _out: u64, _nt: usize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Fused four-row GEMV + exact argmax: write `[nt, 2]` (value bits, row index) pairs at `out`,
     /// using `tile_pairs` as scratch (`[4, ceil(rows/16), 2]` i32s). Returns false when unsupported.
     fn gemvn_argmax(&self, _w: &GpuTensor, _x: u64, _x_stride: usize, _tile_pairs: u64, _out: u64, _nt: usize) -> anyhow::Result<bool> {
@@ -596,10 +626,17 @@ pub trait Backend: Send {
     }
     /// True when this backend can repack quantized weights into in-place matrix-level SoA layout.
     fn supports_soa(&self) -> bool { false }
+    /// True when this backend supports lossless 2-bit E8M0 packing for MXFP4 `ffn_up_exps` (`cols = 768`).
+    fn supports_mxfp4_e2(&self) -> bool { false }
     /// Repack `n_mats` contiguous matrices (`rows x cols`, `ty`, `stride` bytes each) from AoS `src` to matrix-level SoA `dst`.
     /// `src` and `dst` must not overlap.
     fn repack_soa(&self, _ty: GgmlType, _rows: usize, _cols: usize, _n_mats: usize, _stride: usize, _src: u64, _dst: u64) -> anyhow::Result<()> {
         anyhow::bail!("{}: repack_soa not implemented", self.name())
+    }
+    /// Single-pass AoS->SoA + lossless 2-bit E8M0 pack for MXFP4 `ffn_up_exps` (`cols = 768`, `nb = 24`).
+    /// Returns `Ok(true)` if every row fit losslessly (`max_e - min_e <= 3`), or `Ok(false)` on any outlier.
+    fn repack_soa_mxfp4_e2(&self, _rows: usize, _n_mats: usize, _src_stride: usize, _dst_stride: usize, _src: u64, _dst: u64) -> anyhow::Result<bool> {
+        Ok(false)
     }
     /// Fused `memset + moe_combine + rms_norm` for single-token MoE (`nl <= 1024`).
     fn nemo_moe_combine_norm(&self, down: u64, wts: u64, rnorm: u64, y: u64, nl: usize, k: usize, eps: f32) -> anyhow::Result<()> {

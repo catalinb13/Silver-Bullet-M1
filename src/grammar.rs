@@ -855,6 +855,126 @@ impl Constraint {
         let b = m.bytes.get(t as usize).map_or(&[][..], Vec::as_slice);
         (m.stacks, m.part) = m.g.feed(&m.stacks, &m.part, b, &mut STEPS.clone()).unwrap_or_default();
     }
+
+    /// Literal UTF-8 bytes unambiguously forced from the current grammar state, tentatively taking
+    /// the empty branch of optional whitespace (`ws ::= | " " | "\n" ...`) when every live stack is
+    /// either single-char whitespace or the exact same single non-whitespace character.
+    /// Stops as soon as EOS is allowed or multiple non-whitespace characters compete.
+    /// Callers must still verify every drafted token with the target model and sampler mask.
+    fn forced_literal_bytes(&self, max_bytes: usize) -> Vec<u8> {
+        if max_bytes == 0 || self.wait.is_some() || self.think.is_some() {
+            return Vec::new();
+        }
+        let Some(m) = &self.gram else { return Vec::new() };
+        if !m.part.is_empty() || m.stacks.is_empty() {
+            return Vec::new();
+        }
+        let is_ws = |cp: u32| matches!(cp, 0x20 | 0x09 | 0x0a | 0x0d);
+        let mut cur = m.stacks.clone();
+        let mut forced_bytes = Vec::with_capacity(max_bytes);
+        let mut steps = STEPS;
+        let mut utf8 = [0u8; 4];
+        while forced_bytes.len() < max_bytes {
+            if cur.iter().any(Vec::is_empty) {
+                break;
+            }
+            let mut single_non_ws: Option<u32> = None;
+            let mut single_ws: Option<u32> = None;
+            let mut saw_ws = false;
+            let mut mixed_ws = false;
+            let mut ok = true;
+            for st in &cur {
+                let Some(&(r, a, e)) = st.last() else { ok = false; break; };
+                match &m.g.rules[r][a][e] {
+                    Elem::Chars(false, rs) if rs.len() == 1 && rs[0].0 == rs[0].1 => {
+                        let ch = rs[0].0;
+                        if is_ws(ch) {
+                            saw_ws = true;
+                            if let Some(prev) = single_ws {
+                                if prev != ch { mixed_ws = true; }
+                            } else {
+                                single_ws = Some(ch);
+                            }
+                        } else if let Some(prev) = single_non_ws {
+                            if prev != ch { ok = false; break; }
+                        } else {
+                            single_non_ws = Some(ch);
+                        }
+                    }
+                    _ => { ok = false; break; }
+                }
+            }
+            if !ok {
+                break;
+            }
+            // Prefer the unique non-whitespace char (tentatively skipping optional `ws`);
+            // fall back to the unique whitespace char when all stacks force the same whitespace.
+            let cp = match (single_non_ws, saw_ws, mixed_ws, single_ws) {
+                (Some(c), _, _, _) => c,
+                (None, true, false, Some(w)) => w,
+                _ => break,
+            };
+            let Some(ch) = char::from_u32(cp) else { break; };
+            let s = ch.encode_utf8(&mut utf8);
+            if forced_bytes.len() + s.len() > max_bytes {
+                break;
+            }
+            let next = m.g.advance(&cur, cp, &mut steps);
+            if next.is_empty() {
+                break;
+            }
+            forced_bytes.extend_from_slice(s.as_bytes());
+            cur = next;
+        }
+        forced_bytes
+    }
+
+    /// Filter tokenized `encoded` candidate IDs against `forced_bytes` and the live grammar matcher.
+    fn validate_forced_tokens(&self, forced_bytes: &[u8], encoded: &[u32], max_len: usize) -> Vec<u32> {
+        let Some(m) = &self.gram else { return Vec::new() };
+        let mut out = Vec::with_capacity(max_len.min(encoded.len()));
+        let mut vstacks = m.stacks.clone();
+        let mut vpart = m.part.clone();
+        let mut pos = 0usize;
+        for &t in encoded {
+            if out.len() >= max_len || self.eos.contains(&t) {
+                break;
+            }
+            let b = m.bytes.get(t as usize).map_or(&[][..], Vec::as_slice);
+            if b.is_empty() || !forced_bytes[pos..].starts_with(b) {
+                break;
+            }
+            let Some((ns, np)) = m.g.feed(&vstacks, &vpart, b, &mut STEPS.clone()) else {
+                break;
+            };
+            if !np.is_empty() {
+                break;
+            }
+            out.push(t);
+            vstacks = ns;
+            vpart = np;
+            pos += b.len();
+        }
+        out
+    }
+
+    /// Draft literal tokens forced unambiguously by the current grammar state (idea adapted from
+    /// Gufo's `GuidedForced`, MIT). Stops as soon as EOS is allowed, multiple characters compete,
+    /// a token crosses past the forced literal prefix, or `max_len` tokens are collected.
+    /// Does not mutate `self`; callers must still verify every drafted token with the target model
+    /// and sampler mask.
+    pub fn forced_draft(&self, tok: &crate::tokenizer::Tokenizer, max_len: usize) -> Vec<u32> {
+        if max_len == 0 {
+            return Vec::new();
+        }
+        let forced_bytes = self.forced_literal_bytes((max_len.saturating_mul(16)).min(128));
+        if forced_bytes.is_empty() {
+            return Vec::new();
+        }
+        let Ok(text) = std::str::from_utf8(&forced_bytes) else { return Vec::new() };
+        let Ok(encoded) = tok.encode(text) else { return Vec::new() };
+        self.validate_forced_tokens(&forced_bytes, &encoded, max_len)
+    }
 }
 
 /// The greedy choice of the separate model forwards: their argmax (the last of equal logits) unchanged without a
@@ -872,6 +992,107 @@ pub fn greedy(lim: &mut Option<Constraint>, logits: &mut [f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `forced_literal_bytes` and `validate_forced_tokens`: exact JSON schema literal prefix extraction
+    /// and stop at the first free choice, EOS, or non-matching token boundary.
+    #[test]
+    fn forced_draft_emits_exact_json_literals_and_stops_at_choice() {
+        // 1. Compact literal JSON grammar (no optional whitespace): forces the full key prefix.
+        let g = Arc::new(Grammar::parse(r#"root ::= "{\"location_name\":\"" [a-z]+ "\"}""#).unwrap());
+        let vocab = [
+            b"{\"".to_vec(),      // 0
+            b"location".to_vec(), // 1
+            b"_name".to_vec(),    // 2
+            b"\":\"".to_vec(),    // 3
+            b"x".to_vec(),        // 4 (invalid inside forced prefix)
+            b"\": \"a".to_vec(),  // 5 (overshoots forced prefix)
+            vec![],               // 6 EOS
+        ];
+        let mut c = Constraint {
+            bias: vec![],
+            gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes: Arc::new(vocab.to_vec()) }),
+            eos: vec![6],
+            wait: None,
+            think: None,
+        };
+        let fb = c.forced_literal_bytes(128);
+        assert_eq!(std::str::from_utf8(&fb).unwrap(), r#"{"location_name":""#);
+
+        // Exact tokenized prefix passes validation and stops before free string content.
+        let got = c.validate_forced_tokens(&fb, &[0, 1, 2, 3], 8);
+        assert_eq!(got, vec![0, 1, 2, 3]);
+        // Mismatched or overshooting tokens stop cleanly.
+        assert_eq!(c.validate_forced_tokens(&fb, &[0, 1, 4], 8), vec![0, 1]);
+        assert_eq!(c.validate_forced_tokens(&fb, &[0, 1, 2, 5], 8), vec![0, 1, 2]);
+        // EOS token stops validation.
+        assert_eq!(c.validate_forced_tokens(&fb, &[0, 6, 1], 8), vec![0]);
+
+        for &t in &got {
+            assert!(c.allows(t));
+            c.accept(t);
+        }
+        // Now inside [a-z]+: multiple characters allowed -> empty forced prefix.
+        assert!(c.forced_literal_bytes(128).is_empty());
+
+        // While waiting for `</think>`, forced_literal_bytes must stay empty.
+        let mut waiting = c.clone();
+        waiting.after_think(6);
+        assert!(waiting.forced_literal_bytes(128).is_empty());
+
+        // 2. Standard json_schema with optional `ws` tentatively skips empty `ws` branches
+        //    to draft the full compact key prefix `{"location_name":"`, stopping right before
+        //    the free string value.
+        let gs = Arc::new(response_format(&serde_json::from_str(r#"{
+            "type": "json_schema",
+            "json_schema": {
+                "schema": {
+                    "type": "object",
+                    "properties": { "location_name": { "type": "string" } },
+                    "required": ["location_name"],
+                    "additionalProperties": false
+                }
+            }
+        }"#).unwrap()).unwrap().unwrap());
+        let mut cs = Constraint {
+            bias: vec![],
+            gram: Some(Matcher { stacks: gs.start(), g: gs, part: vec![], bytes: Arc::new(vocab.to_vec()) }),
+            eos: vec![6],
+            wait: None,
+            think: None,
+        };
+        let sfb = cs.forced_literal_bytes(128);
+        assert_eq!(std::str::from_utf8(&sfb).unwrap(), r#"{"location_name":""#);
+        let sgot = cs.validate_forced_tokens(&sfb, &[0, 1, 2, 3], 8);
+        assert_eq!(sgot, vec![0, 1, 2, 3]);
+        for &t in &sgot {
+            assert!(cs.allows(t));
+            cs.accept(t);
+        }
+        assert!(cs.forced_literal_bytes(128).is_empty());
+
+        // 3. Ambiguous non-whitespace choices after optional `ws` still stop cleanly at '{'.
+        let ga = Arc::new(Grammar::parse(r#"root ::= "{" ws ("a" | "b") "}" ws
+ws ::= | " " | "\n" [ \t]{0,20}"#).unwrap());
+        let ca = Constraint {
+            bias: vec![],
+            gram: Some(Matcher { stacks: ga.start(), g: ga, part: vec![], bytes: Arc::new(vocab.to_vec()) }),
+            eos: vec![6],
+            wait: None,
+            think: None,
+        };
+        assert_eq!(ca.forced_literal_bytes(128), b"{");
+
+        // 4. Required ambiguous whitespace stops immediately without guessing.
+        let gr = Arc::new(Grammar::parse(r#"root ::= (" " | "\n") "a""#).unwrap());
+        let cr = Constraint {
+            bias: vec![],
+            gram: Some(Matcher { stacks: gr.start(), g: gr, part: vec![], bytes: Arc::new(vocab.to_vec()) }),
+            eos: vec![6],
+            wait: None,
+            think: None,
+        };
+        assert!(cr.forced_literal_bytes(128).is_empty());
+    }
 
     /// `after_think`: inside the think block every token goes; from `</think>` on the grammar holds.
     #[test]

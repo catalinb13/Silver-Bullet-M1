@@ -915,6 +915,25 @@ def engine_swap(pid: int, proc=Path("/proc"), root=Path("/sys/fs/cgroup")) -> st
         return "unknown"
 
 
+def engine_toggles(env: dict[str, str]) -> str:
+    """Summarize active v1.8.12 Apple/NemoChonk runtime toggles without adding persisted config keys."""
+    e2 = "off" if env.get("STRATA_VK_MXFP4_E2") == "0" else "on"
+    tq = "on" if env.get("STRATA_VK_TQ") == "1" and "STRATA_VK_NO_TQ" not in env else "excl"
+    forced = "off" if env.get("STRATA_NEMO_GUIDED_FORCED") == "0" else "on"
+    parts = [f"e2={e2}", f"vk={tq}", f"forced={forced}"]
+    if env.get("STRATA_NEMO_COUPLED") == "1":
+        parts.append("coupled=on")
+    if env.get("STRATA_VK_NEMO_HEAD_SCREEN") == "1":
+        parts.append("screen=on")
+    if env.get("STRATA_NEMO_ROUTE_EARLY") == "1":
+        parts.append("early=on")
+    if env.get("STRATA_VK_NEMO_INDEX_FILTER") == "1":
+        parts.append("idxfilt=on")
+    if env.get("STRATA_VK_NEMO_ROUTE_RANK") == "1":
+        parts.append("route=rank")
+    return "  ".join(parts)
+
+
 def print_status(cfg: dict[str, Any]) -> int:
     pid = read_pid()
     code, health = http_get_json(base_url(cfg) + "/health", timeout=0.8)
@@ -943,7 +962,7 @@ def print_status(cfg: dict[str, Any]) -> int:
           f"dflash={'on' if cfg['dflash'] else 'off'}({cfg['dflash_quant']}/B{cfg['dflash_block']}/HR{cfg['dflash_head_rows']}/H{cfg['dflash_history']})  "
           f"suffix={suffix_lbl}  adapt={'on' if cfg['dflash_adapt'] else 'off'}  mask_rms={cfg['dflash_mask_rms']}  q={cfg['dflash_q_mode']}/{cfg['dflash_q_scale']}  prio={cap}")
     env = build_env(cfg)
-    print(f"Launch   : staging={env.get('STRATA_NEMO_STAGE_MB', '192')} MiB/slot  swap={env['NEMO_SWAP_POLICY']}")
+    print(f"Launch   : staging={env.get('STRATA_NEMO_STAGE_MB', '192')} MiB/slot  swap={env['NEMO_SWAP_POLICY']}  {engine_toggles(env)}")
     if tail.residency:
         print(f"{'Weights' if pid else 'Last run':9}: {tail.residency}")
     if stats:
@@ -1145,7 +1164,7 @@ def draw_tui(stdscr: Any, mon: Monitor) -> None:
             weights = ("weights" if pid else "last run") + f": {residency}   " if residency else ""
             stage = os.getenv("STRATA_NEMO_STAGE_MB", str(mon.cfg["prose_stage_mb"] if mon.cfg["prose_tuning"] else 192))
             swap = os.getenv("NEMO_SWAP_POLICY", mon.cfg["swap_policy"])
-            safe_add(stdscr, 2, 1, f"{weights}stage={stage} MiB/slot  swap={swap}   client: vibe --model nemochonk", c_cyan)
+            safe_add(stdscr, 2, 1, f"{weights}stage={stage} MiB/slot  swap={swap}  {engine_toggles(os.environ)}", c_cyan)
 
             # ── Live Activity / Progress Bar ──────────────────────────
             y = 3
@@ -1385,7 +1404,8 @@ def main() -> int:
             print(f"Invalid config: {err}", file=sys.stderr)
             return 1
         if args.dry_run:
-            print(json.dumps(dict(settings=cfg, sources=sources, command=build_cmd(cfg)), indent=2))
+            env = build_env(cfg)
+            print(json.dumps(dict(settings=cfg, sources=sources, runtime=engine_toggles(env), command=build_cmd(cfg)), indent=2))
             return 0
     if args.cmd == "start":
         ok, msg = start_server(cfg)

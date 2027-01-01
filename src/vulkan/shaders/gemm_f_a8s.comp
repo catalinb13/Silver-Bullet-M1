@@ -13,6 +13,9 @@
 const uint WARPS = THREADS / 32;
 layout(local_size_x = THREADS) in;
 #include "common.glsl"
+#ifdef MXFP4_E2
+#include "mxfp4_e2.glsl"
+#endif
 #if !(defined(FIXED_T) && (FIXED_T == 39 || FIXED_T == 8))
 #define SHARED_TABLES
 #endif
@@ -53,7 +56,11 @@ void ldw(U8 wt, uint n0, uint kb, uint tid, out uint wv[8]) {
         uint N = p.rows * nb;
         uint idx = (n0 + row) * nb + kb;
         uint64_t wb = uint64_t(wt);
+#ifdef MXFP4_E2
+        uint e = mxfp4_e2_at(wb + uint64_t(N) * 16ul, n0 + row, kb);
+#else
         uint e = uint(U8(wb + uint64_t(N) * 16ul).v[idx]);
+#endif
         float d = uintBitsToFloat((min(e, 240u) + 14u) << 23u);
         uvec2 bytes = U32x2(wb + uint64_t(idx) * 16ul + uint64_t(j * 8u)).v[0];
 #else

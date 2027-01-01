@@ -1,0 +1,133 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Split-KV GQA-16 sparse attention (f16 KV): reads each selected K and V row ONCE
+// across all 16 query heads instead of 16x (nemo_attend_fast_f16) or 8x (nemo_attend2_f16).
+// Dispatch: [splits, nt, 1]. One thread per head dimension d (0..255).
+// Writes partial (o[256], m, l, pad[2]) per (t, split, h) for nemo_attend_combine.
+// Idea adapted from Gufo's AttentionSplitKernel (MIT).
+layout(push_constant) uniform P {
+    F32 q; U16 kc; U16 vc; U32 ids; F32 part;
+    uint p0; uint nh; uint splits; float scale;
+} p;
+
+const uint HD = 256u;
+const uint NH = 16u;
+const uint B = 8u;
+const uint STRIDE = 260u;
+
+float hf(uint16_t b) { return float(uint16BitsToFloat16(b)); }
+
+shared uint sel[B];
+shared float red[B * NH][8];
+shared float sw[B * NH];
+shared float sm[NH];
+shared float sl[NH];
+shared float salpha[NH];
+
+void main() {
+    uint split = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint d = gl_LocalInvocationID.x;
+    uint lane = d & 31u;
+    uint warp = d >> 5u;
+
+    uint n = min(2048u, p.p0 + t + 1u);
+    uint chunk = (n + p.splits - 1u) / p.splits;
+    uint start = split * chunk;
+    uint end = min(n, start + chunk);
+    uint pbase = (t * p.splits + split) * NH * STRIDE;
+
+    if (start >= end) {
+        if (d < NH) {
+            uint hbase = pbase + d * STRIDE;
+            p.part.v[hbase + 256u] = -3.402823466e+38;
+            p.part.v[hbase + 257u] = 0.0;
+        }
+        return;
+    }
+
+    float qv[NH];
+    float ov[NH];
+    uint qrow = t * NH * HD;
+    [[unroll]] for (uint h = 0u; h < NH; h++) {
+        qv[h] = p.q.v[qrow + h * HD + d];
+        ov[h] = 0.0;
+    }
+    if (d < NH) {
+        sm[d] = -3.402823466e+38;
+        sl[d] = 0.0;
+    }
+    barrier();
+
+    uint id_base = t * 2048u;
+    for (uint j0 = start; j0 < end; j0 += B) {
+        uint cnt = min(B, end - j0);
+        if (d < cnt) {
+            sel[d] = p.ids.v[id_base + j0 + d];
+        }
+        barrier();
+
+        for (uint bk = 0u; bk < cnt; bk++) {
+            float kv = hf(p.kc.v[sel[bk] * HD + d]);
+            uint rbase = bk * NH;
+            [[unroll]] for (uint h = 0u; h < NH; h++) {
+                float s = warp_sum(qv[h] * kv);
+                if (lane == 0u) red[rbase + h][warp] = s;
+            }
+        }
+        barrier();
+
+        if (d < NH) {
+            uint h = d;
+            float sc[B];
+            float bmax = -3.402823466e+38;
+            for (uint bk = 0u; bk < cnt; bk++) {
+                uint r = bk * NH + h;
+                float s = (red[r][0] + red[r][1]) + (red[r][2] + red[r][3])
+                        + (red[r][4] + red[r][5]) + (red[r][6] + red[r][7]);
+                s *= p.scale;
+                sc[bk] = s;
+                if (s > bmax) bmax = s;
+            }
+            float m_old = sm[h];
+            float l_old = sl[h];
+            bool first = (l_old == 0.0);
+            float nm = first ? bmax : max(m_old, bmax);
+            float alpha = first ? 0.0 : expf_(m_old - nm);
+            float nl = l_old * alpha;
+            for (uint bk = 0u; bk < cnt; bk++) {
+                float e = expf_(sc[bk] - nm);
+                sw[bk * NH + h] = e;
+                nl += e;
+            }
+            salpha[h] = alpha;
+            sm[h] = nm;
+            sl[h] = nl;
+        }
+        barrier();
+
+        [[unroll]] for (uint h = 0u; h < NH; h++) {
+            ov[h] *= salpha[h];
+        }
+        for (uint bk = 0u; bk < cnt; bk++) {
+            float vv = hf(p.vc.v[sel[bk] * HD + d]);
+            uint wbase = bk * NH;
+            [[unroll]] for (uint h = 0u; h < NH; h++) {
+                ov[h] = fma(sw[wbase + h], vv, ov[h]);
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint h = 0u; h < NH; h++) {
+        p.part.v[pbase + h * STRIDE + d] = ov[h];
+    }
+    if (d < NH) {
+        uint hbase = pbase + d * STRIDE;
+        p.part.v[hbase + 256u] = sm[d];
+        p.part.v[hbase + 257u] = sl[d];
+    }
+}

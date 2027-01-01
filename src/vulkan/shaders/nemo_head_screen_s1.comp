@@ -1,0 +1,98 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "nemo_head_screen.glsl"
+// Stage 1: evaluates 1-bit prefix (first 2,048 rotated values = 64 MiB for 262k vocab)
+// across all rows, writing upper bounds and per-block best candidates for exact threshold seeding.
+// Dispatch: [ceil(rows / 256), 1, 1].
+layout(push_constant) uniform P {
+    HS_U32R prefix;
+    HS_F32R prefix_scales;
+    HS_U32R scratch;
+    HS_F32W bounds;   // [nt, rows]
+    HS_U32W best;     // [nt, nblocks, 2] (val_bits, row_id)
+    uint rows;
+    uint nt;
+    uint nblocks;
+} p;
+
+shared uint s_pl[4][5][64];
+shared float top_v[8][4];
+shared uint top_i[8][4];
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, w = tid >> 5u;
+    uint row = wg * 256u + tid;
+    bool valid = row < p.rows;
+    float f0 = valid ? p.prefix_scales.v[row] : 0.0;
+
+    // Stage all query bit-planes into shared memory once per workgroup (eliminates 64x redundant L1 loads).
+    for (uint t = 0u; t < p.nt; t++) {
+        uint qb = t * HS_Q_STRIDE;
+        [[unroll]] for (uint b = 0u; b < 5u; b++) {
+            if (tid < HS_PREFIX_WORDS) {
+                s_pl[t][b][tid] = p.scratch.v[qb + b * HS_WORDS + tid];
+            }
+        }
+    }
+    barrier();
+
+    int dot_s[4] = int[4](0, 0, 0, 0);
+    if (valid) {
+        uint pbase = row * HS_PREFIX_WORDS;
+        for (uint j = 0u; j < HS_PREFIX_WORDS; j++) {
+            uint bw = p.prefix.v[pbase + j];
+            for (uint t = 0u; t < p.nt; t++) {
+                int s = 0;
+                s += int(bitCount(bw & s_pl[t][0][j]));
+                s += int(bitCount(bw & s_pl[t][1][j])) * 2;
+                s += int(bitCount(bw & s_pl[t][2][j])) * 4;
+                s += int(bitCount(bw & s_pl[t][3][j])) * 8;
+                s -= int(bitCount(bw & s_pl[t][4][j])) * 16;
+                dot_s[t] += s;
+            }
+        }
+    }
+
+    for (uint t = 0u; t < p.nt; t++) {
+        uint qb = t * HS_Q_STRIDE;
+        float delta = uintBitsToFloat(p.scratch.v[qb + 480u]);
+        int psum = int(p.scratch.v[qb + 481u]);
+        float add0 = uintBitsToFloat(p.scratch.v[qb + 483u]);
+        float est = valid ? f0 * delta * float(2 * dot_s[t] - psum) : -3.402823466e+38;
+        if (valid) {
+            p.bounds.v[t * p.rows + row] = est + f0 * add0;
+        }
+        float bv = est;
+        uint bi = valid ? row : 0xFFFFFFFFu;
+        for (uint o = 16u; o > 0u; o >>= 1u) {
+            float ov = subgroupShuffleXor(bv, o);
+            uint oi = subgroupShuffleXor(bi, o);
+            if (oi != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov; bi = oi;
+            }
+        }
+        if (lane == 0u) { top_v[w][t] = bv; top_i[w][t] = bi; }
+    }
+    barrier();
+
+    if (tid < p.nt) {
+        uint t = tid;
+        float bv = top_v[0][t];
+        uint bi = top_i[0][t];
+        for (uint i = 1u; i < 8u; i++) {
+            float ov = top_v[i][t];
+            uint oi = top_i[i][t];
+            if (oi != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov; bi = oi;
+            }
+        }
+        uint dst = (t * p.nblocks + wg) * 2u;
+        p.best.v[dst] = floatBitsToUint(bv);
+        p.best.v[dst + 1u] = bi;
+    }
+}

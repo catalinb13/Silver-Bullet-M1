@@ -1,0 +1,48 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Losslessly packs MXFP4 SoA E8M0 exponent planes (nb = 24 bytes/row) into 2-bit deltas
+// (uvec2 = 8 bytes/row, 3x smaller) for NemoChonk ffn_up_exps.
+// Sets `fail_flag[0] = 1` if any row has max(e) - min(e) > 3 so the caller keeps unpacked scales.
+// Dispatch: [ceil(rows / 256), n_expert, 1].
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer U2W { uvec2 v[]; };
+layout(push_constant) uniform P {
+    U8 e_in;         // [n_expert, rows, 24]
+    U2W e2_out;      // [n_expert, rows] uvec2
+    U32 fail_flag;   // [1] initialized to 0
+    uint rows;
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint ex = gl_WorkGroupID.y;
+    if (row >= p.rows) return;
+    uint64_t rbase = (uint64_t(ex) * uint64_t(p.rows) + uint64_t(row)) * 24ul;
+    uint e[24];
+    uint lo = 255u, hi = 0u;
+    [[unroll]] for (uint i = 0u; i < 24u; i++) {
+        uint v = uint(U8(uint64_t(p.e_in) + rbase).v[i]);
+        e[i] = v;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    if (hi - lo > 3u) {
+        atomicMax(p.fail_flag.v[0], 1u);
+        return;
+    }
+    uint w0 = lo;
+    uint w1 = 0u;
+    [[unroll]] for (uint c = 0u; c < 3u; c++) {
+        uint b = 0u;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) b |= (e[c * 4u + j] - lo) << (2u * j);
+        w0 |= b << (8u * (c + 1u));
+    }
+    [[unroll]] for (uint c = 0u; c < 3u; c++) {
+        uint b = 0u;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) b |= (e[(c + 3u) * 4u + j] - lo) << (2u * j);
+        w1 |= b << (8u * c);
+    }
+    U2W(uint64_t(p.e2_out) + (uint64_t(ex) * uint64_t(p.rows) + uint64_t(row)) * 8ul).v[0] = uvec2(w0, w1);
+}

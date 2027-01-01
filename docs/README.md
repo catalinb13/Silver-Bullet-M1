@@ -32,6 +32,9 @@ Raw results of single runs:
 
 ## NemoChonk (Apple M1 Max / Borealis Vulkan)
 
-- [SILVER_BULLET_M1.md](SILVER_BULLET_M1.md): fork technical notes, production serving behavior and measurements.
+- [SILVER_BULLET_M1.md](SILVER_BULLET_M1.md): fork technical notes, historical sweeps and production serving details.
+- [AURORA_UMA.md](AURORA_UMA.md): Aurora/Borealis unified memory, `agx_vote_hold`, adaptive mapping, Pareto frontier and runtime controls.
 - [NEMOCHONK_ARCHITECTURE.md](NEMOCHONK_ARCHITECTURE.md): NemoChonk architecture overview.
 - [NEMOCHONK_SPEED.md](NEMOCHONK_SPEED.md): NemoChonk speed audit and tuning evidence.
+- [AUDIT.md](../AUDIT.md): engineering audit, kernel/Mesa bisects, filled-context checks and v1.8.12 tuning results.
+- [CHANGELOG.md](../CHANGELOG.md): release history for Silver Bullet - M1.

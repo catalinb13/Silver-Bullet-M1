@@ -1,0 +1,49 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "nemo_head_screen.glsl"
+// Evaluates exact Q5_K logit for the best screened row of each 4-block shard to establish
+// a rigorous threshold L_max for pruning.
+// Dispatch: [ceil(shards / 8), nt, 1] (one warp per shard).
+layout(push_constant) uniform P {
+    uint64_t w;
+    HS_F32R x;
+    HS_U32R best;     // [nt, nblocks, 2]
+    HS_U32W scratch;
+    uint rows;
+    uint cols;
+    uint nblocks;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint warp = gl_LocalInvocationID.x >> 5u;
+    uint shard = gl_WorkGroupID.x * 8u + warp;
+    uint t = gl_WorkGroupID.y;
+    uint b0 = shard * 4u;
+    if (b0 >= p.nblocks) return;
+
+    float bv = -3.402823466e+38;
+    uint bi = 0xFFFFFFFFu;
+    if (lane < 4u && (b0 + lane) < p.nblocks) {
+        uint src = (t * p.nblocks + b0 + lane) * 2u;
+        bv = uintBitsToFloat(p.best.v[src]);
+        bi = p.best.v[src + 1u];
+    }
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+        float ov = subgroupShuffleXor(bv, o);
+        uint oi = subgroupShuffleXor(bi, o);
+        if (oi != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || ov > bv || (ov == bv && oi < bi))) {
+            bv = ov; bi = oi;
+        }
+    }
+    if (bi == 0xFFFFFFFFu || bi >= p.rows) return;
+    if (lane == 0u) {
+        float exact = hs_q5k_dot_row(p.w, bi, p.cols, p.x, t * p.cols);
+        if (!isnan(exact)) {
+            atomicMax(p.scratch.v[HS_LMAX_OFF + t], hs_key(exact));
+        }
+    }
+}

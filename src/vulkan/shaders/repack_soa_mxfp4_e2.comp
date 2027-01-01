@@ -1,0 +1,68 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Single-pass GGUF MXFP4 AoS -> SoA + lossless 2-bit E8M0 delta-packing for ffn_up_exps (nb = 24).
+//   src_stride = rows * 24 * 17 bytes
+//   dst_stride = rows * (24 * 16 + 8) bytes  (saves 65,536 B/expert = 32 MiB/layer = 896 MiB total)
+// Sets fail_flag[0] = 1 if any row has max(e) - min(e) > 3.
+// Dispatch: [ceil(rows / 256), n_mats, 1].
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer U4W_E2 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer U2W_E2 { uvec2 v[]; };
+layout(push_constant) uniform P {
+    uint64_t src;
+    uint64_t dst;
+    uint64_t src_stride;
+    uint64_t dst_stride;
+    U32 fail_flag;
+    uint rows;
+    uint n_mats;
+} p;
+
+uint ld_u32_unaligned(U8 s, uint o) {
+    return uint(s.v[o]) | (uint(s.v[o + 1u]) << 8u) | (uint(s.v[o + 2u]) << 16u) | (uint(s.v[o + 3u]) << 24u);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (row >= p.rows || m >= p.n_mats) return;
+    const uint NB = 24u;
+    uint64_t sb = p.src + uint64_t(m) * p.src_stride + uint64_t(row) * uint64_t(NB * 17u);
+    uint64_t db = p.dst + uint64_t(m) * p.dst_stride;
+    uint64_t qd = db + uint64_t(row) * uint64_t(NB * 16u);
+    uint64_t ed = db + uint64_t(p.rows) * uint64_t(NB * 16u) + uint64_t(row) * 8ul;
+
+    uint e[24];
+    uint lo = 255u, hi = 0u;
+    for (uint i = 0u; i < NB; i++) {
+        U8 s = U8(sb + uint64_t(i) * 17ul);
+        uint ev = uint(s.v[0]);
+        e[i] = ev;
+        if (ev < lo) lo = ev;
+        if (ev > hi) hi = ev;
+        U4W_E2(qd + uint64_t(i) * 16ul).v[0] = uvec4(
+            ld_u32_unaligned(s, 1u),
+            ld_u32_unaligned(s, 5u),
+            ld_u32_unaligned(s, 9u),
+            ld_u32_unaligned(s, 13u));
+    }
+    if (hi - lo > 3u) {
+        atomicMax(p.fail_flag.v[0], 1u);
+        return;
+    }
+    uint w0 = lo;
+    uint w1 = 0u;
+    [[unroll]] for (uint c = 0u; c < 3u; c++) {
+        uint b = 0u;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) b |= (e[c * 4u + j] - lo) << (2u * j);
+        w0 |= b << (8u * (c + 1u));
+    }
+    [[unroll]] for (uint c = 0u; c < 3u; c++) {
+        uint b = 0u;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) b |= (e[(c + 3u) * 4u + j] - lo) << (2u * j);
+        w1 |= b << (8u * c);
+    }
+    U2W_E2(ed).v[0] = uvec2(w0, w1);
+}

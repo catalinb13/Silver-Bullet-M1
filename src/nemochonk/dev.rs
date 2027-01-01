@@ -22,6 +22,7 @@ pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Op
 
 pub(super) struct NemoDev {
     pub sparse_work: Option<Buf>,
+    pub head_screen: Option<crate::backend::NemoHeadScreen>,
     /// Target K/V/index caches are stored as f16 values (long contexts).
     pub f16_kv: bool,
     pub n: usize,
@@ -308,10 +309,18 @@ impl NemoDev {
     /// path ran, `Some(false)` when unsupported (caller falls back to `head_batch_dev`).
     pub fn head_batch_argmax_dev(&self, d: &Dev, xs_addr: u64, cur_buf: &Buf, out_w: &Mat, nt: usize, eps: f32,
                                  tile_pairs: &Buf, out_pairs: &Buf) -> Option<bool> {
-        if !resident(d, &[out_w]) || !(2..=4).contains(&nt) { return Some(false); }
+        if !resident(d, &[out_w]) || !(1..=4).contains(&nt) { return Some(false); }
         let p = &d.parts[0];
         let (owned, ts) = d.tensors(p, &[&[*out_w][..]])?;
-        if !p.be.gemvn_argmax_supported(&ts[0], nt) { return Some(false); }
+        if let Some(hs) = self.head_screen.as_ref() {
+            p.be.nemo_read_batch(xs_addr, Self::a(&self.head_read), Self::a(&self.out_norm), cur_buf.addr(), self.n, eps, nt).ok()?;
+            let ok = p.be.nemo_head_screen_argmax(hs, &ts[0], cur_buf.addr(), tile_pairs.addr(), out_pairs.addr(), nt).ok()?;
+            if ok {
+                drop(owned);
+                return Some(true);
+            }
+        }
+        if !(2..=4).contains(&nt) || !p.be.gemvn_argmax_supported(&ts[0], nt) { return Some(false); }
         p.be.nemo_read_batch(xs_addr, Self::a(&self.head_read), Self::a(&self.out_norm), cur_buf.addr(), self.n, eps, nt).ok()?;
         let ok = p.be.gemvn_argmax(&ts[0], cur_buf.addr(), out_w.cols, tile_pairs.addr(), out_pairs.addr(), nt).ok()?;
         drop(owned);

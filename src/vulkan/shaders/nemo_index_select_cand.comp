@@ -1,0 +1,104 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+// Compact radix-select over the filtered candidate buffer emitted by `nemo_index_filter_f16`.
+// Selects the exact top-2048 `(key_id)` values (highest order-keyed score; earliest IDs on ties)
+// and writes them into `ids[t*2048 .. (t+1)*2048]`.
+// Assumes `overflow[t] == 0` (host falls back to dense scores + `nemo_select_wide` on overflow).
+// Dispatch: [nt, 1, 1].
+#define WG 1024
+#define BANKS 16
+layout(local_size_x = WG) in;
+#include "common.glsl"
+layout(push_constant) uniform P {
+    U32 keys;       // [nt, cap] order-keyed scores
+    U32 c_ids;      // [nt, cap] candidate key IDs
+    U32 counts;     // [nt] candidate count (<= cap)
+    U32 overflow;   // [nt] non-zero -> skip (host falls back)
+    U32 out_ids;    // [nt, 2048] selected key IDs
+    uint cap;
+} p;
+
+shared uint hist[BANKS * 256], threshold, rank;
+shared uvec2 counts_s[32];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint i = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID;
+    if (p.overflow.v[t] != 0u) return;
+    uint n = min(p.counts.v[t], p.cap);
+    uint base = t * p.cap;
+    if (n <= 2048u) {
+        for (uint j = i; j < n; j += WG) p.out_ids.v[t * 2048u + j] = p.c_ids.v[base + j];
+        return;
+    }
+    if (i == 0u) { threshold = 0u; rank = 2048u; }
+    uint mask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint j = i; j < BANKS * 256u; j += WG) hist[j] = 0u;
+        barrier();
+        for (uint j = i; j < n; j += WG) {
+            uint v = p.keys.v[base + j];
+            if ((v & mask) == threshold) {
+                atomicAdd(hist[(warp % BANKS) * 256u + ((v >> shift) & 255u)], 1u);
+            }
+        }
+        barrier();
+        if (i < 256u) {
+            uint c = 0u;
+            [[unroll]] for (uint b = 0u; b < BANKS; b++) c += hist[b * 256u + i];
+            hist[i] = c;
+        }
+        barrier();
+        if (warp == 0u) {
+            uint total = 0u, high = 255u - 8u * lane;
+            [[unroll]] for (uint b = 0u; b < 8u; b++) total += hist[high - b];
+            uint before = subgroupExclusiveAdd(total);
+            uint r = subgroupShuffle(rank, 0u) - before;
+            if (r > 0u && r <= total) {
+                for (uint b = 0u; b < 8u; b++) {
+                    uint c = hist[high - b];
+                    if (r <= c) {
+                        threshold |= (high - b) << shift;
+                        rank = r;
+                        break;
+                    }
+                    r -= c;
+                }
+            }
+        }
+        mask |= 255u << shift;
+        barrier();
+    }
+    uint start = n * warp / (WG / 32u), end = n * (warp + 1u) / (WG / 32u);
+    uvec2 c = uvec2(0u);
+    for (uint j = start + lane; j < end; j += 32u) {
+        uint v = p.keys.v[base + j];
+        c += uvec2(v > threshold, v == threshold);
+    }
+    c = subgroupAdd(c);
+    if (lane == 0u) counts_s[warp] = c;
+    barrier();
+    if (warp == 0u) {
+        uvec2 own = counts_s[lane];
+        uvec2 before = subgroupExclusiveAdd(own);
+        counts_s[lane] = uvec2(before.x + min(before.y, rank), rank - min(before.y, rank));
+    }
+    barrier();
+    uvec2 state = counts_s[warp];
+    for (uint b = start; b < end; b += 32u) {
+        uint j = b + lane;
+        uint v = j < end ? p.keys.v[base + j] : 0u;
+        uvec2 flags = uvec2(j < end && v > threshold, j < end && v == threshold);
+        uvec2 prev = subgroupExclusiveAdd(flags);
+        if (flags.x != 0u || (flags.y != 0u && prev.y < state.y)) {
+            p.out_ids.v[t * 2048u + state.x + prev.x + min(prev.y, state.y)] = p.c_ids.v[base + j];
+        }
+        uvec2 total = subgroupAdd(flags);
+        uint take = min(total.y, state.y);
+        state += uvec2(total.x + take, -take);
+    }
+}

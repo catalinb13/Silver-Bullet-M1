@@ -1,0 +1,146 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+#include "nemo_head_screen.glsl"
+// Rotates input rows x[0..nt) into 5-bit dithered planes and computes sub-Gaussian slack bounds.
+// Dispatch: [nt, 1, 1].
+layout(push_constant) uniform P {
+    HS_F32R x;
+    HS_U32W scratch;
+    uint cols;
+    uint nt;
+    float s0x; float s0y;
+    float s1x; float s1y;
+    float s2x; float s2y;
+} p;
+
+shared float a[3072];
+shared float part[8][3];
+
+void hs_rotate_x(uint tid) {
+    const uint kPoints = 1024u;
+    for (uint rnd = 0u; rnd < 2u; rnd++) {
+        for (int pp = 4; pp >= 0; pp--) {
+            uint sh = uint(2 * pp);
+            uint low_mask = (1u << sh) - 1u;
+            uint low = tid & low_mask;
+            uint hi = (tid >> sh) << (sh + 2u);
+            float v[3][4];
+            [[unroll]] for (uint c = 0u; c < 3u; c++) {
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    uint idx = hi | (k << sh) | low;
+                    uint j = c * kPoints + idx;
+                    if (pp == 4) {
+                        uint src_j = rnd == 0u ? j : ((j % 3u) * kPoints + (j / 3u));
+                        v[c][k] = hs_flip(a[src_j], hs_sign_bit(rnd, j));
+                    } else {
+                        v[c][k] = a[j];
+                    }
+                }
+            }
+            if (pp == 4 && rnd > 0u) barrier();
+            [[unroll]] for (uint c = 0u; c < 3u; c++) {
+                uint idx0 = c * kPoints + (hi | (0u << sh) | low);
+                uint idx1 = c * kPoints + (hi | (1u << sh) | low);
+                uint idx2 = c * kPoints + (hi | (2u << sh) | low);
+                uint idx3 = c * kPoints + (hi | (3u << sh) | low);
+                float s0 = v[c][0] + v[c][1], d0 = v[c][0] - v[c][1];
+                float s1 = v[c][2] + v[c][3], d1 = v[c][2] - v[c][3];
+                a[idx0] = 0.5 * (s0 + s1);
+                a[idx1] = 0.5 * (d0 + d1);
+                a[idx2] = 0.5 * (s0 - s1);
+                a[idx3] = 0.5 * (d0 - d1);
+            }
+            barrier();
+        }
+    }
+}
+
+float hs_add_bound(float ex, float sc, float norm, float delta) {
+    float code = ex * norm / sqrt(float(HS_COLS - 1u));
+    float inp = 0.5 * delta * sqrt(ex * ex + sc * sc);
+    return HS_SIGMAS * sqrt(code * code + inp * inp) + HS_ROUNDING * sc * norm;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, w = tid >> 5u;
+    if (t >= p.nt) return;
+
+    uint xoff = t * p.cols;
+    for (uint i = tid; i < HS_COLS; i += 256u) {
+        a[i] = p.x.v[xoff + i];
+    }
+    barrier();
+    hs_rotate_x(tid);
+
+    float top = 0.0;
+    for (uint i = tid; i < HS_COLS; i += 256u) {
+        top = max(top, abs(a[i]));
+    }
+    top = warp_max(top);
+    if (lane == 0u) part[w][0] = top;
+    barrier();
+    top = 0.0;
+    for (uint i = 0u; i < 8u; i++) top = max(top, part[i][0]);
+    barrier();
+
+    float delta = top / float(HS_INPUT_MAX);
+    float inv = delta > 0.0 ? 1.0 / delta : 0.0;
+
+    int sum = 0, psum = 0;
+    float sq = 0.0;
+    for (uint i = tid; i < HS_COLS; i += 256u) {
+        float av = a[i];
+        int k = hs_dither(av * inv, i);
+        sum += k;
+        if (i < 32u * HS_PREFIX_WORDS) psum += k;
+        sq = fma(av, av, sq);
+    }
+    sum = subgroupAdd(sum);
+    psum = subgroupAdd(psum);
+    sq = warp_sum(sq);
+    if (lane == 0u) {
+        part[w][0] = intBitsToFloat(sum);
+        part[w][1] = sq;
+        part[w][2] = intBitsToFloat(psum);
+    }
+    barrier();
+
+    uint qb = t * HS_Q_STRIDE;
+    if (tid < HS_WORDS) {
+        uint pl[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        for (uint i = 0u; i < 32u; i++) {
+            uint wi = 32u * tid + i;
+            int k = hs_dither(a[wi] * inv, wi);
+            uint ku = uint(k);
+            [[unroll]] for (uint b = 0u; b < 5u; b++) {
+                pl[b] |= ((ku >> b) & 1u) << i;
+            }
+        }
+        [[unroll]] for (uint b = 0u; b < 5u; b++) {
+            p.scratch.v[qb + b * HS_WORDS + tid] = pl[b];
+        }
+    }
+
+    if (tid == 0u) {
+        int tot = 0, ptot = 0;
+        float tsq = 0.0;
+        for (uint i = 0u; i < 8u; i++) {
+            tot += floatBitsToInt(part[i][0]);
+            tsq += part[i][1];
+            ptot += floatBitsToInt(part[i][2]);
+        }
+        float norm = sqrt(tsq);
+        p.scratch.v[qb + 480u] = floatBitsToUint(delta);
+        p.scratch.v[qb + 481u] = uint(ptot);
+        p.scratch.v[qb + 482u] = uint(tot);
+        p.scratch.v[qb + 483u] = floatBitsToUint(hs_add_bound(p.s0x, p.s0y, norm, delta));
+        p.scratch.v[qb + 484u] = floatBitsToUint(hs_add_bound(p.s1x, p.s1y, norm, delta));
+        p.scratch.v[qb + 485u] = floatBitsToUint(hs_add_bound(p.s2x, p.s2y, norm, delta));
+        p.scratch.v[HS_LMAX_OFF + t] = hs_key(-3.402823466e+38);
+    }
+}

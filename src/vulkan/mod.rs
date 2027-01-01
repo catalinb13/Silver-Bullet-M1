@@ -5,7 +5,7 @@
 //! so a copy or fill cannot read or overwrite memory a prior dispatch touched. `STRATA_VK_FORCE_SYNC` (validation
 //! only) flushes after every dispatch and transfer, bypassing batches, graphs and beside/copy overlap.
 
-use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, SignalWaiter, SAME_X, SOA_W, TILES1, TILES2, TILES4, TILES8, TILES16, TILES32, TILES64};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, HostSignal, MXFP4_E2_W, SignalWaiter, SAME_X, SOA_W, TILES1, TILES2, TILES4, TILES8, TILES16, TILES32, TILES64};
 use crate::quant::GgmlType;
 use anyhow::{Context, anyhow, ensure};
 use ash::vk;
@@ -373,6 +373,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_write_batch", include_bytes!("spv/nemo_write_batch.spv")),
     ("nemo_route", include_bytes!("spv/nemo_route.spv")),
     ("nemo_route_w128", include_bytes!("spv/nemo_route_w128.spv")),
+    ("nemo_route_rank", include_bytes!("spv/nemo_route_rank.spv")),
     ("nemo_moe_sched", include_bytes!("spv/nemo_moe_sched.spv")),
     ("nemo_sched_cmds", include_bytes!("spv/nemo_sched_cmds.spv")),
     ("nemo_pair128", include_bytes!("spv/nemo_pair128.spv")),
@@ -398,6 +399,8 @@ const SPV: &[(&str, &[u8])] = &[
     ("nemo_attend_fast_f16", include_bytes!("spv/nemo_attend_fast_f16.spv")),
     ("nemo_attend2", include_bytes!("spv/nemo_attend2.spv")),
     ("nemo_attend2_f16", include_bytes!("spv/nemo_attend2_f16.spv")),
+    ("nemo_attend_split_f16", include_bytes!("spv/nemo_attend_split_f16.spv")),
+    ("nemo_attend_combine", include_bytes!("spv/nemo_attend_combine.spv")),
     ("nemo_attn_rows", include_bytes!("spv/nemo_attn_rows.spv")),
     ("dflash_attn_rows", include_bytes!("spv/dflash_attn_rows.spv")),
     ("dflash_attn_sv", include_bytes!("spv/dflash_attn_sv.spv")),
@@ -408,9 +411,37 @@ const SPV: &[(&str, &[u8])] = &[
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
     ("topk_rows", include_bytes!("spv/topk_rows.spv")),
     ("nemo_minp_filter", include_bytes!("spv/nemo_minp_filter.spv")),
+    ("nemo_minp_pack", include_bytes!("spv/nemo_minp_pack.spv")),
     ("nemo_minp_max", include_bytes!("spv/nemo_minp_max.spv")),
     ("nemo_minp_max_final", include_bytes!("spv/nemo_minp_max_final.spv")),
     ("nemo_minp_filter_ptr", include_bytes!("spv/nemo_minp_filter_ptr.spv")),
+    ("nemo_head_screen_build", include_bytes!("spv/nemo_head_screen_build.spv")),
+    ("nemo_head_screen_prep", include_bytes!("spv/nemo_head_screen_prep.spv")),
+    ("nemo_head_screen_s1", include_bytes!("spv/nemo_head_screen_s1.spv")),
+    ("nemo_head_screen_peak", include_bytes!("spv/nemo_head_screen_peak.spv")),
+    ("nemo_head_screen_refine", include_bytes!("spv/nemo_head_screen_refine.spv")),
+    ("mxfp4_e2_pack", include_bytes!("spv/mxfp4_e2_pack.spv")),
+    ("repack_soa_mxfp4_e2", include_bytes!("spv/repack_soa_mxfp4_e2.spv")),
+    ("nemo_pair128_e2", include_bytes!("spv/nemo_pair128_e2.spv")),
+    ("moe_gemv_f_mxfp4_soa_e2", include_bytes!("spv/moe_gemv_f_mxfp4_soa_e2.spv")),
+    ("moe_gemv_f_mxfp4_h_soa_e2", include_bytes!("spv/moe_gemv_f_mxfp4_h_soa_e2.spv")),
+    ("moe_gemv_u1_mxfp4_soa_e2", include_bytes!("spv/moe_gemv_u1_mxfp4_soa_e2.spv")),
+    ("moe_gemv_u2_mxfp4_soa_e2", include_bytes!("spv/moe_gemv_u2_mxfp4_soa_e2.spv")),
+    ("moe_gemv_u2_mxfp4_h_soa_e2", include_bytes!("spv/moe_gemv_u2_mxfp4_h_soa_e2.spv")),
+    ("moe_gemv_u4_mxfp4_soa_e2", include_bytes!("spv/moe_gemv_u4_mxfp4_soa_e2.spv")),
+    ("moe_gemv_sched_mxfp4_m1_e2", include_bytes!("spv/moe_gemv_sched_mxfp4_m1_e2.spv")),
+    ("moe_gemv_sched_mxfp4_m2_e2", include_bytes!("spv/moe_gemv_sched_mxfp4_m2_e2.spv")),
+    ("moe_gemv_sched_mxfp4_m4_e2", include_bytes!("spv/moe_gemv_sched_mxfp4_m4_e2.spv")),
+    ("moe_gemv_sched_mxfp4_h_m1_e2", include_bytes!("spv/moe_gemv_sched_mxfp4_h_m1_e2.spv")),
+    ("moe_gemv_sched_mxfp4_h_m2_e2", include_bytes!("spv/moe_gemv_sched_mxfp4_h_m2_e2.spv")),
+    ("moe_gemv_sched_mxfp4_h_m4_e2", include_bytes!("spv/moe_gemv_sched_mxfp4_h_m4_e2.spv")),
+    ("gemm_f_a8_mxfp4_soa_e2", include_bytes!("spv/gemm_f_a8_mxfp4_soa_e2.spv")),
+    ("gemm_f_a8s_mxfp4_soa_e2", include_bytes!("spv/gemm_f_a8s_mxfp4_soa_e2.spv")),
+    ("gemm_f_a8s8_mxfp4_soa_e2", include_bytes!("spv/gemm_f_a8s8_mxfp4_soa_e2.spv")),
+    ("gemm_f_a8s16_mxfp4_soa_e2", include_bytes!("spv/gemm_f_a8s16_mxfp4_soa_e2.spv")),
+    ("nemo_index_sample_f16", include_bytes!("spv/nemo_index_sample_f16.spv")),
+    ("nemo_index_filter_f16", include_bytes!("spv/nemo_index_filter_f16.spv")),
+    ("nemo_index_select_cand", include_bytes!("spv/nemo_index_select_cand.spv")),
 ];
 
 /// The kernels that use `double` (RoPE angles, quantizer reciprocals), built again with `-DNO_FP64` by `tools/gen_spirv.sh`:
@@ -619,8 +650,8 @@ struct Inner {
     pd: vk::PhysicalDevice,
     dev: ash::Device,
     queue: vk::Queue,
-    /// A transfer-only queue (copy engines) for the copies inside `beside`, unless STRATA_VK_NO_TQ; its family and
-    /// the compute family, which every buffer is shared between.
+    /// A transfer-only queue (copy engines) for the copies inside `beside`. Disabled by default on Apple iGPUs
+    /// (where `VK_SHARING_MODE_CONCURRENT` is slower; set `STRATA_VK_TQ=1` to opt in) or when `STRATA_VK_NO_TQ` is set.
     tq: Option<vk::Queue>,
     qfs: [u32; 2],
     /// Timeline semaphores signalled by each compute submit (`State::cval`) and transfer submit (`State::tval`).
@@ -659,6 +690,7 @@ struct Inner {
     /// Shared memory required by the optimized one-head and two-head sparse attention kernels.
     nemo_attn_fast_smem: u32,
     nemo_attend2_smem: u32,
+    nemo_attend_split_smem: u32,
     nemo_score_tile: bool,
     nemo_wide: bool,
     check_nemo_rows: bool,
@@ -809,6 +841,8 @@ struct State {
     /// The prefill position last read from a `step` buffer, and that buffer's address. A host copy into the buffer
     /// clears it, so a chunk reads it once, not once per layer.
     step_pos: Option<(u64, usize)>,
+    nemo_split: Option<(vk::Buffer, vk::DeviceMemory, u64, usize)>,
+    nemo_idx_filter: Option<Buf>,
 }
 
 /// Owner of one `Buf`: the buffer and its memory, freed on drop.
@@ -860,6 +894,10 @@ impl Drop for Inner {
             self.dev.free_memory(st.staging.1, None);
             self.dev.destroy_buffer(st.err.0, None);
             self.dev.free_memory(st.err.1, None);
+            if let Some((sb, sm, ..)) = st.nemo_split.take() {
+                self.dev.destroy_buffer(sb, None);
+                self.dev.free_memory(sm, None);
+            }
             if let Some((qp, ..)) = &st.prof { self.dev.destroy_query_pool(*qp, None) }
             self.dev.destroy_fence(st.fence, None);
             self.dev.destroy_command_pool(st.pool, None);
@@ -1111,9 +1149,15 @@ impl Vk {
         if cond { f = f.push_next(&mut fcr) }
         if no_robust { f = f.push_next(&mut frob) }
         let prio = [1.0];
+        // On Apple Borealis AGX (UMA), creating a separate transfer queue forces every buffer into
+        // VK_SHARING_MODE_CONCURRENT, which measured 18.1% slower for copies (271.3 vs 331.2 GB/s)
+        // and ~3-4% slower end-to-end on NemoChonk Q3 (40.27-40.87 vs 39.23-39.53 tok/s).
+        // Default to EXCLUSIVE buffers on Apple iGPU; set STRATA_VK_TQ=1 to opt back into TQ.
+        let use_tq = std::env::var_os("STRATA_VK_NO_TQ").is_none()
+            && !(apple && igpu && std::env::var("STRATA_VK_TQ").as_deref() != Ok("1"));
         let tf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER) && !q.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
-            .filter(|_| std::env::var_os("STRATA_VK_NO_TQ").is_none()).map(|i| i as u32);
+            .filter(|_| use_tq).map(|i| i as u32);
         // STRATA_VK_PRIORITY=low|medium|high: the compute queue's global priority, so a desktop on the same GPU stays
         // smooth (low). Without the driver extension it is ignored with a warning.
         let gp = std::env::var("STRATA_VK_PRIORITY").ok().and_then(|v| match v.as_str() {
@@ -1169,7 +1213,7 @@ impl Vk {
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
             pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), readbacks: BTreeMap::new(), err: Default::default(),
             stage_prof: crate::backend::profile_stages(),
-            prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
+            prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None, nemo_split: None, nemo_idx_filter: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
@@ -1195,6 +1239,7 @@ impl Vk {
             "nemo_attend_f16", "nemo_attn_chunk", "nemo_attn_chunk_f16", "nemo_select"]);
         let nemo_attn_fast_smem = nemo_smem(&["nemo_attend_fast", "nemo_attend_fast_f16"]);
         let nemo_attend2_smem = nemo_smem(&["nemo_attend2", "nemo_attend2_f16"]);
+        let nemo_attend_split_smem = nemo_smem(&["nemo_attend_split_f16", "nemo_attend_combine"]);
         // `nemo_select_wide` has its own `nemo_wide` gate below (1024-thread workgroups, subgroup 32).
         let nemo_select_wide_smem = nemo_smem(&["nemo_select_wide"]);
         let nemo_rows = tune_flag("STRATA_VK_NEMO_ROWS", dev_props.vendor_id == 0x106b);
@@ -1203,7 +1248,7 @@ impl Vk {
             && !wave64 && limits.max_compute_work_group_invocations >= 1024
             && limits.max_compute_work_group_size[0] >= 1024 && smem_limit >= nemo_select_wide_smem;
         let nemo_score_tile = tune_flag("STRATA_VK_NEMO_SCORE_TILE", dev_props.vendor_id == 0x106b);
-        let inner = Inner { single_top1, keep_tables, zero_alloc, direct_readback, nemo_score_tile, nemo_wide, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, apple, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
+        let inner = Inner { single_top1, keep_tables, zero_alloc, direct_readback, nemo_score_tile, nemo_wide, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, nemo_attend_split_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, apple, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
         let (sb, sm, _) = inner.buffer(STAGING, HOST, false)?;
         let staging = (sb, sm);
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
@@ -2071,6 +2116,41 @@ impl Vk {
 
     /// Quantize `x` for the int8 GEMM, unless the cache already holds the same rows; `None` when `ty` or `cols`
     /// selects the f16 path. Shared by `gemm_raw` and `prequant_gemm_x`.
+    fn nemo_select_f16_filtered(&self, q: u64, w: u64, k: u64, ids: u64, nt: usize, nk: usize, cap: usize, scale: f32) -> anyhow::Result<bool> {
+        let meta_bytes = (nt * 3 * 4).next_multiple_of(16);
+        let cand_bytes = (nt * cap * 4).next_multiple_of(16);
+        let need = meta_bytes + 2 * cand_bytes;
+        let buf = {
+            let need_alloc = self.0.st().nemo_idx_filter.as_ref().is_none_or(|b| b.len() < need);
+            if need_alloc {
+                let nb = self.alloc(need)?;
+                let old = self.0.st().nemo_idx_filter.replace(nb.clone());
+                drop(old);
+                nb
+            } else {
+                self.0.st().nemo_idx_filter.as_ref().unwrap().clone()
+            }
+        };
+        let addr = buf.addr();
+        let thresh_a = addr;
+        let counts_a = addr + (nt * 4) as u64;
+        let overflow_a = addr + (nt * 8) as u64;
+        let keys_a = addr + meta_bytes as u64;
+        let cids_a = keys_a + cand_bytes as u64;
+        self.memset(&Buf::new(addr, meta_bytes, buf.clone()))?;
+        self.run("nemo_index_sample_f16", &[], [nt, 1, 1], &[&q, &w, &k, &thresh_a, &(nt as u32), &(nk as u32), &scale])?;
+        self.run("nemo_index_filter_f16", &[], [nk.div_ceil(256), nt, 1],
+            &[&q, &w, &k, &thresh_a, &keys_a, &cids_a, &counts_a, &overflow_a, &(nt as u32), &(nk as u32), &(cap as u32), &scale])?;
+        let mut ov = vec![0u32; nt];
+        let ov_bytes = unsafe { std::slice::from_raw_parts_mut(ov.as_mut_ptr().cast::<u8>(), nt * 4) };
+        self.dtoh(&buf, nt * 8, ov_bytes)?;
+        if ov.iter().any(|&x| x != 0) {
+            return Ok(false);
+        }
+        self.run("nemo_index_select_cand", &[], [nt, 1, 1], &[&keys_a, &cids_a, &counts_a, &overflow_a, &ids, &(cap as u32)])?;
+        Ok(true)
+    }
+
     fn q8_x(&self, q8: &mut (Buf, Option<[u64; 4]>), ty: GgmlType, cols: usize, n_x: usize, x: u64, x_stride: usize) -> anyhow::Result<Option<u64>> {
         if !crate::cuda::Gpu::mmq(ty) || !cols.is_multiple_of(128) { return Ok(None); }
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
@@ -2088,6 +2168,7 @@ impl Vk {
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
         let raw_act = act;
         let soa = raw_act & SOA_W != 0;
+        let e2 = soa && (raw_act & MXFP4_E2_W != 0) && ty == GgmlType::MXFP4 && cols == crate::nemochonk::mxfp4_e2::NEMO_UP_COLS;
         // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
         ensure!(cols % 64 == 0, "{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name());
         if n_tiles == 0 { return Ok(()); }
@@ -2122,7 +2203,7 @@ impl Vk {
                 match small_bm {
                     Some(1) => {
                         let (kname, rpw) = match (soa_ok, cols >= 2048) {
-                            (true, _) => ("moe_gemv_u1_mxfp4_soa", 64),
+                            (true, _) => (e2_name("moe_gemv_u1_mxfp4_soa", e2), 64),
                             (false, true) => ("moe_gemv_u1_mxfp4_dn", 4),
                             (false, false) => ("moe_gemv_u1_mxfp4", 4),
                         };
@@ -2133,8 +2214,8 @@ impl Vk {
                         let (kname, rpw) = match (soa_ok, cols >= 2048) {
                             (true, true) if use_mx_h && cols <= 4096 => ("moe_gemv_u2_mxfp4_dn_h_soa", 64),
                             (true, true) => ("moe_gemv_u2_mxfp4_dn_soa", 64),
-                            (true, false) if use_mx_h && cols <= 768 => ("moe_gemv_u2_mxfp4_h_soa", 32),
-                            (true, false) => ("moe_gemv_u2_mxfp4_soa", 32),
+                            (true, false) if use_mx_h && cols <= 768 => (e2_name("moe_gemv_u2_mxfp4_h_soa", e2), 32),
+                            (true, false) => (e2_name("moe_gemv_u2_mxfp4_soa", e2), 32),
                             (false, _) => ("moe_gemv_u2_mxfp4", 4),
                         };
                         return self.run(kname, &[], [rows.div_ceil(rpw), n_tiles, 1], &args);
@@ -2168,7 +2249,7 @@ impl Vk {
             }
             if self.0.coop8 && tiles != 0 && small_bm == Some(4) && (x & 15) == 0 && (x_stride & 3) == 0 && cols.is_multiple_of(256) {
                 if soa_ok && ty == GgmlType::MXFP4 {
-                    let (kname, rpw) = if cols >= 2048 { ("moe_gemv_u4_mxfp4_dn_soa", 4) } else { ("moe_gemv_u4_mxfp4_soa", 16) };
+                    let (kname, rpw) = if cols >= 2048 { ("moe_gemv_u4_mxfp4_dn_soa", 4) } else { (e2_name("moe_gemv_u4_mxfp4_soa", e2), 16) };
                     return self.run(kname, &[], [rows.div_ceil(rpw), n_tiles, 1], &args);
                 }
             }
@@ -2244,7 +2325,7 @@ impl Vk {
             let fixed = if fixed == "gemm_f_a8_bf16" && (tiles != 0 || (wd & 15) != 0) { "" }
                 else if matches!(fixed, "gemm_f_a8_q6k" | "gemm_f_a8_mxfp4" | "gemm_f_a8_iq3s" | "gemm_f_a8_iq3xxs" | "gemm_f_a8s_iq3s" | "gemm_f_a8s_iq3xxs" | "gemm_f_a8s8_iq3s" | "gemm_f_a8s8_iq3xxs" | "gemm_f_a8s16_iq3s" | "gemm_f_a8s16_iq3xxs") && !cols.is_multiple_of(256) { "" }
                 else { fixed };
-            let fixed = if soa_ok { fixed_gemm_soa_kernel(fixed) } else { fixed };
+            let fixed = if soa_ok { e2_name(fixed_gemm_soa_kernel(fixed), e2) } else { fixed };
             self.run(if fixed.is_empty() { kernel } else { fixed }, &spec, grid, &args)?;
             // Tile lists: gemm_f skips the tiles of at most 32 positions, which gemm_fs takes (as gemms_* on CUDA).
             if self.0.coop && tiles != 0 { self.run("gemm_fs", &spec, grid, &args)?; }
@@ -2312,6 +2393,35 @@ fn fixed_gemm_kernel(base: &str, ty: GgmlType) -> &'static str {
         ("gemm_f_mm32", Q6K) => "gemm_f_mm32_q6k", ("gemm_f_mm32", Q8_0) => "gemm_f_mm32_q8",
         _ => "",
     }
+}
+
+fn e2_name(name: &'static str, e2: bool) -> &'static str {
+    if !e2 { return name; }
+    match name {
+        "moe_gemv_f_mxfp4_soa" => "moe_gemv_f_mxfp4_soa_e2",
+        "moe_gemv_f_mxfp4_h_soa" => "moe_gemv_f_mxfp4_h_soa_e2",
+        "moe_gemv_u1_mxfp4_soa" => "moe_gemv_u1_mxfp4_soa_e2",
+        "moe_gemv_u2_mxfp4_soa" => "moe_gemv_u2_mxfp4_soa_e2",
+        "moe_gemv_u2_mxfp4_h_soa" => "moe_gemv_u2_mxfp4_h_soa_e2",
+        "moe_gemv_u4_mxfp4_soa" => "moe_gemv_u4_mxfp4_soa_e2",
+        "moe_gemv_sched_mxfp4_m1" => "moe_gemv_sched_mxfp4_m1_e2",
+        "moe_gemv_sched_mxfp4_m2" => "moe_gemv_sched_mxfp4_m2_e2",
+        "moe_gemv_sched_mxfp4_m4" => "moe_gemv_sched_mxfp4_m4_e2",
+        "moe_gemv_sched_mxfp4_h_m1" => "moe_gemv_sched_mxfp4_h_m1_e2",
+        "moe_gemv_sched_mxfp4_h_m2" => "moe_gemv_sched_mxfp4_h_m2_e2",
+        "moe_gemv_sched_mxfp4_h_m4" => "moe_gemv_sched_mxfp4_h_m4_e2",
+        "gemm_f_a8_mxfp4_soa" => "gemm_f_a8_mxfp4_soa_e2",
+        "gemm_f_a8s_mxfp4_soa" => "gemm_f_a8s_mxfp4_soa_e2",
+        "gemm_f_a8s8_mxfp4_soa" => "gemm_f_a8s8_mxfp4_soa_e2",
+        "gemm_f_a8s16_mxfp4_soa" => "gemm_f_a8s16_mxfp4_soa_e2",
+        "nemo_pair128" => "nemo_pair128_e2",
+        _ => name,
+    }
+}
+
+#[inline]
+fn is_mxfp4_e2(ty: GgmlType, rows: usize, cols: usize, stride: usize) -> bool {
+    ty == GgmlType::MXFP4 && crate::nemochonk::mxfp4_e2::is_e2_layout(cols, rows, stride)
 }
 
 fn fixed_gemm_soa_kernel(name: &'static str) -> &'static str {
@@ -3388,6 +3498,46 @@ impl Backend for Vk {
             && (w.ptr & 15) == 0 && self.fast_float_gemv(w.ty)
             && std::env::var_os("STRATA_VK_NO_HEAD_ARGMAX").is_none()
     }
+    fn nemo_head_screen_build(&self, w: &GpuTensor) -> Option<crate::backend::NemoHeadScreen> {
+        if std::env::var("STRATA_VK_NEMO_HEAD_SCREEN").as_deref() != Ok("1") { return None; }
+        if w.ty != GgmlType::Q5K || w.soa || w.cols != 3072 || w.rows == 0 || (w.ptr & 15) != 0 { return None; }
+        let rows = w.rows;
+        let cols = w.cols;
+        let nblocks = rows.div_ceil(256);
+        let prefix = self.alloc(rows * 64 * 4).ok()?;
+        let rest = self.alloc(rows * 128 * 4).ok()?;
+        let prefix_scales = self.alloc(rows * 4).ok()?;
+        let scales = self.alloc(rows * 2 * 4).ok()?;
+        let peaks = self.alloc(6 * 4).ok()?;
+        let scratch = self.alloc((4 * 512 + 32) * 4).ok()?;
+        let bounds = self.alloc(4 * rows * 4).ok()?;
+        let best = self.alloc(4 * nblocks * 2 * 4).ok()?;
+        self.memset(&peaks).ok()?;
+        self.run("nemo_head_screen_build", &[], [rows, 1, 1],
+            &[&w.ptr, &prefix.addr(), &rest.addr(), &prefix_scales.addr(), &scales.addr(), &peaks.addr(), &(rows as u32), &(cols as u32)]).ok()?;
+        let pk: Vec<u32> = (self as &dyn Backend).get(&peaks, 0, 6).ok()?;
+        let slack = [f32::from_bits(pk[0]), f32::from_bits(pk[1]), f32::from_bits(pk[2]), f32::from_bits(pk[3]), f32::from_bits(pk[4]), f32::from_bits(pk[5])];
+        if !slack.iter().all(|v| v.is_finite()) { return None; }
+        crate::detail!("nemochonk: built RaBitQ 2-bit screened Q5_K head ({rows}x{cols}, {} MiB)",
+            (rows * (64 + 128 + 3) * 4 + 4 * rows * 4) >> 20);
+        Some(crate::backend::NemoHeadScreen { prefix, rest, prefix_scales, scales, scratch, bounds, best, slack, rows, cols })
+    }
+    fn nemo_head_screen_argmax(&self, hs: &crate::backend::NemoHeadScreen, w: &GpuTensor, x: u64, tile_pairs: u64, out: u64, nt: usize) -> anyhow::Result<bool> {
+        if !(1..=4).contains(&nt) || w.ty != GgmlType::Q5K || w.soa || w.rows != hs.rows || w.cols != hs.cols { return Ok(false); }
+        let nblocks = hs.rows.div_ceil(256);
+        let shards = nblocks.div_ceil(4);
+        self.run("nemo_head_screen_prep", &[], [nt, 1, 1],
+            &[&x, &hs.scratch.addr(), &(hs.cols as u32), &(nt as u32), &hs.slack[0], &hs.slack[1], &hs.slack[2], &hs.slack[3], &hs.slack[4], &hs.slack[5]])?;
+        self.run("nemo_head_screen_s1", &[], [nblocks, 1, 1],
+            &[&hs.prefix.addr(), &hs.prefix_scales.addr(), &hs.scratch.addr(), &hs.bounds.addr(), &hs.best.addr(), &(hs.rows as u32), &(nt as u32), &(nblocks as u32)])?;
+        self.run("nemo_head_screen_peak", &[], [shards.div_ceil(8), nt, 1],
+            &[&w.ptr, &x, &hs.best.addr(), &hs.scratch.addr(), &(hs.rows as u32), &(hs.cols as u32), &(nblocks as u32)])?;
+        self.run("nemo_head_screen_refine", &[], [nblocks, nt, 1],
+            &[&w.ptr, &x, &hs.prefix.addr(), &hs.rest.addr(), &hs.prefix_scales.addr(), &hs.scales.addr(), &hs.bounds.addr(), &hs.scratch.addr(), &tile_pairs, &(hs.rows as u32), &(hs.cols as u32), &(nblocks as u32)])?;
+        self.run("argmax_tiles", &[], [nt, 1, 1],
+            &[&tile_pairs, &out, &(nblocks as u32), &(hs.rows as u32)])?;
+        Ok(true)
+    }
     fn gemvn_argmax(&self, w: &GpuTensor, x: u64, x_stride: usize, tile_pairs: u64, out: u64, nt: usize) -> anyhow::Result<bool> {
         if !self.gemvn_argmax_supported(w, nt) || x_stride != w.cols || (x & 15) != 0 { return Ok(false); }
         let pad_nt = if nt == 2 { 2 } else { 4 };
@@ -3520,6 +3670,7 @@ impl Backend for Vk {
     fn moe_gemv_unique_soa(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, soa: bool) -> anyhow::Result<()> {
         if pair.is_none() && x_stride == cols && cols % 256 == 0 && (x & 15) == 0 && fast_moe_gemv_aligned(ty, w, stride) && xg > 0 && k % xg == 0 && self.fast_float_gemv(ty) {
             if soa && (w & 15) == 0 && (stride & 15) == 0 && let Some((kname, rpw)) = fast_moe_gemv_soa_kernel(ty, cols) {
+                let kname = e2_name(kname, is_mxfp4_e2(ty, rows, cols, stride));
                 let ws = self.wspec(ty);
                 return self.run(kname, &ws, [rows.div_ceil(rpw), k, 1],
                     &[&w, &ids, &x, &y, &(stride as u64), &(rows as u32), &(cols as u32), &(xg as u32), &0.0f32]);
@@ -3551,7 +3702,8 @@ impl Backend for Vk {
             && fast_moe_gemv_aligned(ty, w, stride) && self.fast_float_gemv(ty)
             && (!soa || ((w & 15) == 0 && (stride & 15) == 0)),
             "nemo_sched_gemv: shape/alignment rows={rows} cols={cols} soa={soa} x={x:#x} w={w:#x} stride={stride}");
-        let ks = [0usize, 1, 2].map(|b| fast_sched_moe_kernel(ty, b, cols, soa));
+        let e2 = soa && is_mxfp4_e2(ty, rows, cols, stride);
+        let ks = [0usize, 1, 2].map(|b| fast_sched_moe_kernel(ty, b, cols, soa).map(|(n, r)| (e2_name(n, e2), r)));
         ensure!(ks.iter().all(|k| k.is_some()), "nemo_sched_gemv: no kernel for {ty:?} cols={cols}");
         let caps = [np, np / 2, np / 3];
         let bases = [0usize, caps[0], caps[0] + caps[1]];
@@ -3600,12 +3752,13 @@ impl Backend for Vk {
             ensure!(rows > 0 && cols % 256 == 0 && fast_moe_gemv_aligned(ty, w, stride) && self.fast_float_gemv(ty)
                 && (!soa || ((w & 15) == 0 && (stride & 15) == 0)),
                 "nemo_sched_gemv: shape/alignment rows={rows} cols={cols} soa={soa} w={w:#x} stride={stride}");
+            let e2 = soa && is_mxfp4_e2(ty, rows, cols, stride);
             let mut ks = [("", 0usize); 3];
             let mut xs = [0u32; 3];
             for b in 0..3 {
                 let (name, rpw) = fast_sched_moe_kernel(ty, b, cols, soa)
                     .with_context(|| format!("nemo_sched_gemv: no kernel for {ty:?} cols={cols} soa={soa}"))?;
-                ks[b] = (name, rpw);
+                ks[b] = (e2_name(name, e2), rpw);
                 xs[b] = rows.div_ceil(rpw) as u32;
             }
             Ok((ks, xs))
@@ -3663,6 +3816,7 @@ impl Backend for Vk {
     fn moe_gemv_unique_relu_soa(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, lim: f32, soa: bool) -> anyhow::Result<()> {
         if x_stride == cols && cols % 256 == 0 && (x & 15) == 0 && fast_moe_gemv_aligned(ty, w, stride) && xg > 0 && k % xg == 0 && self.fast_float_gemv(ty) {
             if soa && (w & 15) == 0 && (stride & 15) == 0 && let Some((kname, rpw)) = fast_moe_gemv_soa_kernel(ty, cols) {
+                let kname = e2_name(kname, is_mxfp4_e2(ty, rows, cols, stride));
                 let ws = self.wspec(ty);
                 return self.run(kname, &ws, [rows.div_ceil(rpw), k, 1],
                     &[&w, &ids, &x, &y, &(stride as u64), &(rows as u32), &(cols as u32), &(xg as u32), &lim]);
@@ -3681,6 +3835,23 @@ impl Backend for Vk {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| std::env::var_os("STRATA_VK_NOSOA").is_some() || std::env::var_os("STRATA_VK_NOFAST_GEMV").is_some() || std::env::var_os("STRATA_VK_NOFAST_GEMVN").is_some());
         self.0.coop8 && !self.0.wave64 && !off
+    }
+    fn supports_mxfp4_e2(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("STRATA_VK_MXFP4_E2").as_deref() != Ok("0"));
+        on && self.supports_soa()
+    }
+    fn repack_soa_mxfp4_e2(&self, rows: usize, n_mats: usize, src_stride: usize, dst_stride: usize, src: u64, dst: u64) -> anyhow::Result<bool> {
+        ensure!(rows > 0 && n_mats > 0, "repack_soa_mxfp4_e2: empty input");
+        ensure!(src_stride == rows * crate::nemochonk::mxfp4_e2::NEMO_UP_NB * 17, "repack_soa_mxfp4_e2: bad src_stride {src_stride}");
+        ensure!(dst_stride == crate::nemochonk::mxfp4_e2::e2_stride(rows), "repack_soa_mxfp4_e2: bad dst_stride {dst_stride}");
+        ensure!((dst & 15) == 0 && (dst_stride & 15) == 0, "repack_soa_mxfp4_e2: dst and stride must be 16-byte aligned");
+        let flag = self.alloc(4)?;
+        self.memset(&flag)?;
+        self.run("repack_soa_mxfp4_e2", &[], [rows.div_ceil(256), n_mats, 1],
+            &[&src, &dst, &(src_stride as u64), &(dst_stride as u64), &flag.addr(), &(rows as u32), &(n_mats as u32)])?;
+        let f: Vec<u32> = (self as &dyn Backend).get(&flag, 0, 1)?;
+        Ok(f[0] == 0)
     }
     fn repack_soa(&self, ty: GgmlType, rows: usize, cols: usize, n_mats: usize, stride: usize, src: u64, dst: u64) -> anyhow::Result<()> {
         use GgmlType::*;
@@ -3790,6 +3961,46 @@ impl Backend for Vk {
     fn nemo_minp_filter(&self, x: u64, n: usize, rows: usize, cutoffs: &[f32], cap: usize) -> anyhow::Result<Option<Vec<Vec<(u32, f32)>>>> {
         if rows == 0 || rows > 16 || cap == 0 || cap > 256 || n == 0 || cutoffs.len() != rows || (x & 3) != 0 {
             return Ok(None);
+        }
+        // Lock-free per-block bucket compaction (ascending token order, zero global atomics).
+        if std::env::var("STRATA_VK_OLD_MINP").as_deref() != Ok("1") {
+            let nb = n.div_ceil(256);
+            let bcap = 4usize;
+            let row_words = nb * (1 + 2 * bcap);
+            let cut_bytes = ((rows * 4) + 15) & !15;
+            let out_bytes = rows * row_words * 4;
+            if cut_bytes + out_bytes <= XQ {
+                let cut_buf = self.1.addr();
+                let out_buf = cut_buf + cut_bytes as u64;
+                (self as &dyn Backend).put(cutoffs, &self.1, 0)?;
+                self.run("nemo_minp_pack", &[], [nb, rows, 1],
+                    &[&x, &cut_buf, &out_buf, &(n as u32), &(nb as u32), &(bcap as u32)])?;
+                let mut raw = vec![0u8; out_bytes];
+                self.dtoh(&self.1, cut_bytes, &mut raw)?;
+                let mut result = Vec::with_capacity(rows);
+                let mut ok = true;
+                for r in 0..rows {
+                    let rb = r * row_words * 4;
+                    let idx0 = rb + nb * 4;
+                    let val0 = idx0 + nb * bcap * 4;
+                    let mut row = Vec::new();
+                    for blk in 0..nb {
+                        let c = u32::from_le_bytes(raw[rb + 4 * blk..rb + 4 * blk + 4].try_into().unwrap()) as usize;
+                        if c > bcap { ok = false; break; }
+                        for i in 0..c {
+                            let off = (blk * bcap + i) * 4;
+                            let id = u32::from_le_bytes(raw[idx0 + off..idx0 + off + 4].try_into().unwrap());
+                            let v = f32::from_le_bytes(raw[val0 + off..val0 + off + 4].try_into().unwrap());
+                            if id as usize >= n || !v.is_finite() { ok = false; break; }
+                            row.push((id, v));
+                        }
+                        if !ok || row.len() > cap { ok = false; break; }
+                    }
+                    if !ok || row.is_empty() { ok = false; break; }
+                    result.push(row);
+                }
+                if ok { return Ok(Some(result)); }
+            }
         }
         let out = self.1.addr();
         let entries = 64usize;
@@ -3999,7 +4210,7 @@ impl Backend for Vk {
     fn nemo_pair10(&self, rows: usize, cols: usize, w: u64, stride: usize, ids: u64,
                    x: u64, xg: usize, y: u64, lim: f32) -> anyhow::Result<bool> {
         let (name, rpw) = match (rows, cols, xg) {
-            (4096, 768, 10) => ("nemo_pair128", 32),
+            (4096, 768, 10) => (e2_name("nemo_pair128", is_mxfp4_e2(GgmlType::MXFP4, rows, cols, stride)), 32),
             (768, 4096, 1) => ("nemo_pair256", 64),
             _ => return Ok(false),
         };
@@ -4054,6 +4265,13 @@ impl Backend for Vk {
     }
     fn nemo_select_f16(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
         anyhow::ensure!(self.nemo_sparse_ok(), "vulkan: Nemo sparse attention needs 512-thread workgroups and {} bytes shared memory (device shared limit {})", self.0.nemo_attn_smem, self.0.smem_limit);
+        // Opt-in exact sampled-threshold filtered Lightning Indexer (STRATA_VK_NEMO_INDEX_FILTER=1).
+        // Zero approximation: pigeonhole lower bound guarantees all true top-2048 keys survive;
+        // falls back to dense scores + nemo_select_wide on any row overflow.
+        let use_filter = std::env::var("STRATA_VK_NEMO_INDEX_FILTER").as_deref() == Ok("1");
+        if use_filter && nk >= 49_152 && nt > 0 && nt <= 8 && self.nemo_select_f16_filtered(q, w, k, ids, nt, nk, 16_384, scale)? {
+            return Ok(());
+        }
         let qtiles = std::env::var("STRATA_VK_NEMO_SCORE_TILE_Q").as_deref() != Ok("0");
         let (shader, grid) = if self.0.nemo_score_tile && (q | k) & 15 == 0 {
             if qtiles { ("nemo_scores_tile_q24_f16", [nk.div_ceil(32), nt.div_ceil(24), 1]) }
@@ -4069,6 +4287,31 @@ impl Backend for Vk {
         anyhow::ensure!(self.nemo_sparse_ok(), "vulkan: Nemo sparse attention needs 512-thread workgroups and {} bytes shared memory (device shared limit {})", self.0.nemo_attn_smem, self.0.smem_limit);
         if std::env::var("STRATA_VK_NEMO_ATTEND_OPT").as_deref() == Ok("0") {
             return self.run("nemo_attend_f16", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
+        }
+        // Split-KV GQA-16 shared-KV path: measured 1.46x faster at nt=1 on M1 Max (458 -> 314 us)
+        // by filling all 32 GPU cores while reading each K/V row once across all 16 query heads.
+        // At nt>=2, nemo_attend_fast_f16 already saturates the cores and stays faster.
+        let use_split = std::env::var("STRATA_VK_NEMO_ATTEND_SPLIT").as_deref() != Ok("0");
+        if use_split && nh == 16 && nt == 1 && p0 >= 64 && self.0.smem_limit >= self.0.nemo_attend_split_smem {
+            let splits = 32usize;
+            let need = nt * splits * nh * 260 * 4;
+            let part_addr = {
+                let mut st = self.0.st();
+                if st.nemo_split.is_none_or(|(_, _, _, sz)| sz < need) {
+                    let alloc_sz = need.max(16 * splits * nh * 260 * 4);
+                    let (buf, mem, _) = self.0.buffer(alloc_sz, DEVICE, false)?;
+                    let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
+                    if let Some((ob, om, ..)) = st.nemo_split.replace((buf, mem, addr, alloc_sz)) {
+                        let _ = self.0.flush(&mut st);
+                        unsafe { self.0.dev.destroy_buffer(ob, None); self.0.dev.free_memory(om, None); }
+                    }
+                    addr
+                } else {
+                    st.nemo_split.unwrap().2
+                }
+            };
+            self.run("nemo_attend_split_f16", &[], [splits, nt, 1], &[&q, &k, &v, &ids, &part_addr, &(p0 as u32), &(nh as u32), &(splits as u32), &scale])?;
+            return self.run("nemo_attend_combine", &[], [nh, nt, 1], &[&part_addr, &out, &(nh as u32), &(splits as u32)]);
         }
         if !self.0.nemo_wg512 || self.0.smem_limit < self.0.nemo_attn_fast_smem {
             return self.run("nemo_attend_f16", &[], [nh, nt, 1], &[&q, &k, &v, &ids, &out, &(p0 as u32), &(nh as u32), &scale]);
@@ -4649,6 +4892,9 @@ impl Backend for Vk {
     }
     fn nemo_route(&self, p: u64, bias: u64, ids: u64, wts: u64, inv: u64, n: usize, k: usize, norm: bool, scale: f32, t: usize) -> anyhow::Result<()> {
         ensure!(n <= 512 && k <= 32, "nemo_route: {n} experts, top {k}");
+        if n <= 512 && k <= 32 && t <= 64 && std::env::var("STRATA_VK_NEMO_ROUTE_RANK").as_deref() == Ok("1") && std::env::var_os("STRATA_NEMO_OLD_ROUTE").is_none() {
+            return self.run("nemo_route_rank", &[], [t, 1, 1], &[&p, &bias, &ids, &wts, &inv, &(n as u32), &(k as u32), &(norm as u32), &scale]);
+        }
         if n <= 512 && k <= 32 && std::env::var_os("STRATA_NEMO_OLD_ROUTE").is_none() {
             return self.run("nemo_route_w128", &[], [t, 1, 1], &[&p, &bias, &ids, &wts, &inv, &(n as u32), &(k as u32), &(norm as u32), &scale]);
         }
@@ -5804,4 +6050,583 @@ fn nemo_sparse_attention_dispatch_is_deterministic() {
 
     run_case(b, 2, 3072, 8, 0x9e37_79b9_7f4a_7c15);
     run_case(b, 512, 2560, 4, 0x243f_6a88_85a3_08d3);
+}
+
+#[test]
+fn nemo_route_rank_matches_w128() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &vk as &dyn Backend;
+    let (n, k, t) = (512usize, 10usize, 4usize);
+    let mut probs = vec![0.0f32; t * n];
+    let mut bias = vec![0.0f32; n];
+    for i in 0..n {
+        bias[i] = ((i as f32 * 0.173).sin()) * 0.05;
+    }
+    for tok in 0..t {
+        for i in 0..n {
+            // Include deliberate exact ties and negative/positive logits.
+            probs[tok * n + i] = if i % 64 == 5 || i % 64 == 19 { 0.5 } else { (((tok * 997 + i * 31) as f32) * 0.071).cos() * 3.0 };
+        }
+    }
+    let p_buf = b.alloc(probs.len() * 4).unwrap();
+    let bias_buf = b.alloc(bias.len() * 4).unwrap();
+    let ids_a = b.alloc(t * k * 4).unwrap();
+    let wts_a = b.alloc(t * k * 4).unwrap();
+    let inv_a = b.alloc(t * k * 4).unwrap();
+    let ids_b = b.alloc(t * k * 4).unwrap();
+    let wts_b = b.alloc(t * k * 4).unwrap();
+    let inv_b = b.alloc(t * k * 4).unwrap();
+    b.put(&probs, &p_buf, 0).unwrap();
+    b.put(&bias, &bias_buf, 0).unwrap();
+    let scale = 2.5f32;
+    let norm = 1u32;
+    vk.run("nemo_route_w128", &[], [t, 1, 1], &[&p_buf.addr(), &bias_buf.addr(), &ids_a.addr(), &wts_a.addr(), &inv_a.addr(), &(n as u32), &(k as u32), &norm, &scale]).unwrap();
+    vk.run("nemo_route_rank", &[], [t, 1, 1], &[&p_buf.addr(), &bias_buf.addr(), &ids_b.addr(), &wts_b.addr(), &inv_b.addr(), &(n as u32), &(k as u32), &norm, &scale]).unwrap();
+    let ia: Vec<i32> = b.get(&ids_a, 0, t * k).unwrap();
+    let ib: Vec<i32> = b.get(&ids_b, 0, t * k).unwrap();
+    let wa: Vec<f32> = b.get(&wts_a, 0, t * k).unwrap();
+    let wb: Vec<f32> = b.get(&wts_b, 0, t * k).unwrap();
+    let va: Vec<i32> = b.get(&inv_a, 0, t * k).unwrap();
+    let vb: Vec<i32> = b.get(&inv_b, 0, t * k).unwrap();
+    assert_eq!(ia, ib, "route ids mismatch");
+    assert_eq!(va, vb, "route inv mismatch");
+    for (i, (a, c)) in wa.iter().zip(wb.iter()).enumerate() {
+        assert_eq!(a.to_bits(), c.to_bits(), "route weight mismatch at {i}: {a} vs {c}");
+    }
+}
+
+#[test]
+fn nemo_attend_split_f16_matches_fast() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &vk as &dyn Backend;
+    if !b.nemo_sparse_ok() || !b.nemo_f16_kv() { eprintln!("SKIP: sparse f16 unavailable"); return; }
+    let (nh, hd) = (16usize, 256usize);
+    for (nt, p0) in [(1usize, 2048usize), (4usize, 3000usize), (2usize, 500usize)] {
+        let rows = p0 + nt;
+        let mut s = 0x1234_5678_9abc_def0u64 ^ ((nt as u64) << 16) ^ (p0 as u64);
+        let mut rnd = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.5
+        };
+        let q: Vec<f32> = (0..nt * nh * hd).map(|_| rnd()).collect();
+        let kc: Vec<u16> = (0..rows * hd).map(|_| half::f16::from_f32(rnd()).to_bits()).collect();
+        let vc: Vec<u16> = (0..rows * hd).map(|_| half::f16::from_f32(rnd()).to_bits()).collect();
+        let mut ids = vec![0u32; nt * 2048];
+        for t in 0..nt {
+            let n = (p0 + t + 1).min(2048);
+            for j in 0..n { ids[t * 2048 + j] = ((j * 7 + t * 3) % (p0 + t + 1)) as u32; }
+        }
+        let qb = b.alloc(q.len() * 4).unwrap();
+        let kb = b.alloc(kc.len() * 2).unwrap();
+        let vb = b.alloc(vc.len() * 2).unwrap();
+        let ib = b.alloc(ids.len() * 4).unwrap();
+        let o_ref = b.alloc(q.len() * 4).unwrap();
+        let o_got = b.alloc(q.len() * 4).unwrap();
+        b.put(&q, &qb, 0).unwrap();
+        b.put(&kc, &kb, 0).unwrap();
+        b.put(&vc, &vb, 0).unwrap();
+        b.put(&ids, &ib, 0).unwrap();
+        let scale = 1.0 / (hd as f32).sqrt();
+        vk.run("nemo_attend_fast_f16", &[], [nh, nt, 1], &[&qb.addr(), &kb.addr(), &vb.addr(), &ib.addr(), &o_ref.addr(), &(p0 as u32), &(nh as u32), &scale]).unwrap();
+        b.nemo_attend_f16(qb.addr(), kb.addr(), vb.addr(), ib.addr(), o_got.addr(), p0, nt, nh, scale).unwrap();
+        let r: Vec<f32> = b.get(&o_ref, 0, q.len()).unwrap();
+        let g: Vec<f32> = b.get(&o_got, 0, q.len()).unwrap();
+        let max_diff = r.iter().zip(g.iter()).map(|(a, c)| (a - c).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "nt={nt} p0={p0}: max_diff={max_diff}");
+    }
+}
+
+#[test]
+fn nemo_head_screen_q5k_matches_exact() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &vk as &dyn Backend;
+    let (rows, cols, nt) = (2048usize, 3072usize, 4usize);
+    let nb = cols / 256;
+    let row_bytes = nb * 176;
+    let mut s = 0x5eed_cafe_babe_1234u64;
+    let mut next_u32 = || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (s >> 32) as u32
+    };
+    let mut raw = vec![0u8; rows * row_bytes];
+    for r in 0..rows {
+        for blk in 0..nb {
+            let off = r * row_bytes + blk * 176;
+            let d = half::f16::from_f32(0.005 + (next_u32() as f32 / u32::MAX as f32) * 0.015).to_bits();
+            let dmin = half::f16::from_f32(0.002 + (next_u32() as f32 / u32::MAX as f32) * 0.008).to_bits();
+            raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+            raw[off + 2..off + 4].copy_from_slice(&dmin.to_le_bytes());
+            for j in 4..176 { raw[off + j] = (next_u32() & 0xFF) as u8; }
+        }
+    }
+    let x: Vec<f32> = (0..nt * cols).map(|_| (next_u32() as f32 / u32::MAX as f32 - 0.5) * 2.0).collect();
+
+    // CPU exact Q5_K reference argmax.
+    let mut cpu_best = Vec::with_capacity(nt);
+    for t in 0..nt {
+        let xt = &x[t * cols..(t + 1) * cols];
+        let mut bv = f32::NEG_INFINITY;
+        let mut bi = 0usize;
+        let mut row_f = vec![0f32; cols];
+        for r in 0..rows {
+            crate::quant::dequant_row(GgmlType::Q5K, &raw[r * row_bytes..(r + 1) * row_bytes], &mut row_f);
+            let dot: f32 = row_f.iter().zip(xt).map(|(a, c)| a * c).sum();
+            if dot > bv { bv = dot; bi = r; }
+        }
+        cpu_best.push((bi, bv));
+    }
+
+    let wb = b.alloc(raw.len()).unwrap();
+    let xb = b.alloc(x.len() * 4).unwrap();
+    let prefix = b.alloc(rows * 64 * 4).unwrap();
+    let rest = b.alloc(rows * 128 * 4).unwrap();
+    let pscales = b.alloc(rows * 4).unwrap();
+    let scales = b.alloc(rows * 2 * 4).unwrap();
+    let peaks = b.alloc(6 * 4).unwrap();
+    let scratch = b.alloc((4 * 512 + 32) * 4).unwrap();
+    let bounds = b.alloc(nt * rows * 4).unwrap();
+    let nblocks = rows.div_ceil(256);
+    let best = b.alloc(nt * nblocks * 2 * 4).unwrap();
+    let tile_pairs = b.alloc(nt * nblocks * 2 * 4).unwrap();
+    let out_pairs = b.alloc(nt * 2 * 4).unwrap();
+
+    b.put(&raw, &wb, 0).unwrap();
+    b.put(&x, &xb, 0).unwrap();
+    b.memset(&peaks).unwrap();
+    vk.run("nemo_head_screen_build", &[], [rows, 1, 1],
+        &[&wb.addr(), &prefix.addr(), &rest.addr(), &pscales.addr(), &scales.addr(), &peaks.addr(), &(rows as u32), &(cols as u32)]).unwrap();
+    let pk: Vec<u32> = b.get(&peaks, 0, 6).unwrap();
+    let slack: Vec<f32> = pk.into_iter().map(f32::from_bits).collect();
+    assert!(slack.iter().all(|v| v.is_finite()), "invalid screen slack: {slack:?}");
+
+    vk.run("nemo_head_screen_prep", &[], [nt, 1, 1],
+        &[&xb.addr(), &scratch.addr(), &(cols as u32), &(nt as u32), &slack[0], &slack[1], &slack[2], &slack[3], &slack[4], &slack[5]]).unwrap();
+    vk.run("nemo_head_screen_s1", &[], [nblocks, 1, 1],
+        &[&prefix.addr(), &pscales.addr(), &scratch.addr(), &bounds.addr(), &best.addr(), &(rows as u32), &(nt as u32), &(nblocks as u32)]).unwrap();
+    let shards = nblocks.div_ceil(4);
+    vk.run("nemo_head_screen_peak", &[], [shards.div_ceil(8), nt, 1],
+        &[&wb.addr(), &xb.addr(), &best.addr(), &scratch.addr(), &(rows as u32), &(cols as u32), &(nblocks as u32)]).unwrap();
+    vk.run("nemo_head_screen_refine", &[], [nblocks, nt, 1],
+        &[&wb.addr(), &xb.addr(), &prefix.addr(), &rest.addr(), &pscales.addr(), &scales.addr(), &bounds.addr(), &scratch.addr(), &tile_pairs.addr(), &(rows as u32), &(cols as u32), &(nblocks as u32)]).unwrap();
+    vk.run("argmax_tiles", &[], [nt, 1, 1],
+        &[&tile_pairs.addr(), &out_pairs.addr(), &(nblocks as u32), &(rows as u32)]).unwrap();
+
+    let got: Vec<i32> = b.get(&out_pairs, 0, nt * 2).unwrap();
+    for t in 0..nt {
+        let gv = f32::from_bits(got[2 * t] as u32);
+        let gi = got[2 * t + 1] as usize;
+        let (ci, cv) = cpu_best[t];
+        assert_eq!(gi, ci, "token {t}: screen argmax {gi} ({gv}) != cpu {ci} ({cv})");
+        assert!((gv - cv).abs() < 1e-3, "token {t}: logit diff {} ({gv} vs {cv})", (gv - cv).abs());
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_phase1_phase2_kernels() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &vk as &dyn Backend;
+    if !b.nemo_sparse_ok() || !b.nemo_f16_kv() { return; }
+    let (nh, hd, p0) = (16usize, 256usize, 4096usize);
+    let rows = p0 + 4;
+    let q = b.alloc(4 * nh * hd * 4).unwrap();
+    let kc = b.alloc(rows * hd * 2).unwrap();
+    let vc = b.alloc(rows * hd * 2).unwrap();
+    let ids = b.alloc(4 * 2048 * 4).unwrap();
+    let out = b.alloc(4 * nh * hd * 4).unwrap();
+    let id_vec: Vec<u32> = (0..4 * 2048).map(|i| ((i * 13) % p0) as u32).collect();
+    b.put(&id_vec, &ids, 0).unwrap();
+    let scale = 1.0 / (hd as f32).sqrt();
+    let part = b.alloc(4 * 32 * nh * 260 * 4).unwrap();
+
+    for nt in [1usize, 2, 4] {
+        // Warmup
+        vk.run("nemo_attend_fast_f16", &[], [nh, nt, 1], &[&q.addr(), &kc.addr(), &vc.addr(), &ids.addr(), &out.addr(), &(p0 as u32), &(nh as u32), &scale]).unwrap();
+        b.sync().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            vk.run("nemo_attend_fast_f16", &[], [nh, nt, 1], &[&q.addr(), &kc.addr(), &vc.addr(), &ids.addr(), &out.addr(), &(p0 as u32), &(nh as u32), &scale]).unwrap();
+        }
+        b.sync().unwrap();
+        let fast_us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+        vk.run("nemo_attend_split_f16", &[], [32, nt, 1], &[&q.addr(), &kc.addr(), &vc.addr(), &ids.addr(), &part.addr(), &(p0 as u32), &(nh as u32), &32u32, &scale]).unwrap();
+        vk.run("nemo_attend_combine", &[], [nh, nt, 1], &[&part.addr(), &out.addr(), &(nh as u32), &32u32]).unwrap();
+        b.sync().unwrap();
+        let t1 = std::time::Instant::now();
+        for _ in 0..50 {
+            vk.run("nemo_attend_split_f16", &[], [32, nt, 1], &[&q.addr(), &kc.addr(), &vc.addr(), &ids.addr(), &part.addr(), &(p0 as u32), &(nh as u32), &32u32, &scale]).unwrap();
+            vk.run("nemo_attend_combine", &[], [nh, nt, 1], &[&part.addr(), &out.addr(), &(nh as u32), &32u32]).unwrap();
+        }
+        b.sync().unwrap();
+        let split_us = t1.elapsed().as_secs_f64() * 1e6 / 50.0;
+        eprintln!("attn nt={nt}: fast={fast_us:.1}us split={split_us:.1}us ({:.2}x)", fast_us / split_us);
+    }
+
+    // Router benchmark
+    let (n, k) = (512usize, 10usize);
+    let pb = b.alloc(4 * n * 4).unwrap();
+    let bb = b.alloc(n * 4).unwrap();
+    let ri = b.alloc(4 * k * 4).unwrap();
+    let rw = b.alloc(4 * k * 4).unwrap();
+    let rv = b.alloc(4 * k * 4).unwrap();
+    for t in [1usize, 4] {
+        vk.run("nemo_route_w128", &[], [t, 1, 1], &[&pb.addr(), &bb.addr(), &ri.addr(), &rw.addr(), &rv.addr(), &(n as u32), &(k as u32), &1u32, &2.5f32]).unwrap();
+        b.sync().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 {
+            vk.run("nemo_route_w128", &[], [t, 1, 1], &[&pb.addr(), &bb.addr(), &ri.addr(), &rw.addr(), &rv.addr(), &(n as u32), &(k as u32), &1u32, &2.5f32]).unwrap();
+        }
+        b.sync().unwrap();
+        let old_us = t0.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+        vk.run("nemo_route_rank", &[], [t, 1, 1], &[&pb.addr(), &bb.addr(), &ri.addr(), &rw.addr(), &rv.addr(), &(n as u32), &(k as u32), &1u32, &2.5f32]).unwrap();
+        b.sync().unwrap();
+        let t1 = std::time::Instant::now();
+        for _ in 0..200 {
+            vk.run("nemo_route_rank", &[], [t, 1, 1], &[&pb.addr(), &bb.addr(), &ri.addr(), &rw.addr(), &rv.addr(), &(n as u32), &(k as u32), &1u32, &2.5f32]).unwrap();
+        }
+        b.sync().unwrap();
+        let new_us = t1.elapsed().as_secs_f64() * 1e6 / 200.0;
+        eprintln!("route t={t}: w128={old_us:.1}us rank={new_us:.1}us ({:.2}x)", old_us / new_us);
+    }
+}
+
+#[test]
+fn nemo_minp_pack_matches_cpu_and_detects_overflow() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &vk as &dyn Backend;
+    let (n, rows, cap) = (1024usize, 2usize, 32usize);
+    let mut x = vec![-10.0f32; rows * n];
+    // Row 0: sparse exact survivors across multiple 256-blocks in ascending order.
+    let picks0 = [(5usize, 1.5f32), (257, 0.2), (511, 2.0), (900, 0.5)];
+    for &(i, v) in &picks0 { x[i] = v; }
+    // Row 1: 6 survivors inside a single 256-block (> bcap=4 -> must fall back cleanly to Ok(None) or atomic path).
+    for i in 10..16 { x[n + i] = 1.0 + i as f32 * 0.1; }
+    // Case 1: no overflow -> lock-free pack preserves exact ascending order across blocks.
+    let xb0 = b.alloc(n * 4).unwrap();
+    b.put(&x[..n], &xb0, 0).unwrap();
+    let got0 = b.nemo_minp_filter(xb0.addr(), n, 1, &[0.0], cap).unwrap().unwrap();
+    assert_eq!(got0[0], picks0.iter().map(|&(i, v)| (i as u32, v)).collect::<Vec<_>>());
+    // Case 2: row 1 overflows bcap=4 -> seamless fallback still returns all exact survivors.
+    let xb = b.alloc(x.len() * 4).unwrap();
+    b.put(&x, &xb, 0).unwrap();
+    let got = b.nemo_minp_filter(xb.addr(), n, rows, &[0.0, 0.0], cap).unwrap().unwrap();
+    assert_eq!(got.len(), 2);
+    let mut r0 = got[0].clone();
+    r0.sort_by_key(|&(id, _)| id);
+    assert_eq!(r0, picks0.iter().map(|&(i, v)| (i as u32, v)).collect::<Vec<_>>());
+    assert_eq!(got[1].len(), 6);
+}
+
+#[test]
+fn mxfp4_e2_pack_gpu_round_trip() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    let b = &vk as &dyn Backend;
+    let (rows, nex) = (4usize, 2usize);
+    let mut e_in = vec![0u8; nex * rows * 24];
+    for ex in 0..nex {
+        for r in 0..rows {
+            let base = 110u8 + (ex * 5 + r * 2) as u8;
+            for i in 0..24 {
+                e_in[(ex * rows + r) * 24 + i] = base + (i % 4) as u8;
+            }
+        }
+    }
+    let eb = b.alloc(e_in.len()).unwrap();
+    let e2b = b.alloc(nex * rows * 8).unwrap();
+    let flag = b.alloc(4).unwrap();
+    b.put(&e_in, &eb, 0).unwrap();
+    b.memset(&flag).unwrap();
+    vk.run("mxfp4_e2_pack", &[], [rows.div_ceil(256), nex, 1], &[&eb.addr(), &e2b.addr(), &flag.addr(), &(rows as u32)]).unwrap();
+    let f: Vec<u32> = b.get(&flag, 0, 1).unwrap();
+    assert_eq!(f[0], 0);
+    let words: Vec<u32> = b.get(&e2b, 0, nex * rows * 2).unwrap();
+    for ex in 0..nex {
+        for r in 0..rows {
+            let idx = ex * rows + r;
+            let got = crate::nemochonk::mxfp4_e2::unpack_row_24([words[idx * 2], words[idx * 2 + 1]]);
+            assert_eq!(&got[..], &e_in[idx * 24..(idx + 1) * 24]);
+        }
+    }
+    // Inject one outlier (span = 4) and confirm fail_flag trips.
+    e_in[13] = e_in[12].saturating_add(4);
+    b.put(&e_in, &eb, 0).unwrap();
+    b.memset(&flag).unwrap();
+    vk.run("mxfp4_e2_pack", &[], [rows.div_ceil(256), nex, 1], &[&eb.addr(), &e2b.addr(), &flag.addr(), &(rows as u32)]).unwrap();
+    let f2: Vec<u32> = b.get(&flag, 0, 1).unwrap();
+    assert_eq!(f2[0], 1);
+}
+
+#[test]
+fn nemo_index_filter_f16_matches_exact() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    if !vk.nemo_sparse_ok() { eprintln!("SKIP: sparse attn unsupported"); return; }
+    let b = &vk as &dyn Backend;
+    let (nt, nk, d, h) = (1usize, 4096usize, 128usize, 4usize);
+    let mut state = 0xfeed_face_cafe_beefu64;
+    let mut next_f = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let q: Vec<f32> = (0..nt * h * d).map(|_| next_f() * 0.2).collect();
+    let w: Vec<f32> = (0..nt * h).map(|_| next_f().abs() + 0.1).collect();
+    let k_u16: Vec<u16> = (0..nk * d).map(|j| {
+        let row = j / d;
+        // Make recent 1920 + sink 128 rows distinctly higher magnitude so survivors stay tiny.
+        let amp = if row < 128 || row >= nk - 1920 { 1.0 } else { 0.05 };
+        half::f16::from_f32(next_f() * amp).to_bits()
+    }).collect();
+    let qb = b.alloc(q.len() * 4).unwrap();
+    let wb = b.alloc(w.len() * 4).unwrap();
+    let kb = b.alloc(k_u16.len() * 2).unwrap();
+    let sc = b.alloc(nt * nk * 4).unwrap();
+    let ids_ref = b.alloc(nt * 2048 * 4).unwrap();
+    let ids_flt = b.alloc(nt * 2048 * 4).unwrap();
+    b.put(&q, &qb, 0).unwrap();
+    b.put(&w, &wb, 0).unwrap();
+    b.put(&k_u16, &kb, 0).unwrap();
+    let scale = 1.0f32 / (d as f32).sqrt();
+    // Exact reference via nemo_scores_f16 + nemo_select_wide.
+    vk.run("nemo_scores_f16", &[], [nk.div_ceil(8), nt, 1], &[&qb.addr(), &wb.addr(), &kb.addr(), &sc.addr(), &(nt as u32), &(nk as u32), &scale]).unwrap();
+    vk.run("nemo_select_wide", &[], [nt, 1, 1], &[&sc.addr(), &ids_ref.addr(), &(nt as u32), &(nk as u32)]).unwrap();
+    // Filtered path with generous cap (must succeed and match exact top-2048 set).
+    let ok = vk.nemo_select_f16_filtered(qb.addr(), wb.addr(), kb.addr(), ids_flt.addr(), nt, nk, 4096, scale).unwrap();
+    assert!(ok, "filtered path should not overflow with cap=4096");
+    let mut r: Vec<u32> = b.get(&ids_ref, 0, 2048).unwrap();
+    let mut f: Vec<u32> = b.get(&ids_flt, 0, 2048).unwrap();
+    r.sort_unstable();
+    f.sort_unstable();
+    assert_eq!(r, f, "filtered top-2048 IDs must match exact dense selection");
+    // Tiny cap must trip overflow cleanly and return Ok(false) for host fallback.
+    let ov = vk.nemo_select_f16_filtered(qb.addr(), wb.addr(), kb.addr(), ids_flt.addr(), nt, nk, 64, scale).unwrap();
+    assert!(!ov, "tiny cap=64 must signal overflow");
+}
+
+#[test]
+#[ignore = "GPU microbenchmark: run with --ignored --nocapture"]
+fn bench_nemo_index_filter_f16_long_ctx() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    if !vk.nemo_sparse_ok() { eprintln!("SKIP: sparse attn unsupported"); return; }
+    let b = &vk as &dyn Backend;
+    let (nt, d, h) = (1usize, 128usize, 4usize);
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let mut state = 0x1234_9876_55aa_00ffu64;
+    let mut next_f = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let q: Vec<f32> = (0..nt * h * d).map(|_| next_f() * 0.2).collect();
+    let w: Vec<f32> = (0..nt * h).map(|_| next_f().abs() + 0.1).collect();
+    let qb = b.alloc(q.len() * 4).unwrap();
+    let wb = b.alloc(w.len() * 4).unwrap();
+    b.put(&q, &qb, 0).unwrap();
+    b.put(&w, &wb, 0).unwrap();
+    let ids = b.alloc(nt * 2048 * 4).unwrap();
+    let iters = 20usize;
+    for nk in [65_536usize, 131_072, 180_000] {
+        let k_u16: Vec<u16> = (0..nk * d).map(|j| {
+            let row = j / d;
+            // Realistic sparsity: recent/sink keys score slightly above distant background.
+            let amp = if row < 128 || row >= nk - 1920 { 1.0 } else { 0.1 };
+            half::f16::from_f32(next_f() * amp).to_bits()
+        }).collect();
+        let kb = b.alloc(k_u16.len() * 2).unwrap();
+        let sc = b.alloc(nt * nk * 4).unwrap();
+        b.put(&k_u16, &kb, 0).unwrap();
+        // Warmup dense & filtered.
+        vk.run("nemo_scores_tile_q24_f16", &[], [nk.div_ceil(32), nt.div_ceil(24), 1], &[&qb.addr(), &wb.addr(), &kb.addr(), &sc.addr(), &(nt as u32), &(nk as u32), &scale]).unwrap();
+        vk.run("nemo_select_wide", &[], [nt, 1, 1], &[&sc.addr(), &ids.addr(), &(nt as u32), &(nk as u32)]).unwrap();
+        let _ = vk.nemo_select_f16_filtered(qb.addr(), wb.addr(), kb.addr(), ids.addr(), nt, nk, 16_384, scale).unwrap();
+        b.sync().unwrap();
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            vk.run("nemo_scores_tile_q24_f16", &[], [nk.div_ceil(32), nt.div_ceil(24), 1], &[&qb.addr(), &wb.addr(), &kb.addr(), &sc.addr(), &(nt as u32), &(nk as u32), &scale]).unwrap();
+            vk.run("nemo_select_wide", &[], [nt, 1, 1], &[&sc.addr(), &ids.addr(), &(nt as u32), &(nk as u32)]).unwrap();
+        }
+        b.sync().unwrap();
+        let dense_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1 = std::time::Instant::now();
+        let mut ok_all = true;
+        for _ in 0..iters {
+            ok_all &= vk.nemo_select_f16_filtered(qb.addr(), wb.addr(), kb.addr(), ids.addr(), nt, nk, 16_384, scale).unwrap();
+        }
+        b.sync().unwrap();
+        let flt_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("INDEX_BENCH nk={nk:6}: dense={dense_us:7.1}us filtered={flt_us:7.1}us speedup={:.2}x (ok={ok_all})", dense_us / flt_us);
+    }
+}
+
+#[test]
+fn mxfp4_e2_kernels_match_unpacked_soa() {
+    let Ok(vk) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    if !vk.supports_mxfp4_e2() { eprintln!("SKIP: mxfp4_e2 disabled/unsupported"); return; }
+    let b = &vk as &dyn Backend;
+    let (rows, cols, n_mats) = (256usize, 768usize, 4usize);
+    let nb = cols / 32;
+    let src_stride = rows * nb * 17;
+    let dst_stride = crate::nemochonk::mxfp4_e2::e2_stride(rows);
+    let mut raw = vec![0u8; n_mats * src_stride];
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 32) as u32
+    };
+    for m in 0..n_mats {
+        for r in 0..rows {
+            let base_e = 115u8 + ((m * 3 + r) % 10) as u8;
+            for blk in 0..nb {
+                let off = m * src_stride + (r * nb + blk) * 17;
+                raw[off] = base_e + (next() & 3) as u8;
+                for j in 0..16 {
+                    raw[off + 1 + j] = (next() & 0xff) as u8;
+                }
+            }
+        }
+    }
+    let src = b.alloc(raw.len()).unwrap();
+    let soa_buf = b.alloc(raw.len()).unwrap();
+    let e2_buf = b.alloc(n_mats * dst_stride).unwrap();
+    b.put(&raw, &src, 0).unwrap();
+    b.repack_soa(GgmlType::MXFP4, rows, cols, n_mats, src_stride, src.addr(), soa_buf.addr()).unwrap();
+    assert!(b.repack_soa_mxfp4_e2(rows, n_mats, src_stride, dst_stride, src.addr(), e2_buf.addr()).unwrap());
+
+    // Verify outlier detection rejects span > 3.
+    let mut bad = raw.clone();
+    bad[0] = bad[17].saturating_add(4);
+    b.put(&bad, &src, 0).unwrap();
+    assert!(!b.repack_soa_mxfp4_e2(rows, n_mats, src_stride, dst_stride, src.addr(), e2_buf.addr()).unwrap());
+    // Re-pack valid data.
+    b.put(&raw, &src, 0).unwrap();
+    assert!(b.repack_soa_mxfp4_e2(rows, n_mats, src_stride, dst_stride, src.addr(), e2_buf.addr()).unwrap());
+
+    // Input activations for 4 tokens.
+    let nt = 4usize;
+    let x_host: Vec<f32> = (0..nt * cols).map(|i| ((i as f32 * 0.037).sin()) * 0.5).collect();
+    let xb = b.alloc(x_host.len() * 4).unwrap();
+    b.put(&x_host, &xb, 0).unwrap();
+
+    // 1. moe_gemv_unique_relu_soa (moe_gemv_f_mxfp4_h_soa vs _e2)
+    let ids_host = [0i32, 1, 2, 3];
+    let idsb = b.alloc(ids_host.len() * 4).unwrap();
+    b.put(&ids_host, &idsb, 0).unwrap();
+    let y_ref = b.alloc(4 * rows * 4).unwrap();
+    let y_e2 = b.alloc(4 * rows * 4).unwrap();
+    b.moe_gemv_unique_relu_soa(GgmlType::MXFP4, rows, cols, soa_buf.addr(), src_stride, idsb.addr(), 4, xb.addr(), cols, 1, y_ref.addr(), 0.0, true).unwrap();
+    b.moe_gemv_unique_relu_soa(GgmlType::MXFP4, rows, cols, e2_buf.addr(), dst_stride, idsb.addr(), 4, xb.addr(), cols, 1, y_e2.addr(), 0.0, true).unwrap();
+    let vr: Vec<f32> = b.get(&y_ref, 0, 4 * rows).unwrap();
+    let ve: Vec<f32> = b.get(&y_e2, 0, 4 * rows).unwrap();
+    assert_eq!(vr.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), ve.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "moe_gemv_unique_relu_soa mismatch");
+
+    // 2. gemm tile lists (TILES1, TILES2, TILES4, TILES8, TILES16)
+    let xrow_host = [0i32, 1, 2, 3];
+    let xrowb = b.alloc(xrow_host.len() * 4).unwrap();
+    b.put(&xrow_host, &xrowb, 0).unwrap();
+    let tb_ref = b.alloc(16).unwrap();
+    let tb_e2 = b.alloc(16).unwrap();
+    for (flag, cnt) in [(TILES1, 1u64), (TILES2, 2), (TILES4, 4), (TILES8, 4), (TILES16, 4)] {
+        let t_ref = [soa_buf.addr() + src_stride as u64, cnt << 32];
+        let t_e2 = [e2_buf.addr() + dst_stride as u64, cnt << 32];
+        b.put(&t_ref, &tb_ref, 0).unwrap();
+        b.put(&t_e2, &tb_e2, 0).unwrap();
+        let out_ref = b.alloc(cnt as usize * rows * 4).unwrap();
+        let out_e2 = b.alloc(cnt as usize * rows * 4).unwrap();
+        b.gemm(GgmlType::MXFP4, rows, cols, tb_ref.addr(), 1, xb.addr(), cols, nt, xrowb.addr(), out_ref.addr(), rows, flag | SOA_W).unwrap();
+        b.gemm(GgmlType::MXFP4, rows, cols, tb_e2.addr(), 1, xb.addr(), cols, nt, xrowb.addr(), out_e2.addr(), rows, flag | SOA_W | MXFP4_E2_W).unwrap();
+        let gr: Vec<f32> = b.get(&out_ref, 0, cnt as usize * rows).unwrap();
+        let ge: Vec<f32> = b.get(&out_e2, 0, cnt as usize * rows).unwrap();
+        assert_eq!(gr.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), ge.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "gemm flag {flag:#x} mismatch");
+    }
+
+    // 3. nemo_sched_gemv (buckets 0, 1, 2: m=1, m=2, m=4)
+    let sched_ids = [0i32, 1, 2, 0, 2, 3, 2, 1];
+    let sib = b.alloc(sched_ids.len() * 4).unwrap();
+    b.put(&sched_ids, &sib, 0).unwrap();
+    let desc = b.alloc(4 * 256).unwrap();
+    b.nemo_sched_build(sib.addr(), desc.addr(), 8, 2, n_mats).unwrap();
+    let sy_ref = b.alloc(8 * rows * 4).unwrap();
+    let sy_e2 = b.alloc(8 * rows * 4).unwrap();
+    b.nemo_sched_gemv(GgmlType::MXFP4, rows, cols, soa_buf.addr(), src_stride, desc.addr(), 8, xb.addr(), cols, 2, sy_ref.addr(), 0.0, true).unwrap();
+    b.nemo_sched_gemv(GgmlType::MXFP4, rows, cols, e2_buf.addr(), dst_stride, desc.addr(), 8, xb.addr(), cols, 2, sy_e2.addr(), 0.0, true).unwrap();
+    let sr: Vec<f32> = b.get(&sy_ref, 0, 8 * rows).unwrap();
+    let se: Vec<f32> = b.get(&sy_e2, 0, 8 * rows).unwrap();
+    assert_eq!(sr.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), se.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "nemo_sched_gemv mismatch");
+
+    // 4. Test EXACT model shape (rows=4096, cols=768, n_mats=2) including nemo_pair128_e2,
+    //    gemm_f_a8s (XM=32), gemm_f_a8 (XM=64), and e=0/240 boundary exponents!
+    let (r4, c4, nm4) = (4096usize, 768usize, 2usize);
+    let ss4 = r4 * nb * 17;
+    let ds4 = crate::nemochonk::mxfp4_e2::e2_stride(r4);
+    let mut raw4 = vec![0u8; nm4 * ss4];
+    for m in 0..nm4 {
+        for r in 0..r4 {
+            let base_e = match r {
+                0 => 0u8,
+                1 => 237u8,
+                _ => 110u8 + ((m * 7 + r) % 20) as u8,
+            };
+            for blk in 0..nb {
+                let off = m * ss4 + (r * nb + blk) * 17;
+                raw4[off] = base_e + (next() & 3) as u8;
+                for j in 0..16 { raw4[off + 1 + j] = (next() & 0xff) as u8; }
+            }
+        }
+    }
+    let s4 = b.alloc(raw4.len()).unwrap();
+    let soa4 = b.alloc(raw4.len()).unwrap();
+    let e2_4 = b.alloc(nm4 * ds4).unwrap();
+    b.put(&raw4, &s4, 0).unwrap();
+    b.repack_soa(GgmlType::MXFP4, r4, c4, nm4, ss4, s4.addr(), soa4.addr()).unwrap();
+    assert!(b.repack_soa_mxfp4_e2(r4, nm4, ss4, ds4, s4.addr(), e2_4.addr()).unwrap());
+
+    // 4a. Verify e2_4 bytes EXACTLY match CPU unpack -> SoA!
+    let soa4_host: Vec<u8> = b.get(&soa4, 0, raw4.len()).unwrap();
+    let e2_4_host: Vec<u8> = b.get(&e2_4, 0, nm4 * ds4).unwrap();
+    for m in 0..nm4 {
+        let qlen = r4 * nb * 16;
+        assert_eq!(&soa4_host[m * ss4..m * ss4 + qlen], &e2_4_host[m * ds4..m * ds4 + qlen], "q bytes mismatch mat {m}");
+        for r in 0..r4 {
+            let e_off = m * ds4 + qlen + r * 8;
+            let w0 = u32::from_le_bytes(e2_4_host[e_off..e_off + 4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(e2_4_host[e_off + 4..e_off + 8].try_into().unwrap());
+            let got = crate::nemochonk::mxfp4_e2::unpack_row_24([w0, w1]);
+            let ref_off = m * ss4 + qlen + r * nb;
+            assert_eq!(&got[..], &soa4_host[ref_off..ref_off + nb], "exp mismatch mat {m} row {r}");
+        }
+    }
+
+    // 4b. nemo_pair128 vs nemo_pair128_e2 (20 slots, xg=10, shared experts across tokens)
+    let p_ids: [i32; 20] = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0];
+    let pidsb = b.alloc(20 * 4).unwrap();
+    b.put(&p_ids, &pidsb, 0).unwrap();
+    let py_ref = b.alloc(20 * r4 * 4).unwrap();
+    let py_e2 = b.alloc(20 * r4 * 4).unwrap();
+    assert!(b.nemo_pair10(r4, c4, soa4.addr(), ss4, pidsb.addr(), xb.addr(), 10, py_ref.addr(), 0.0).unwrap());
+    assert!(b.nemo_pair10(r4, c4, e2_4.addr(), ds4, pidsb.addr(), xb.addr(), 10, py_e2.addr(), 0.0).unwrap());
+    let pr: Vec<f32> = b.get(&py_ref, 0, 20 * r4).unwrap();
+    let pe: Vec<f32> = b.get(&py_e2, 0, 20 * r4).unwrap();
+    assert_eq!(pr.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), pe.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "nemo_pair128 mismatch");
+
+    // 4c. Direct kernel checks: moe_gemv_f_mxfp4_soa_e2, moe_gemv_u2_mxfp4_soa_e2, gemm_f_a8s (XM=32), gemm_f_a8 (XM=64)
+    let x64: Vec<f32> = (0..64 * c4).map(|i| ((i as f32 * 0.019).cos()) * 0.25).collect();
+    let x64b = b.alloc(x64.len() * 4).unwrap();
+    b.put(&x64, &x64b, 0).unwrap();
+    let xr64: Vec<i32> = (0..64).collect();
+    let xr64b = b.alloc(xr64.len() * 4).unwrap();
+    b.put(&xr64, &xr64b, 0).unwrap();
+    for (flag, cnt) in [(TILES32, 32u64), (TILES64, 64u64)] {
+        let t_ref = [soa4.addr() + ss4 as u64, cnt << 32];
+        let t_e2 = [e2_4.addr() + ds4 as u64, cnt << 32];
+        b.put(&t_ref, &tb_ref, 0).unwrap();
+        b.put(&t_e2, &tb_e2, 0).unwrap();
+        let o_ref = b.alloc(cnt as usize * r4 * 4).unwrap();
+        let o_e2 = b.alloc(cnt as usize * r4 * 4).unwrap();
+        b.gemm(GgmlType::MXFP4, r4, c4, tb_ref.addr(), 1, x64b.addr(), c4, 64, xr64b.addr(), o_ref.addr(), r4, flag | SOA_W).unwrap();
+        b.gemm(GgmlType::MXFP4, r4, c4, tb_e2.addr(), 1, x64b.addr(), c4, 64, xr64b.addr(), o_e2.addr(), r4, flag | SOA_W | MXFP4_E2_W).unwrap();
+        let gr: Vec<f32> = b.get(&o_ref, 0, cnt as usize * r4).unwrap();
+        let ge: Vec<f32> = b.get(&o_e2, 0, cnt as usize * r4).unwrap();
+        assert_eq!(gr.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), ge.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "gemm4096 flag {flag:#x} mismatch");
+    }
 }
