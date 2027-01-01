@@ -6,6 +6,9 @@ layout(local_size_x = 256) in;
 // FINAL = true:  grid = (rows, 1, 1). Reduces PARTS * k (<= 1024) candidates in shared memory to global top-k in `o`.
 // Ties break by smaller index (matching ops::argmax / ops::cands). Non-finite/NaN values are skipped (idx = n).
 layout(constant_id = 1) const bool FINAL = false;
+// On coherent UMA, one winner per partition can go straight to mapped memory.
+// The CPU finishes the 32-way reduction without another dispatch.
+layout(constant_id = 2) const bool SINGLE = false;
 const uint PARTS = 32;
 const uint LMAX = 8;
 
@@ -116,6 +119,19 @@ void main() {
         uint r = gl_WorkGroupID.y;
         uint g = gl_WorkGroupID.x;
         uint xo = r * p.n;
+        if (SINGLE) {
+            float b = uintBitsToFloat(0xff800000u);
+            int bi = n;
+            for (uint i = g * 256 + t; i < p.n; i += 256 * PARTS)
+                take(b, bi, p.x.v[xo + i], int(i), n);
+            reduce_wg(b, bi, n);
+            if (w == 0u && lane == 0u) {
+                uint dst = (r * PARTS + g) * 2u;
+                p.o.v[dst] = floatBitsToInt(b);
+                p.o.v[dst + 1u] = bi;
+            }
+            return;
+        }
         float lv[LMAX];
         int li[LMAX];
         [[unroll]] for (uint m = 0; m < LMAX; ++m) { lv[m] = uintBitsToFloat(0xff800000u); li[m] = n; }

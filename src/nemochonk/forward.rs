@@ -1008,6 +1008,18 @@ fn import_spilled_experts(
             Some(s) => last_available = s.available,
             None => { stopped = Some(format!("before layer {il}: {}", last_err.unwrap_or_default())); break; }
         }
+        // Host telemetry alone cannot see a smaller Vulkan budget. Check the
+        // incremental pair against current headroom, which already excludes
+        // previously imported layers. Keep the existing host reserve checks above.
+        if let Some(be) = dev.parts.first().map(|p| &p.be)
+            && be.name() == "vulkan"
+            && let Ok((free, _)) = be.mem_info()
+            && layer_mapped > free
+        {
+            crate::detail!("nemochonk: skipping zero-copy layer {il}, needs {} MiB, Vulkan has {} MiB free", layer_mapped >> 20, free >> 20);
+            skipped += 1;
+            continue;
+        }
         // Map and pin one expert pair (read-only `MAP_SHARED` first when enabled, then private
         // writable fallback). The returned maps own the backing memory until moved into the model.
         let mut try_pair = |ro: bool| -> Option<(ModelHostMap, usize, ModelHostMap, usize, usize)> {
@@ -1988,7 +2000,7 @@ impl<'a> NemoModel<'a> {
         Some((nd::NemoDev { sparse_work, f16_kv,
             n, xs: nd::zeros(d, 3 * n)?, cur: nd::zeros(d, n)?, fin: nd::zeros(d, 2 * n)?, upd: nd::zeros(d, n)?,
             q: nd::zeros(d, cfg.n_head * cfg.head_dim)?, k: nd::zeros(d, cfg.head_dim)?, v: nd::zeros(d, cfg.head_dim)?, ik: nd::zeros(d, cfg.idx_dim)?,
-            att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: nd::zeros(d, cfg.n_vocab)?,
+            att: nd::zeros(d, cfg.n_head * cfg.head_dim)?, logits: d.parts[0].be.alloc_readback(4 * cfg.n_vocab).or_else(|| nd::zeros(d, cfg.n_vocab))?,
             head_read: nd::upload(d, &self.head_read)?, out_norm: nd::upload(d, &self.out_norm)?, layers,
         }, reserve_left))
     }
@@ -2215,7 +2227,11 @@ impl<'a> NemoModel<'a> {
             }
         }
         let cur_buf = b.alloc(4 * max_nt * cfg.n_embd)?;
-        let logits_buf = b.alloc(4 * max_nt * cfg.n_vocab)?;
+        let logits_bytes = 4 * max_nt * cfg.n_vocab;
+        let logits_buf = match b.alloc_readback(logits_bytes) {
+            Some(buf) => buf,
+            None => b.alloc(logits_bytes)?,
+        };
         let taps_dev = b.alloc(4 * max_nt * n_taps * cfg.n_embd)?;
         let tap_tmp = b.alloc(4 * max_nt * cfg.n_embd)?;
         let ones = b.alloc(4 * cfg.n_embd)?;

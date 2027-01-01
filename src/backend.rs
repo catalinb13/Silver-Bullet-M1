@@ -247,6 +247,9 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// Optional zeroed storage for frequently read GPU results. Use the usual allocation
+    /// path when the backend cannot provide fast coherent CPU reads.
+    fn alloc_readback(&self, _bytes: usize) -> Option<Buf> { None }
     /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
     /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
     /// default, sets no floor. Backends that do not check it ignore it.

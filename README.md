@@ -119,6 +119,12 @@ The launcher retains saved choices. To switch an existing installation, run
 `nemo-launcher restart --profile m1-prose`. Check the resolved settings first
 with `nemo-launcher restart --profile m1-prose --dry-run`.
 
+On Apple integrated GPUs, Strata automatically selects cached readback, single-dispatch
+top-1 selection and driver-assisted zero initialization when supported. Existing launcher
+profiles work unchanged. After rebuilding, start the server or restart a running instance
+to load the new binary. See [Aurora unified memory](docs/AURORA_UMA.md#strata-implementation-and-controls)
+for overrides, fallback behavior and benchmark results.
+
 | Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap |
 |---|---:|---:|---:|---:|
 | tuned | 28 | 4096 | 0 | 15 |

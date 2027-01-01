@@ -432,8 +432,9 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, std::sync::OnceLock<Buf>);
+/// split-K and f16 scratch, and an optional dedicated cached top-k output for CPU reads.
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>, std::sync::OnceLock<Buf>,
+    std::sync::OnceLock<Option<Buf>>);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
@@ -486,6 +487,19 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tab
     add!("iq3s_grid_f", "FV4", grid_f(&IQ3S_GRID));
     (b, g)
 }
+
+// Vulkan-Headers 1.3.281 in ash 0.38 predates VK_EXT_zero_initialize_device_memory.
+// Replace this local ABI definition with ash's binding when upgrading.
+#[repr(C)]
+struct ZeroInitFeatures {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    enabled: vk::Bool32,
+}
+// SAFETY: VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT extends
+// VkPhysicalDeviceFeatures2 for both feature queries and device creation.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for ZeroInitFeatures {}
+const ZERO_ALLOC: vk::MemoryAllocateFlags = vk::MemoryAllocateFlags::from_raw(0x8);
 
 /// Memory types to allocate from, in order of preference (`Inner::buffer`). Flags: 1 device-local, 2 host-visible,
 /// 4 host-coherent, 8 host-cached.
@@ -561,6 +575,10 @@ struct Inner {
     margin: std::sync::atomic::AtomicUsize,
     /// Integrated GPU (APU sharing unified system LPDDR memory between device and host heaps).
     igpu: bool,
+    zero_alloc: bool,
+    direct_readback: bool,
+    single_top1: bool,
+    keep_tables: bool,
     /// The device runs fixed 64-lane subgroups, split into logical 32-lane warps.
     wave64: bool,
     /// Whether compute pipelines may request an explicit subgroup size.
@@ -715,6 +733,8 @@ struct State {
     copied: (usize, usize),
     /// Live buffers by start address: (buffer, bytes).
     bufs: BTreeMap<u64, (vk::Buffer, usize)>,
+    // Only dedicated cached readback allocations. Keyed by base device address.
+    readbacks: BTreeMap<u64, usize>,
     /// Host-mapped words: the error that `moe_combine` sets when it gives up waiting for the CPU worker, then the
     /// polls the combines spent waiting since the last wait here (see mb_wait.glsl). Buffer, memory, host pointer,
     /// device address.
@@ -730,15 +750,15 @@ struct State {
 }
 
 /// Owner of one `Buf`: the buffer and its memory, freed on drop.
-struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, device_bytes: usize }
+struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, device_bytes: usize, mapped: bool }
 
 impl Drop for Mem {
     fn drop(&mut self) {
         let mut st = self.vk.st();
         let _ = self.vk.flush(&mut st); // queued work may still use the buffer
         st.bufs.remove(&self.addr);
-        // Host buffers are mapped in `buf` (`device_bytes` 0): unmapping precedes the free.
-        if self.device_bytes == 0 { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
+        st.readbacks.remove(&self.addr);
+        if self.mapped { unsafe { self.vk.dev.unmap_memory(self.mem) }; }
         unsafe { self.vk.dev.destroy_buffer(self.buf, None); self.vk.dev.free_memory(self.mem, None) }
         self.vk.freed.note(self.device_bytes);
     }
@@ -942,6 +962,29 @@ impl Vk {
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
         let limits = dev_props.limits;
         let igpu = dev_props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let apple = dev_props.vendor_id == 0x106b;
+        let direct_readback = apple && igpu && tune_flag("STRATA_VK_DIRECT_READBACK", true);
+        let single_top1 = direct_readback && tune_flag("STRATA_VK_SINGLE_TOP1", true);
+        // Borealis treats exactly 1.0 as a keep-longer hint. Limit the experiment
+        // to the small, repeatedly read quantization tables.
+        let mut priority = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+        if apple && igpu && tune_flag("STRATA_VK_KEEP_TABLES", false) && has(ash::ext::memory_priority::NAME) {
+            unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut priority)) };
+        }
+        let keep_tables = priority.memory_priority == vk::TRUE;
+        if keep_tables { exts.push(ash::ext::memory_priority::NAME.as_ptr()); }
+        let mut zero = ZeroInitFeatures {
+            s_type: vk::StructureType::from_raw(1_000_620_000),
+            p_next: std::ptr::null_mut(),
+            enabled: vk::FALSE,
+        };
+        let zero_ext = c"VK_EXT_zero_initialize_device_memory";
+        if apple && igpu && tune_flag("STRATA_VK_ZERO_ALLOC", true) && has(zero_ext) {
+            unsafe { instance.get_physical_device_features2(pd, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut zero)) };
+        }
+        let zero_alloc = zero.enabled == vk::TRUE;
+        if zero_alloc { exts.push(zero_ext.as_ptr()); }
+        if apple { crate::detail!("vulkan: direct readback {direct_readback}, single top-1 {single_top1}, zeroed allocations {zero_alloc}, prioritize IQ tables {keep_tables}"); }
         let host_align = if ext_host {
             let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut hp)) };
@@ -998,6 +1041,8 @@ impl Vk {
         f.features.shader_int16 = vk::TRUE;
         f.features.shader_int64 = vk::TRUE;
         f.features.shader_float64 = if fp64 { vk::TRUE } else { vk::FALSE };
+        if keep_tables { f = f.push_next(&mut priority) }
+        if zero_alloc { f = f.push_next(&mut zero) }
         if coop || coop8 { f = f.push_next(&mut fcoop) }
         if stats { f = f.push_next(&mut fstats) }
         if amd_coherent { f = f.push_next(&mut fdc) }
@@ -1060,7 +1105,7 @@ impl Vk {
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc), None) }?;
         let st = State { pool, spare: vec![], used: vec![], queued: vec![], cur: None, cond: None, no_cond: false, need_cond: false, stalled: false, busy: false, gpool, graphs: HashMap::new(), rec: None, batch: false, packed_x: None, dirty_xfer: true, force_sync: std::env::var_os("STRATA_VK_FORCE_SYNC").is_some(), beside: false, tpool, tcur: None,
             tspare: vec![], tused: vec![], tbytes: 0, tstart: 0, tring: Default::default(), cstaged: false, cval: 0, tval: 0, bwait: 0, twait: 0, tlag: 0, cwait: 0,
-            pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), err: Default::default(),
+            pipes: HashMap::new(), fence, staging: Default::default(), map: 0, staged: 0, ops: 0, copied: (0, 0), bufs: BTreeMap::new(), readbacks: BTreeMap::new(), err: Default::default(),
             stage_prof: crate::backend::profile_stages(),
             prof: if std::env::var_os("STRATA_VK_PROF").is_some() { Some((unsafe { dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(65536), None) }?, vec![], HashMap::new())) } else { None }, step_pos: None };
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
@@ -1096,15 +1141,14 @@ impl Vk {
             && !wave64 && limits.max_compute_work_group_invocations >= 1024
             && limits.max_compute_work_group_size[0] >= 1024 && smem_limit >= nemo_select_wide_smem;
         let nemo_score_tile = tune_flag("STRATA_VK_NEMO_SCORE_TILE", dev_props.vendor_id == 0x106b);
-        let apple = dev_props.vendor_id == 0x106b;
-        let inner = Inner { nemo_score_tile, nemo_wide, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, apple, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
-        let staging = inner.buffer(STAGING, HOST)?;
+        let inner = Inner { single_top1, keep_tables, zero_alloc, direct_readback, nemo_score_tile, nemo_wide, nemo_rows, nemo_wg512, nemo_attn_smem, nemo_attn_fast_smem, nemo_attend2_smem, check_nemo_rows, timeline: Arc::new(()), _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, drm, freed: Default::default(), margin: Default::default(), igpu, gfx11, wave64, request_sg, rcp_d, delta_nc, mm, mm_sg, delta_sg, gemv_wgs, fp64, gqa1, coop, coop8, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, no_robust, apple, layout, ext_host, host_align, host_maps: Mutex::new(Vec::new()), st: Mutex::new(st) };
+        let staging = inner.buffer(STAGING, HOST, false)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
         st.staging = staging;
         st.map = map? as usize;
         // In mailbox memory: the GPU must see the host's give-up word (err[2]) at once, as it sees the worker's answers.
-        let (b, m) = inner.buffer(12, if inner.amd_coherent { BAR_AMD } else { BAR })?;
+        let (b, m) = inner.buffer(12, if inner.amd_coherent { BAR_AMD } else { BAR }, false)?;
         let p = unsafe { inner.dev.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?;
         unsafe { (p as *mut [u32; 3]).write_volatile([0, 0, 0]) };
         st.err = (b, m, p as usize, unsafe { inner.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) });
@@ -1117,13 +1161,14 @@ impl Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
             Default::default(),
+            Default::default(),
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
         // Shared, immutable zero expert IDs for dense views of repacked experts.
         let mut t = iq_tables().0;
         t.resize(t.len().next_multiple_of(16) + 4 * crate::cpu_worker::TMAX, 0);
-        v.2 = v.alloc(t.len())?;
+        v.2 = v.buf_with_priority(t.len(), DEVICE, v.0.keep_tables)?.0;
         v.htod(&t, &v.2, 0)?;
         if v.0.cr.is_some() && !v.cond_test()? {
             v.0.st().no_cond = true;
@@ -1319,7 +1364,7 @@ impl Inner {
 
     /// A buffer usable by kernels (device address) and copies, of at least `bytes`, in the first memory of `wants`
     /// (`DEVICE`, `HOST` or `BAR`) there is.
-    fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
+    fn buffer(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], keep: bool) -> anyhow::Result<(vk::Buffer, vk::DeviceMemory)> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | vk::BufferUsageFlags::INDIRECT_BUFFER
@@ -1338,17 +1383,19 @@ impl Inner {
             wants.to_vec()
         };
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        if self.zero_alloc && wants == DEVICE { flags.flags |= ZERO_ALLOC; }
+        // On UMA several preference masks can select the same failed type.
+        let mut remaining = req.memory_type_bits;
         let mut last_err = anyhow::anyhow!("no matching memory type for {bytes} bytes");
         let mut mem_ok = None;
         'outer: for want in candidates {
             for i in 0..self.mem.memory_type_count {
-                if req.memory_type_bits & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want) {
-                    match unsafe {
-                        self.dev.allocate_memory(
-                            &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(i).push_next(&mut flags),
-                            None,
-                        )
-                    } {
+                if remaining & (1 << i) != 0 && ok(self.mem.memory_types[i as usize].property_flags, want) {
+                    remaining &= !(1 << i);
+                    let mut priority = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+                    let mut info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(i).push_next(&mut flags);
+                    if keep { info = info.push_next(&mut priority); }
+                    match unsafe { self.dev.allocate_memory(&info, None) } {
                         Ok(m) => { mem_ok = Some(m); break 'outer; }
                         Err(e) => last_err = anyhow::Error::from(e).context(format!("allocate {bytes} bytes")),
                     }
@@ -1356,7 +1403,10 @@ impl Inner {
             }
         }
         let mem = match mem_ok { Some(m) => m, None => { unsafe { self.dev.destroy_buffer(buf, None) }; return Err(last_err); } };
-        unsafe { self.dev.bind_buffer_memory(buf, mem, 0) }?;
+        if let Err(e) = unsafe { self.dev.bind_buffer_memory(buf, mem, 0) } {
+            unsafe { self.dev.destroy_buffer(buf, None); self.dev.free_memory(mem, None); }
+            return Err(e.into());
+        }
         Ok((buf, mem))
     }
 
@@ -1855,17 +1905,22 @@ impl Vk {
 
     /// A zeroed buffer of `bytes` in memory `wants`; unless `DEVICE`, mapped, with its host pointer.
     fn buf(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags]) -> anyhow::Result<(Buf, *mut u8)> {
-        let (buf, mem) = self.0.buffer(bytes, wants)?;
+        self.buf_with_priority(bytes, wants, false)
+    }
+
+    fn buf_with_priority(&self, bytes: usize, wants: &[vk::MemoryPropertyFlags], keep: bool) -> anyhow::Result<(Buf, *mut u8)> {
+        let (buf, mem) = self.0.buffer(bytes, wants, keep)?;
         let host = wants != DEVICE;
         let addr = unsafe { self.0.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) };
-        let owner = Mem { vk: self.0.clone(), buf, mem, addr, device_bytes: if host { 0 } else { bytes } };
+        let mut owner = Mem { vk: self.0.clone(), buf, mem, addr, mapped: false, device_bytes: if host { 0 } else { bytes } };
         let mut st = self.0.st();
         st.bufs.insert(addr, (buf, bytes));
         let mut ptr = std::ptr::null_mut();
         if host {
             ptr = unsafe { self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }?.cast::<u8>();
+            owner.mapped = true;
             unsafe { ptr.write_bytes(0, bytes) };
-        } else {
+        } else if !self.0.zero_alloc {
             // Outside any graph being recorded: zeroing is done once, now.
             let cb = self.0.open_cb(&mut st)?;
             fill_zero(&self.0.dev, cb, buf, 0, buffer_size(bytes));
@@ -2595,6 +2650,7 @@ impl Backend for Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
             Default::default(),
+            Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
         Ok(Box::new(v))
@@ -2620,6 +2676,14 @@ impl Backend for Vk {
     /// costs PCIe reads per attended row — little for sparse-attention layers, the whole cache for dense ones.
     /// Unlike `alloc` this takes no margin check: host memory is not VRAM.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { Ok(self.buf(bytes, HOST)?.0) }
+    fn alloc_readback(&self, bytes: usize) -> Option<Buf> {
+        if !self.0.direct_readback || bytes == 0 { return None; }
+        // Never fall back to uncached coherent memory for CPU reads.
+        let (buf, ptr) = self.buf(bytes, &HOST[..1]).ok()?;
+        self.0.st().readbacks.insert(buf.addr(), ptr as usize);
+        Some(buf)
+    }
+
     fn alloc_mapped(&self, bytes: usize) -> Option<(Buf, *mut u8)> {
         if !self.0.igpu { return None; }
         self.buf(bytes, HOST).ok()
@@ -2728,6 +2792,21 @@ impl Backend for Vk {
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
         ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
         let mut st = self.0.st();
+        if !dst.is_empty() && !st.readbacks.is_empty() {
+            let addr = src.addr() + off as u64;
+            let (_, offset) = st.find(addr, dst.len())?;
+            if let Some(&base) = st.readbacks.get(&(addr - offset)) {
+                ensure!(st.rec.is_none(), "a host copy while recording a graph");
+                let cb = self.0.open_cb(&mut st)?;
+                self.0.barrier(cb, true);
+                self.0.flush(&mut st)?;
+                // SAFETY: find checked the allocation bounds, the state lock prevents
+                // unmapping and new submissions, and flush waited for both queues.
+                // This dedicated mapping is never given out through alloc_mapped.
+                unsafe { std::ptr::copy_nonoverlapping((base as *const u8).add(offset as usize), dst.as_mut_ptr(), dst.len()) };
+                return Ok(());
+            }
+        }
         for (i, c) in dst.chunks_mut(STAGING).enumerate() {
             let (b, o) = st.find(src.addr() + (off + i * STAGING) as u64, c.len())?;
             self.0.ring_wait(&mut st, 0, c.len())?;  // transfer-queue copies may still read staging
@@ -3650,13 +3729,36 @@ impl Backend for Vk {
         if n_out * 8 > PART_OFF || PART_OFF + rows * PARTS * k * 8 > XQ {
             return Ok(None);
         }
-        let out = self.1.addr();
-        let part = out + PART_OFF as u64;
+        // Keep multi-candidate partial lists private and map only the compact output.
+        let cached = self.7.get_or_init(|| self.alloc_readback(MAX_ROWS * MAX_K * 8)).as_ref();
+        let result = cached.unwrap_or(&self.1);
+        let out = result.addr();
+        let part = self.1.addr() + PART_OFF as u64;
+        if k == 1 && self.0.single_top1 && cached.is_some() {
+            self.run("topk_rows", &[0, 0, 1], [PARTS, rows, 1], &[&x, &part, &out, &(n as u32), &1u32])?;
+            let mut pairs = [[0i32; 2]; MAX_ROWS * PARTS];
+            let dst = unsafe { std::slice::from_raw_parts_mut(pairs.as_mut_ptr().cast::<u8>(), rows * PARTS * 8) };
+            self.dtoh(result, 0, dst)?;
+            let mut winners = Vec::with_capacity(rows);
+            for row in pairs[..rows * PARTS].chunks_exact(PARTS) {
+                let (mut index, mut value) = (n as u32, f32::NEG_INFINITY);
+                for &[bits, id] in row {
+                    let v = f32::from_bits(bits as u32);
+                    let id = id as u32;
+                    if id < n as u32 && (v > value || (v == value && id < index)) {
+                        (index, value) = (id, v);
+                    }
+                }
+                if !value.is_finite() { return Ok(None); }
+                winners.push((index, value));
+            }
+            return Ok(Some(winners));
+        }
         self.run("topk_rows", &[0, 0], [PARTS, rows, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;
         self.run("topk_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32), &(k as u32)])?;
         let mut raw = [[0i32; 2]; MAX_ROWS * MAX_K];
         let dst = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), n_out * 8) };
-        self.dtoh(&self.1, 0, dst)?;
+        self.dtoh(result, 0, dst)?;
         let mut res = Vec::with_capacity(n_out);
         for &[vb, idx] in &raw[..n_out] {
             if idx < 0 || (idx as usize) >= n {
@@ -5057,6 +5159,15 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 4) };
         vk.htod(bytes, &buf, 0).unwrap();
         let got = vk.topk_rows(buf.addr(), n, rows, k).unwrap().expect("Some topk");
+        let mut times = Vec::new();
+        for i in 0..25 {
+            let start = std::time::Instant::now();
+            let single = vk.topk_rows(buf.addr(), n, rows, 1).unwrap().unwrap();
+            if i >= 4 { times.push(start.elapsed()); }
+            for r in 0..rows { assert_eq!(single[r], got[r * k]); }
+        }
+        times.sort();
+        eprintln!("single dispatch enabled {}, top-1 median {:?}", vk.0.single_top1, times[10]);
         assert_eq!(got.len(), rows * k);
         for r in 0..rows {
             let row = &data[r * n..(r + 1) * n];
@@ -5066,6 +5177,14 @@ mod tests {
             let actual = &got[r * k..(r + 1) * k];
             assert_eq!(actual, expect, "row {r} mismatch");
         }
+        // Short rows leave many empty partitions. Ignore NaNs, prefer the
+        // earlier signed zero on ties and fall back if no finite winner exists.
+        let b = &vk as &dyn Backend;
+        b.put(&[f32::NAN, -0.0, 0.0, -1.0], &buf, 0).unwrap();
+        let winner = vk.topk_rows(buf.addr(), 4, 1, 1).unwrap().unwrap();
+        assert_eq!(winner[0].0, 1);
+        assert_eq!(winner[0].1.to_bits(), (-0.0f32).to_bits());
+        assert!(vk.topk_rows(buf.addr(), 1, 1, 1).unwrap().is_none());
     }
 }
 
@@ -5193,6 +5312,55 @@ fn vulkan_copy_beside_and_independent_round_trip() {
     let got_l2 = read_f32(&vk, &acc_l, n_large);
     for i in 0..n_small { assert_eq!(got_s2[i], 2.0 * (4.0 + small_src[i]) + small2[i], "copy_independent small[{i}]"); }
     for i in 0..n_large { assert_eq!(got_l2[i], (3.0 + large_src[i]) + large2[i], "copy_independent large[{i}]"); }
+}
+
+#[test]
+fn uma_zero_after_dirty_reuse() {
+    let Ok(gpu) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    eprintln!("zero allocation feature: {}", gpu.0.zero_alloc);
+    let b = &gpu as &dyn Backend;
+    for n in [1024, 262144] {
+        let dirty = vec![0xdead_beefu32; n];
+        for _ in 0..4 {
+            let buf = b.alloc(n * 4).unwrap();
+            assert!(b.get::<u32>(&buf, 0, n).unwrap().iter().all(|&x| x == 0));
+            b.put(&dirty, &buf, 0).unwrap();
+            assert_eq!(b.get::<u32>(&buf, 0, n).unwrap(), dirty);
+        }
+    }
+}
+
+#[test]
+fn uma_readback_compute_and_views() {
+    let Ok(gpu) = Vk::new(0) else { eprintln!("SKIP: no Vulkan device"); return; };
+    if !gpu.0.direct_readback { eprintln!("SKIP: direct readback disabled"); return; }
+    let b = &gpu as &dyn Backend;
+    let n = 131072;
+    let y = b.alloc(n * 4).unwrap();
+    b.put(&vec![1.0f32; n], &y, 0).unwrap();
+    // Alternate paths to reduce clock/temperature bias. Timings are diagnostic only.
+    let x = b.alloc_readback(n * 4).unwrap();
+    let staged = b.alloc(n * 4).unwrap();
+    let mut times = [Vec::new(), Vec::new()];
+    for i in 1..=40 {
+        for j in [i % 2, 1 - i % 2] {
+            let buf = [&staged, &x][j];
+            let t = std::time::Instant::now();
+            b.add(buf.addr(), y.addr(), n).unwrap();
+            let got = b.get::<f32>(buf, 0, n).unwrap();
+            if i > 5 { times[j].push(t.elapsed()); }
+            assert!(got.iter().all(|&v| v == i as f32));
+        }
+    }
+    for (name, mut samples) in ["staged", "direct"].into_iter().zip(times) {
+        samples.sort();
+        eprintln!("{name} add + read 512 KiB median {:?}", samples[samples.len()/2]);
+    }
+    let view = Buf::new(x.addr() + 16, 32, x);
+    b.put(&[123.0f32], &view, 2).unwrap();
+    assert_eq!(b.get::<f32>(&view, 1, 3).unwrap(), [40.0, 123.0, 40.0]);
+    drop(view);
+    assert!(gpu.0.st().readbacks.is_empty());
 }
 
 #[test]
