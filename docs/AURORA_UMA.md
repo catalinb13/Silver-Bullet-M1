@@ -145,6 +145,31 @@ the same **`3,219 MiB` `user_unreclaimable`** footprint and **9.6+ GiB free
 `MemAvailable`** at readiness. Keep `m1-adaptive` opt-in until validated with
 sustained full-context prompts and desktop concurrency.
 
+### Free-RAM vs ≥40 tok/s Pareto frontier (`180k` ctx, MXFP4-first preload)
+
+All rows use `STRATA_NEMO_ADAPTIVE_MAP=1` (MXFP4-first preload) and DFlash `q4/B4`:
+
+| Preload / RO / staged | `stage_mb` | `ram_avail` free | `unreclaimable` | `--prose` pooled (min) | `--probe` min | `code` | `prose` | `repeat` | `stream` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `24 / 0 / 4` | 256 | 14.71 GiB | 409 MiB | 39.43 (37.14) | — | — | — | — | — |
+| `24 / 0 / 4` | 512 | 14.11 GiB | 411 MiB | 41.08 (37.56) | — | — | — | — | — |
+| `24 / 0 / 4` | 1024 | 13.98 GiB | 411 MiB | 40.91 (38.53) | — | — | — | — | — |
+| `25 / 0 / 3` | 256 | 13.33 GiB | 411 MiB | 41.39 (38.02) | — | — | — | — | — |
+| `25 / 0 / 3` | 384 | 12.84 GiB | 411 MiB | 42.29 (38.71) | — | — | — | — | — |
+| **`25 / 0 / 3`** | **512** | **12.73–12.76 GiB** | **411 MiB** | **43.04 (40.35)** | **40.17** | **40.46** | **40.17** | **51.72** | **47.74** |
+| **`26 / 0 / 2`** | **128** | **12.03 GiB** | **411 MiB** | — | **41.52** | **41.52** | **42.03** | **52.71** | **49.09** |
+| **`26 / 0 / 2`** | **256** | **11.60–11.75 GiB** | **411 MiB** | **44.31 (42.03)** | **41.20** | **44.97** | **41.20** | **54.25** | **50.62** |
+| `26 / 1 / 1` | 256 | 10.40–10.41 GiB | 1,815 MiB | 45.28 (42.79) | 42.67 | 46.05 | 42.67 | 56.36 | 50.41 |
+| `26 / 2 / 0` (`m1-adaptive`) | 256 | 9.60–9.67 GiB | 3,219 MiB | 46.77–47.10 (42.42–43.11) | 44.40 | 48.32 | 44.40 | 59.37 | 55.05 |
+
+With `zero_copy_mb=0`, **no expert pages are pinned** (`user_unreclaimable` stays at
+~`411 MiB`), and staged `IQ3_XXS` layers live in ordinary reclaimable Linux PageCache.
+`25p / 0m / 3s` at `stage_mb=512` is the **maximum free RAM (`12.76 GiB`)** measured
+above `40 tok/s` across every `--prose` and `--probe` prompt (`40.17` min);
+`26p / 0m / 2s` at `stage_mb=256` trades ~1 GiB (`11.75 GiB` free) for solid headroom
+above 40 tok/s (`41.20` min, `44.97` code, `44.31` pooled prose). Note that `26p / 0m`
+also beats `25p / 1m` (`42.03` vs `39.82` min) with `1.4 GiB` less `user_unreclaimable`.
+
 Historical `18p` short-context bench (`ctx 2048`, `pp 32`, `tg 48`, pre-fix):
 3,072 MiB fixed (2/8): 115.6 / 24.2 tok/s; 15,360 MiB fixed (10/0): 136.6 / 35.5;
 15,360 MiB adaptive (10/0): 139.1 / 36.1.
