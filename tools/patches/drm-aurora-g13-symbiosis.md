@@ -53,3 +53,20 @@ Aurora's `/usr/share/doc/aurora-gamemode/GAMEMODE.md` already documents that pin
 ## 4. Linux MM: Missing MGLRU
 
 `/sys/kernel/mm/lru_gen/` is absent on `7.4.0-aurora29`. Enabling `CONFIG_LRU_GEN=y` + `CONFIG_LRU_GEN_ENABLED=y` (matching SteamOS) should be evaluated in the next Aurora kernel build to prevent page-reclaim thrashing when desktop apps compete with large unified-memory GPU working sets.
+
+## 5. Missing T6001 PMP AGX Bandwidth Vote Hook (**+49% to +73% Bandwidth!**)
+
+`pmp_report.agx_vote=Y` (`agx_vote_idle_ms=250`) is enabled, and the kernel
+exports `apple_pmp_agx_activity_begin()`, `apple_pmp_agx_activity_end()`,
+`apple_pmp_agx_activity_release()`, and `apple_pmp_agx_activity_resume()` in
+`<linux/soc/apple/pmp-report.h>`. However, `drivers/gpu/drm/aurora/` has **zero
+callers**. Without asserting T6001 AGX PS-REQ bit 9, M1 Max drops from
+**368.3 → 246.7 GB/s DRAM (-33.0%)**, **616.0 → 355.8 GB/s SLC (-42.2%)**, and
+**40.92 → 33.18 tok/s NemoChonk decode (-18.9%)**.
+
+- **Upstream fix:** Call `apple_pmp_agx_activity_begin()` / `end()` around
+  in-flight Tier-3 T6001 GPU operations (and `release()` on unbind) so bandwidth
+  scales dynamically with GPU activity and drops after `agx_vote_idle_ms`.
+- **Temporary workaround:** `tools/agx-vote-hold/` rebuilds `agx_vote_hold.ko`
+  for each new Aurora kernel release until `drm_aurora` wires the hook directly.
+

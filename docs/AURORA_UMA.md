@@ -152,19 +152,28 @@ Strata now parses `/sys/class/drm/card0/device/gpu_memory` via `AuroraGpuMem` in
 `src/vulkan/mod.rs` and caps read-only import admission in `src/nemochonk/forward.rs`
 against `unreclaimable_free()`.
 
-### 48 MiB SLC cliff vs DRAM streaming
+### 48 MiB SLC vs DRAM bandwidth (and the T6001 PMP AGX vote!)
 
-| Working set | Memory type | Operation | GPU-ts GB/s | Wall GB/s |
+Without `agx_vote_hold.ko` (on `7.4.0-aurora29`), M1 Max is starved at low PMP
+fabric/DCS bandwidth (~246 GB/s DRAM, ~355 GB/s SLC). With `agx_vote_hold.ko`
+asserting T6001 AGX PS-REQ bit 9 via `apple_pmp_agx_activity_begin()` (on
+`7.4.0-aurora27`, same Mesa `2529224ca8`):
+
+| Working set | Memory type | Operation | Without vote (`aurora29`) | **With vote (`aurora27`)** |
 | --- | --- | --- | ---: | ---: |
-| 32 MiB (in SLC) | Type 0 | `READ4x` / `XOR4x` | 352.7 / 342.5 | 281.9 / 296.5 |
-| 32 MiB (in SLC) | Type 2 (cached) | `READ4x` / `XOR4x` | **355.8** / 336.4 | **306.5** / 287.4 |
-| 256 MiB (DRAM) | Type 0 | `READ4x` / `XOR4x` | 246.7 / 235.7 | 217.9 / 209.7 |
-| 256 MiB (DRAM) | Type 2 (cached) | `READ4x` / `XOR4x` | 245.3 / 236.4 | 199.4 / 210.6 |
+| 32 MiB (in SLC) | Type 0 | `READ4x` / `XOR4x` | 352.7 / 342.5 GB/s | **592.2 / 500.6 GB/s** |
+| 32 MiB (in SLC) | Type 2 (cached) | `READ4x` / `XOR4x` | 355.8 / 336.4 GB/s | **616.0 / 522.3 GB/s** |
+| 256 MiB (DRAM) | Type 0 | `READ4x` / `XOR4x` | 246.7 / 235.7 GB/s | **368.3 / 365.4 GB/s** |
+| 256 MiB (DRAM) | Type 2 (cached) | `READ4x` / `XOR4x` | 245.3 / 236.4 GB/s | **368.0 / 365.9 GB/s** |
 
-Copy wall bandwidth (256 MiB) measured identically across `Q0 EXCLUSIVE` (223.6 GB/s),
-`Q0 CONCURRENT` (223.0 GB/s), and `Q2 TRANSFER` (223.6 GB/s).
+On full-bandwidth `aurora27`, M1 Max + Borealis reaches **368.3 GB/s DRAM**
+(92% of 400 GB/s theoretical peak — matching macOS Metal and **1.44×** Strix
+Halo's 256 GB/s peak) and **616.0 GB/s SLC** on `mt=2`. Copy wall bandwidth
+(256 MiB) at full speed: `Q0 EXCLUSIVE` **331.2 GB/s**, `Q2 TRANSFER`
+**324.9 GB/s**, and `Q0 CONCURRENT` **271.3 GB/s** (-18.1%).
 `tools/aurora-tile-bench.sh` measured **254.0 µs** with `DONT_CARE` vs **307.8 µs**
 with `STORE` (-17.5%) on an unused 1080p RGBA8 color attachment.
+See `tools/agx-vote-hold/README.md` to build `agx_vote_hold.ko` for new kernels.
 
 ### Submit latency & CPU placement
 

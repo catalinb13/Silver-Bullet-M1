@@ -335,9 +335,38 @@ reproduces identically on the historical `fe927c21` binary.
 - Note: `private_held` reached **42.68 GiB** (`45,828,603,904` bytes) in
   `aurora_ready` despite `held_limit` printing 31.32 GiB; `held_limit` does
   not hard-refuse `private_held` allocations.
-- **Next step:** Reboot once into the still-installed `7.4.0-aurora27.1` kernel
-  and re-run the same command to confirm the exact delta between `aurora27` and
-  `aurora29` (and test `drm_aurora.high_memory=0` vs `1` on `aurora29`). Also
-  note the ~1.5 tok/s spread between `4d0091d` ON (32.34, `psi_some=8.18%`) and
-  OFF (33.90, `psi_some=2.81%`) tracks memory PSI / `idle_reclaimed` Δ and
-  should be re-checked on clean, zero-PSI runs.
+### Root cause confirmed (2027-01-01, pure A/B reboot `aurora29` vs `aurora27`)
+
+Rebooting into `7.4.0-aurora27` with the **exact same** `205e225` binary, Mesa
+`2529224ca8`, `high_memory` limits, `schedutil`, `vm.page-cluster=0`, `~/.drirc`,
+0B swap, and 56 GiB free RAM immediately recovered **+23.3% NemoChonk throughput**
+and **+49% to +73% GPU bandwidth**:
+
+| Metric | `7.4.0-aurora29` (no `agx_vote_hold`) | `7.4.0-aurora27` (with `agx_vote_hold`) | Delta |
+| --- | ---: | ---: | ---: |
+| `m1-prose` pooled greedy | 33.18 tok/s | **40.92 tok/s** | **+23.3%** |
+| `prose` / `climate` / `libraries` | 31.47 / 32.82 / 35.51 | **37.77 / 41.21 / 44.31** | **+20.0% to +25.6%** |
+| 32 MiB `mt=2` `READ4x` (SLC) | 355.8 GB/s | **616.0 GB/s** | **+73.1%** |
+| 32 MiB `mt=0` `READ4x` (SLC) | 352.7 GB/s | **592.2 GB/s** | **+67.9%** |
+| 256 MiB `mt=0` `READ4x` (DRAM) | 246.7 GB/s | **368.3 GB/s** | **+49.3%** |
+| 256 MiB `mt=0` `XOR4x` (DRAM) | 235.7 GB/s | **365.4 GB/s** | **+55.0%** |
+| 256 MiB `Q0 EXCLUSIVE` copy | 223.6 GB/s | **331.2 GB/s** | **+48.1%** |
+| 256 MiB `Q0 CONCURRENT` copy | 223.0 GB/s | **271.3 GB/s** | **+21.7%** |
+
+**Exact root cause:** `/etc/modules-load.d/agx_vote_hold.conf` requests the
+out-of-tree module `agx_vote_hold.ko`, which calls
+`apple_pmp_agx_activity_begin()` to assert the **T6001 AGX PS-REQ bit 9** PMP
+bandwidth vote (since `pmp_report.agx_vote=Y` is enabled with
+`agx_vote_idle_ms=250`, but `drm_aurora` never calls
+`apple_pmp_agx_activity_begin()`/`end()` in upstream source). That module was
+only built in `/lib/modules/7.4.0-aurora27/extra/agx_vote_hold.ko` and was
+**missing from `/lib/modules/7.4.0-aurora29/extra/`**.
+
+- **There is no regression in `rusting-strata`, Mesa `2529224ca8`, or `drm_aurora`'s code.**
+- Reproducible source and `Makefile` are now committed in `tools/agx-vote-hold/`
+  so `agx_vote_hold.ko` can be rebuilt for `7.4.0-aurora29` and every future
+  Aurora kernel until `drm_aurora` calls `apple_pmp_agx_activity_begin()`/`end()`
+  directly.
+- Bonus finding at full bandwidth on `aurora27`: `Q0 CONCURRENT` copy is
+  **18.1% slower** than `Q0 EXCLUSIVE` (`271.3` vs `331.2 GB/s`), making
+  `STRATA_VK_NO_TQ` worth A/B testing on real NemoChonk runs.
