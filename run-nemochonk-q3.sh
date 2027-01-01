@@ -16,10 +16,12 @@ export STRATA_VK_MM=1
 export STRATA_VK_COOP_A8=1
 # Serving startup should not wait on a GitHub update check; set STRATA_NO_UPDATE_CHECK=0 to opt in.
 export STRATA_NO_UPDATE_CHECK="${STRATA_NO_UPDATE_CHECK:-1}"
-# M1 Max Q3 target: 23 resident and two mapped layers, subject to live memory.
-# Set STRATA_NEMO_ZERO_COPY_MB=0 to disable mapping.
-export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-23}"
-export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-3072}"
+# M1 Max Q3 target: 26 MXFP4-first resident layers and two reclaimable staged layers
+# (~11.75 GiB free, zero pinned expert pages, >41 tok/s across tested prompts).
+# Set STRATA_NEMO_ZERO_COPY_MB=15360 with STRATA_NEMO_PRELOAD_LAYERS=28 for max-speed 28/28.
+export STRATA_NEMO_PRELOAD_LAYERS="${STRATA_NEMO_PRELOAD_LAYERS:-26}"
+export STRATA_NEMO_ADAPTIVE_MAP="${STRATA_NEMO_ADAPTIVE_MAP:-1}"
+export STRATA_NEMO_ZERO_COPY_MB="${STRATA_NEMO_ZERO_COPY_MB:-0}"
 export STRATA_NEMO_HOT_MB="${STRATA_NEMO_HOT_MB:-0}"
 # The one-time preload decompression can briefly raise PSI or swap a page out;
 # keep all MoE layers resident instead of stranding layers on CPU/staging.

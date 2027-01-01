@@ -67,9 +67,9 @@ DEFAULT_CFG: dict[str, Any] = {
     "suffix": True,            # context suffix drafting alongside DFlash2 (optimal)
     "suffix_draft_max": 15,    # max adaptive suffix depth (controller truncates false matches)
     "fuse_verify": True,       # fused target verify path
-    "preload_layers": 23,      # maximum resident layers, subject to the live memory budget
-    "adaptive_map": False,
-    "zero_copy_mb": 3072,      # read-only mapping budget, typically two Q3 layers
+    "preload_layers": 26,      # maximum resident layers, subject to the live memory budget
+    "adaptive_map": True,      # MXFP4-first preload; zero-copy RO maps fill any zero_copy_mb cap
+    "zero_copy_mb": 0,         # no pinned expert pages by default (reclaimable PageCache for staged layers)
     "hot_mb": 0,               # hot-expert cache off (3072 regressed combined DFlash2+suffix verify)
     "read_lines": 256,         # default read_file page size
     "cache_slots": 4,
@@ -91,7 +91,7 @@ PROFILES = {
 # These profiles explicitly own the context, chunk and fraction as well as residency.
 PROFILES.update({
     "m1-prose": {k: DEFAULT_CFG[k] for k in (
-        "preload_layers", "zero_copy_mb", "hot_mb", "suffix_draft_max", "ctx", "chunk",
+        "preload_layers", "adaptive_map", "zero_copy_mb", "hot_mb", "suffix_draft_max", "ctx", "chunk",
         "gpu_fraction", "prose_tuning", "prose_stage_mb", "dflash_block")},
     "m1-prose-27": dict(preload_layers=22, zero_copy_mb=7680, hot_mb=0, suffix_draft_max=15,
                         ctx=180000, chunk=2048, gpu_fraction="0.82", prose_tuning=True, prose_stage_mb=128, dflash_block=8),

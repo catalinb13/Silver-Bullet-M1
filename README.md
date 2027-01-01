@@ -140,7 +140,7 @@ prefills. Restore the original context and memory settings with
 
 | Profile | Preload cap | Mapped MiB | Hot MiB | Suffix cap | Context | Chunk | GPU fraction |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| m1-prose | 23 | 3072 | 0 | 15 | 180000 | 2048 | 0.82 |
+| m1-prose | 26 | 0 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-adaptive | 28 | 15360 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-prose-27 | 22 | 7680 | 0 | 15 | 180000 | 2048 | 0.82 |
 | m1-32k | 28 | 6144 | 0 | 15 | 32768 | 512 | 0.90 |
@@ -160,9 +160,9 @@ requested matrix by about 14% at the same staging cap. Add `--stage-prof` to
 Switch back with `nemo-launcher restart --profile m1-desktop`.
 
 Preview adaptive mapping with `nemo-launcher start --profile m1-adaptive --dry-run`.
-This profile preloads up to 18 layers, then tries read-only expert pairs up to
-15,360 MiB total. It reserves an extra
-1 GiB for this last step and stops on memory pressure. Layers that do not fit
+This profile sets `preload_layers=28` (MXFP4-first, auto-sizing to the live GPU
+weight budget), then imports remaining expert pairs read-only up to `15,360 MiB`
+total (default `STRATA_NEMO_ADAPTIVE_MARGIN_MB=256`). Layers that do not fit
 use staging. Mapping decisions happen at load time. Use `m1-prose` to restore
 the standard cap. See [adaptive mapping](docs/AURORA_UMA.md#adaptive-expert-mapping).
 

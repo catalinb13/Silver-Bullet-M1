@@ -120,7 +120,8 @@ class Launcher(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             cfg = preview("m1-prose")
             self.assertEqual(cfg, self.ns["load_cfg"]())
-            self.assertEqual((cfg["preload_layers"], cfg["zero_copy_mb"]), (23, 3072))
+            self.assertEqual((cfg["preload_layers"], cfg["zero_copy_mb"]), (26, 0))
+            self.assertTrue(cfg["adaptive_map"])
             self.assertEqual((cfg["ctx"], cfg["chunk"]), (180000, 2048))
             env = self.ns["build_env"](cfg)
             self.assertTrue(Path(env["STRATA_DFLASH_SCORER"]).is_file())
@@ -130,7 +131,8 @@ class Launcher(unittest.TestCase):
             self.assertEqual((adaptive["preload_layers"], adaptive["zero_copy_mb"]), (28, 15360))
             self.ns["save_cfg"](adaptive)
             self.assertTrue(self.ns["load_cfg"]()["adaptive_map"])
-            self.assertEqual(self.ns["build_env"](preview("m1-prose"))["STRATA_NEMO_ADAPTIVE_MAP"], "0")
+            self.assertEqual(self.ns["build_env"](preview("m1-prose"))["STRATA_NEMO_ADAPTIVE_MAP"], "1")
+            self.assertEqual(self.ns["build_env"](preview("m1-desktop"))["STRATA_NEMO_ADAPTIVE_MAP"], "0")
             other = preview("m1-prose-27")
             self.assertEqual((self.ns["build_env"](other)["STRATA_NEMO_STAGE_MB"], other["dflash_block"]), ("128", 8))
             self.assertEqual(env["STRATA_NEMO_PREFETCH"], "0")
@@ -267,7 +269,7 @@ class Launcher(unittest.TestCase):
         probe = self.ns["STATE_DIR"] / "probe-bin"
         probe.write_text("#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$STRATA_NEMO_PRELOAD_LAYERS\" \"$STRATA_NEMO_ZERO_COPY_MB\" \"$STRATA_NEMO_HOT_MB\"\n")
         probe.chmod(0o755)
-        self.assertEqual(self.run_script(["serve"], {"NEMO_BIN": str(probe)}), ["23", "3072", "0"])
+        self.assertEqual(self.run_script(["serve"], {"NEMO_BIN": str(probe)}), ["26", "0", "0"])
         overrides = {"NEMO_BIN": str(probe), "STRATA_NEMO_PRELOAD_LAYERS": "999",
                      "STRATA_NEMO_ZERO_COPY_MB": "999999", "STRATA_NEMO_HOT_MB": "512"}
         self.assertEqual(self.run_script(["serve"], overrides), ["999", "999999", "512"])
@@ -312,8 +314,9 @@ class Launcher(unittest.TestCase):
             "STRATA_DFLASH_Q_SCALE": "1.0",
             "STRATA_DFLASH_Q4": "1",
             "STRATA_NEMO_FUSE_VERIFY": "1",
-            "STRATA_NEMO_PRELOAD_LAYERS": "23",
-            "STRATA_NEMO_ZERO_COPY_MB": "3072",
+            "STRATA_NEMO_PRELOAD_LAYERS": "26",
+            "STRATA_NEMO_ADAPTIVE_MAP": "1",
+            "STRATA_NEMO_ZERO_COPY_MB": "0",
             "STRATA_NEMO_HOT_MB": "0",
             "STRATA_NEMO_READ_LINES": "256",
             "STRATA_NEMO_CACHE_SLOTS": "4",
