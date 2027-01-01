@@ -1,14 +1,52 @@
 # Silver Bullet M1 changelog
 
-## Unreleased
+## 1.8.11 — 2027-01-01
 
-- Made `m1-prose` the fresh launcher default for the M1 Max. It targets 23
-  resident and two mapped layers at 180k context, chunk 2048, adaptive Q4
-  block 4 and two 256 MiB staging slots. Existing saved settings take priority.
+### M1 Max defaults and adaptive mapping
+
+- Changed the fresh default (`m1-prose`, `nemo-launcher`, and `run-nemochonk-q3.sh`)
+  to **26 resident / 0 mapped / 2 staged** (`stage_mb=256`, `MXFP4`-first preload).
+  On `7.4.0-aurora29` with `agx_vote_hold` at 180k context, this keeps
+  **11.60–11.75 GiB free `MemAvailable`**, **zero pinned expert pages**
+  (`user_unreclaimable = 411 MiB` vs `3,219 MiB`), and **41.2–54.3 tok/s** across
+  every tested `--prose` and `--probe` prompt (`44.31` pooled prose, `42.03` min,
+  `44.97` code, `54.25` repeat, `50.62` stream).
+- Expanded opt-in `m1-adaptive` to `preload_layers=28, zero_copy_mb=15360`:
+  preloads **MXFP4 / largest layers first** (`preload_sort_key`), imports
+  remaining layers **non-MXFP4 smallest-first** (`ro_import_sort_key`: `IQ3_XXS`
+  before `IQ3_S` before `MXFP4`), skips oversized layers on `Headroom`, and adds
+  configurable single-counted `STRATA_NEMO_ADAPTIVE_MARGIN_MB` (default `256`
+  MiB). Reaches **26/2/0 = 28/28** at 180k context (`46.77–47.10` pooled prose,
+  `48.32` code, `59.37` repeat, `55.05` stream, `9.60–9.67 GiB` free).
+- Documented the full free-RAM vs ≥40 tok/s Pareto frontier (including
+  `25p/0m/3s, stage_mb=512` at `12.76 GiB` free / `40.17` min) in
+  [docs/AURORA_UMA.md](docs/AURORA_UMA.md#free-ram-vs-40-toks-pareto-frontier-180k-ctx-mxfp4-first-preload).
+
+### Aurora / Borealis UMA symbiosis
+
+- Added `AuroraGpuMem` dual-ledger parser for `/sys/class/drm/card0/device/gpu_memory`
+  and capped RO import admission against `unreclaimable_free()`.
+- Added cached Vulkan readback buffers (`STRATA_VK_DIRECT_READBACK`), top-1
+  `topk_rows` specialization (`STRATA_VK_SINGLE_TOP1`), `HOST` support for
+  `VK_EXT_zero_initialize_device_memory` (`STRATA_VK_ZERO_ALLOC`), and direct
+  memcpy `htod()` bypass for `HOST_COHERENT | HOST_CACHED` buffers.
+- Added `PinAccounting::observe()` 1.25× overshoot tolerance for UAT/btrfs
+  `MAP_POPULATE` overhead while still revoking credit on larger noise.
+- Isolated the `7.4.0-aurora29` bandwidth/decode regression to the missing
+  out-of-tree `agx_vote_hold.ko` (T6001 AGX PS-REQ bit 9 PMP vote); added
+  reproducible source and `LLVM=1` `Makefile` under `tools/agx-vote-hold/`
+  (tracked upstream in `aurora-silicon/linux#9080`).
+- Added `tools/aurora-drirc-borealis.conf`, `tools/aurora-sysctl-uma.conf`,
+  `tools/aurora-symbiosis-bench.sh`, `tools/aurora-tile-bench.sh`,
+  `tools/aurora-uma-bench.sh`, `tools/aurora-high-memory.*`, and reference notes
+  in `tools/patches/`.
+
+### Staging and launcher
+
 - Packed verification matrices into aligned staging cells and reused allocated
-  buffers without repeated RAM checks. The short prose benchmark copied about
-  14% less data per requested matrix during verification. Added `--stage-prof`
-  to `tools/nemo_speed.py` for [reproduction](AUDIT.md#expert-staging-traffic-at-25-layers).
+  buffers without repeated RAM checks (~14% fewer bytes copied per requested
+  matrix during short-prose verification). Added `--stage-prof` to
+  `tools/nemo_speed.py` for [reproduction](AUDIT.md#expert-staging-traffic-at-25-layers).
 - Added per-engine swap protection through systemd user scopes. The dashboard
   and status command show staging and swap settings and distinguish historical
   layer coverage when stopped.

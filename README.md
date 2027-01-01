@@ -44,14 +44,22 @@ lifecycle launcher. It also includes a tested Vibe configuration.
 
 ## Measured numbers (M1 Max, 62 GiB, Aurora Linux, Vulkan)
 
-On the 64 GB M1 Max, `nemo-launcher start` defaults to **180,000 context,
-2,048-token chunks and 25 layers covered** when memory permits. The optimized
-build averaged **44.05 tokens/s** across three short greedy essays with 23
-resident layers, two mapped and three staged. These [measurements](AUDIT.md#expert-staging-traffic-at-25-layers)
-use short prompts. Performance at a full window is untested.
+On the 64 GB M1 Max (`7.4.0-aurora29` + `agx_vote_hold`, Borealis `2529224ca8`),
+`nemo-launcher start` defaults to **180,000 context, 2,048-token chunks, and
+26 MXFP4-first resident layers / 0 mapped / 2 staged (`stage_mb=256`)** — keeping
+**zero pinned expert pages** (`411 MiB` `user_unreclaimable`) and **11.6–11.75 GiB
+free `MemAvailable`**, with both remaining `IQ3_XXS` layers in reclaimable PageCache.
+Use `nemo-launcher restart --profile m1-adaptive` for max-speed **28/28** (`26/2/0`).
+See [docs/AURORA_UMA.md](docs/AURORA_UMA.md#free-ram-vs-40-toks-pareto-frontier-180k-ctx-mxfp4-first-preload)
+for the full Pareto table, kernel/Mesa notes, and reproduction commands.
 
-These historical short-prompt measurements used the earlier residency and speculation settings.
-Use the effective coverage in the startup log when comparing new runs.
+| Profile (180k ctx, DFlash q4/B4) | Split (GPU / RO / staged) | Free `MemAvailable` | `unreclaimable` | `--prose` pooled (min) | `code` | `prose` | `repeat` | `stream` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`m1-prose` (default, `stage=256`)** | **26 / 0 / 2** | **11.60–11.75 GiB** | **411 MiB** | **44.31 (42.03)** | **44.97** | **41.20** | **54.25** | **50.62** |
+| `m1-adaptive` (opt-in `28p/15360m`) | 26 / 2 / 0 | 9.60–9.67 GiB | 3,219 MiB | 46.77–47.10 (42.42–43.11) | 48.32 | 44.40 | 59.37 | 55.05 |
+| Old `m1-prose` (`23p/3072m`) | 23 / 2 / 3 | 12.7–13.5 GiB | 3,219–3,334 MiB | 40.98 (37.82) | 38.19 | 35.92 | 49.26 | 46.57 |
+
+Historical short-prompt measurements (earlier residency and speculation settings):
 
 | Metric | Result |
 |---|---|
@@ -62,8 +70,8 @@ Use the effective coverage in the startup log when comparing new runs.
 | Vibe headless / tool call / resume after restart | passed; tool file bytes exact; resume ~30 s |
 
 Staged layers can change near-tie greedy tokens; outputs are not guaranteed byte-identical across
-ambient runs or against full residency. See [docs/SILVER_BULLET_M1.md](docs/SILVER_BULLET_M1.md) for
-the full audit, API matrix, stress results, and caveats.
+ambient runs or against full residency. Performance at a deeply filled 180k window is untested.
+See [docs/SILVER_BULLET_M1.md](docs/SILVER_BULLET_M1.md) for the full audit, API matrix, stress results, and caveats.
 
 ## Install
 
